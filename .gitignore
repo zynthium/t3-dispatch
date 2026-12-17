@@ -1,0 +1,11 @@
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Backups & local scratch
+*.bak.*
+.env
+.env.local

@@ -1,0 +1,976 @@
+#!/usr/bin/env bash
+# t3-dispatch (T3 Code Exclusive) — Dual-Cadence Signal Collector & Empirical Telemetry Aggregator
+# Supports:
+#   --daily           Zero-noise 24h channel price/catalog delta, promo expiry & anomaly pulse
+#   --weekly          7-day outcomes.jsonl win-rate matrix, TTL quirk audit, inbox digest & search queries
+#   --ack-snapshot    Promote latest fetched catalog snapshots to acknowledged baseline after review
+#
+# Dependencies: bash (3.2+), python3 (3.8+ stdlib only, zero pip packages), optional curl for HTTP catalogs.
+#
+# Exit Codes:
+#   0   Success (in --daily mode without --exit-code-on-delta, prints "NO_DELTA" when quiet)
+#   10  Actionable delta/alert detected (only when --exit-code-on-delta is passed)
+#   1   Invalid arguments or runtime error
+
+set -euo pipefail
+
+MODE="daily"
+ACK_SNAPSHOT=0
+EXIT_CODE_ON_DELTA=0
+BOOTSTRAP_DIFF=0
+QUIET=0
+
+STATE_DIR="${T3_DISPATCH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/t3-dispatch}"
+LEDGER_PATH=""
+CHANNELS_FILE=""
+QUIRKS_PATH=""
+INBOX_DIR=""
+CACHE_DIR=""
+OUT_FILE=""
+NOW_ISO=""
+WINDOW_HOURS=""
+
+PRICE_THRESHOLD_PCT="5.0"
+FAIL_THRESHOLD_PCT="25.0"
+THROTTLE_THRESHOLD_PCT="20.0"
+WARN_EXPIRY_HOURS=""
+EXTRA_CATALOGS=()
+
+usage() {
+  cat <<'EOF'
+Usage: collect-diff.sh [mode] [options]
+
+Modes:
+  --daily                         Run 24h zero-noise pulse (default; prints NO_DELTA if quiet)
+  --weekly                        Run 7-day empirical win-rate, TTL quirk & inbox audit
+  --ack-snapshot                  Advance baseline catalog snapshots to latest fetched state
+
+Paths & Overrides:
+  --state-dir <dir>               Base config/state dir (default: ~/.config/t3-dispatch)
+  --ledger <path>                 Custom outcomes.jsonl path
+  --channels <path>               Custom channels.toml path
+  --quirks <path>                 Custom quirks.toml file or quirks/ directory
+  --inbox <dir>                   Custom inbox/ directory
+  --catalog <id>=<url_or_file>    Ad-hoc catalog source override (repeatable; supports https:// or file://)
+  --out <path>                    Write rendered Markdown digest to file in addition to stdout
+
+Thresholds & Testing:
+  --window-hours <hours>          Override lookback window (default: 24 for --daily, 168 for --weekly)
+  --warn-expiry-hours <hours>     TTL expiry warning horizon (default: 24 for --daily, 48 for --weekly)
+  --price-threshold <pct>         Minimum % price shift to report (default: 5.0)
+  --fail-threshold <pct>          Failure-rate % threshold for anomaly alert (default: 25.0)
+  --throttle-threshold <pct>      HTTP 429 rate % threshold for throttle alert (default: 20.0)
+  --diff-on-bootstrap             Emit full catalog listing on first snapshot instead of silent seed
+  --exit-code-on-delta            Exit with code 10 whenever actionable delta/alert is present
+  --now <ISO-8601-UTC>            Pin reference clock (e.g. 2026-12-16T06:00:00Z) for deterministic tests
+  --quiet                         Suppress "NO_DELTA" stdout line when quiet
+  -h, --help                      Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --daily) MODE="daily"; shift ;;
+    --weekly) MODE="weekly"; shift ;;
+    --ack-snapshot) ACK_SNAPSHOT=1; shift ;;
+    --state-dir) STATE_DIR="${2:?Missing value for --state-dir}"; shift 2 ;;
+    --ledger) LEDGER_PATH="${2:?Missing value for --ledger}"; shift 2 ;;
+    --channels) CHANNELS_FILE="${2:?Missing value for --channels}"; shift 2 ;;
+    --quirks) QUIRKS_PATH="${2:?Missing value for --quirks}"; shift 2 ;;
+    --inbox) INBOX_DIR="${2:?Missing value for --inbox}"; shift 2 ;;
+    --catalog) EXTRA_CATALOGS+=("${2:?Missing id=url for --catalog}"); shift 2 ;;
+    --out) OUT_FILE="${2:?Missing value for --out}"; shift 2 ;;
+    --window-hours) WINDOW_HOURS="${2:?Missing hours}"; shift 2 ;;
+    --warn-expiry-hours) WARN_EXPIRY_HOURS="${2:?Missing hours}"; shift 2 ;;
+    --price-threshold) PRICE_THRESHOLD_PCT="${2:?Missing pct}"; shift 2 ;;
+    --fail-threshold) FAIL_THRESHOLD_PCT="${2:?Missing pct}"; shift 2 ;;
+    --throttle-threshold) THROTTLE_THRESHOLD_PCT="${2:?Missing pct}"; shift 2 ;;
+    --diff-on-bootstrap) BOOTSTRAP_DIFF=1; shift ;;
+    --exit-code-on-delta) EXIT_CODE_ON_DELTA=1; shift ;;
+    --now) NOW_ISO="${2:?Missing ISO timestamp}"; shift 2 ;;
+    --quiet) QUIET=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "ERROR: Unknown argument: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "ERROR: python3 (stdlib) is required by collect-diff.sh." >&2
+  exit 1
+fi
+
+LEDGER_PATH="${LEDGER_PATH:-$STATE_DIR/telemetry/outcomes.jsonl}"
+CHANNELS_FILE="${CHANNELS_FILE:-$STATE_DIR/channels.toml}"
+if [[ -z "$QUIRKS_PATH" ]]; then
+  if [[ -d "$STATE_DIR/quirks" ]]; then
+    QUIRKS_PATH="$STATE_DIR/quirks"
+  else
+    QUIRKS_PATH="$STATE_DIR/quirks.toml"
+  fi
+fi
+INBOX_DIR="${INBOX_DIR:-$STATE_DIR/inbox}"
+CACHE_DIR="$STATE_DIR/cache"
+
+if [[ -z "$WINDOW_HOURS" ]]; then
+  if [[ "$MODE" == "weekly" ]]; then
+    WINDOW_HOURS="168"
+  else
+    WINDOW_HOURS="24"
+  fi
+fi
+
+if [[ -z "$WARN_EXPIRY_HOURS" ]]; then
+  if [[ "$MODE" == "weekly" ]]; then
+    WARN_EXPIRY_HOURS="48"
+  else
+    WARN_EXPIRY_HOURS="24"
+  fi
+fi
+
+mkdir -p "$CACHE_DIR"
+
+EXTRA_CATALOGS_JOINED=""
+if [[ "${#EXTRA_CATALOGS[@]}" -gt 0 ]]; then
+  EXTRA_CATALOGS_JOINED="$(printf '%s\n' "${EXTRA_CATALOGS[@]}")"
+fi
+
+export CD_MODE="$MODE"
+export CD_ACK_SNAPSHOT="$ACK_SNAPSHOT"
+export CD_EXIT_ON_DELTA="$EXIT_CODE_ON_DELTA"
+export CD_BOOTSTRAP_DIFF="$BOOTSTRAP_DIFF"
+export CD_QUIET="$QUIET"
+export CD_STATE_DIR="$STATE_DIR"
+export CD_LEDGER_PATH="$LEDGER_PATH"
+export CD_CHANNELS_FILE="$CHANNELS_FILE"
+export CD_QUIRKS_PATH="$QUIRKS_PATH"
+export CD_INBOX_DIR="$INBOX_DIR"
+export CD_CACHE_DIR="$CACHE_DIR"
+export CD_OUT_FILE="$OUT_FILE"
+export CD_NOW_ISO="$NOW_ISO"
+export CD_WINDOW_HOURS="$WINDOW_HOURS"
+export CD_WARN_EXPIRY_HOURS="$WARN_EXPIRY_HOURS"
+export CD_PRICE_PCT="$PRICE_THRESHOLD_PCT"
+export CD_FAIL_PCT="$FAIL_THRESHOLD_PCT"
+export CD_THROTTLE_PCT="$THROTTLE_THRESHOLD_PCT"
+export CD_EXTRA_CATALOGS="$EXTRA_CATALOGS_JOINED"
+
+python3 - <<'PYEOF'
+import datetime
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.request
+from collections import defaultdict
+
+# ---------------------------------------------------------------------------
+# 1. Minimal Zero-Dependency TOML Parser (uses Python 3.11+ tomllib if present,
+#    falls back to built-in parser supporting top-level keys, [table], [[aot]])
+# ---------------------------------------------------------------------------
+try:
+    import tomllib  # Python 3.11+
+
+    def load_toml_file(path):
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+except ImportError:
+    def _strip_toml_comment(line):
+        in_str = False
+        quote_ch = ""
+        escaped = False
+        for i, ch in enumerate(line):
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote_ch:
+                    in_str = False
+            else:
+                if ch in ('"', "'"):
+                    in_str = True
+                    quote_ch = ch
+                elif ch == "#":
+                    return line[:i]
+        return line
+
+    def _parse_toml_val(raw):
+        s = raw.strip()
+        if not s:
+            return ""
+        if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+            if s.startswith('"'):
+                return bytes(s[1:-1], "utf-8").decode("unicode_escape")
+            return s[1:-1]
+        if s.lower() == "true":
+            return True
+        if s.lower() == "false":
+            return False
+        if s.startswith("[") and s.endswith("]"):
+            inner = s[1:-1].strip()
+            if not inner:
+                return []
+            parts, cur, in_q, q_ch = [], [], False, ""
+            for ch in inner:
+                if in_q:
+                    cur.append(ch)
+                    if ch == q_ch:
+                        in_q = False
+                else:
+                    if ch in ('"', "'"):
+                        in_q = True
+                        q_ch = ch
+                        cur.append(ch)
+                    elif ch == ",":
+                        parts.append("".join(cur).strip())
+                        cur = []
+                    else:
+                        cur.append(ch)
+            if cur:
+                parts.append("".join(cur).strip())
+            return [_parse_toml_val(p) for p in parts if p]
+        if re.match(r"^[+-]?\d+$", s):
+            return int(s)
+        if re.match(r"^[+-]?(\d+\.\d*|\.\d+)([eE][+-]?\d+)?$", s):
+            return float(s)
+        return s
+
+    def load_toml_file(path):
+        root = {}
+        target = root
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        i = 0
+        while i < len(lines):
+            line = _strip_toml_comment(lines[i]).strip()
+            i += 1
+            if not line:
+                continue
+            if line.startswith("[[") and line.endswith("]]"):
+                key = line[2:-2].strip()
+                arr = root.setdefault(key, [])
+                obj = {}
+                arr.append(obj)
+                target = obj
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                key = line[1:-1].strip()
+                target = root.setdefault(key, {})
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                while v.startswith("[") and not v.endswith("]") and i < len(lines):
+                    nxt = _strip_toml_comment(lines[i]).strip()
+                    i += 1
+                    v += " " + nxt
+                target[k] = _parse_toml_val(v)
+        return root
+
+
+# ---------------------------------------------------------------------------
+# 2. Time & Environment Helpers
+# ---------------------------------------------------------------------------
+def parse_iso_utc(s):
+    if not s or not isinstance(s, str):
+        return None
+    txt = s.strip()
+    if not txt:
+        return None
+    try:
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", txt):
+            dt = datetime.datetime.strptime(txt, "%Y-%m-%d")
+            return dt.replace(tzinfo=datetime.timezone.utc)
+        if txt.endswith("Z"):
+            txt = txt[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+MODE = os.environ["CD_MODE"]
+ACK_SNAPSHOT = os.environ["CD_ACK_SNAPSHOT"] == "1"
+EXIT_ON_DELTA = os.environ["CD_EXIT_ON_DELTA"] == "1"
+BOOTSTRAP_DIFF = os.environ["CD_BOOTSTRAP_DIFF"] == "1"
+QUIET = os.environ["CD_QUIET"] == "1"
+
+CACHE_DIR = os.environ["CD_CACHE_DIR"]
+LEDGER_PATH = os.environ["CD_LEDGER_PATH"]
+CHANNELS_FILE = os.environ["CD_CHANNELS_FILE"]
+QUIRKS_PATH = os.environ["CD_QUIRKS_PATH"]
+INBOX_DIR = os.environ["CD_INBOX_DIR"]
+OUT_FILE = os.environ["CD_OUT_FILE"]
+
+WINDOW_HOURS = float(os.environ["CD_WINDOW_HOURS"])
+WARN_EXPIRY_HOURS = float(os.environ["CD_WARN_EXPIRY_HOURS"])
+PRICE_PCT_THRESH = float(os.environ["CD_PRICE_PCT"])
+FAIL_PCT_THRESH = float(os.environ["CD_FAIL_PCT"])
+THROTTLE_PCT_THRESH = float(os.environ["CD_THROTTLE_PCT"])
+
+now_override = os.environ.get("CD_NOW_ISO", "").strip()
+if now_override:
+    NOW = parse_iso_utc(now_override)
+    if NOW is None:
+        sys.stderr.write(f"ERROR: Invalid --now timestamp '{now_override}'\n")
+        sys.exit(1)
+else:
+    NOW = datetime.datetime.now(datetime.timezone.utc)
+
+WINDOW_START = NOW - datetime.timedelta(hours=WINDOW_HOURS)
+EXPIRY_HORIZON = NOW + datetime.timedelta(hours=WARN_EXPIRY_HOURS)
+
+# Handle --ack-snapshot immediately
+if ACK_SNAPSHOT:
+    promoted = 0
+    for latest_path in sorted(glob.glob(os.path.join(CACHE_DIR, "latest_*.json"))):
+        base_name = os.path.basename(latest_path).replace("latest_", "baseline_", 1)
+        dst = os.path.join(CACHE_DIR, base_name)
+        shutil.copyfile(latest_path, dst)
+        promoted += 1
+    print(f"[COLLECT-DIFF] Acknowledged {promoted} catalog snapshot(s) in {CACHE_DIR}")
+    sys.exit(0)
+
+# ---------------------------------------------------------------------------
+# 3. Load Channels & Quirks Configuration
+# ---------------------------------------------------------------------------
+DEFAULT_WATCH_REGEX = r"(gemini-[345]|gpt-[567]|codex|claude-[345]|neon|carbon|hydrogen|astra|sol|terra)"
+watch_pattern = DEFAULT_WATCH_REGEX
+channels_cfg = []
+
+if os.path.isfile(CHANNELS_FILE):
+    try:
+        raw_ch = load_toml_file(CHANNELS_FILE)
+        if isinstance(raw_ch.get("watch_pattern"), str) and raw_ch["watch_pattern"].strip():
+            watch_pattern = raw_ch["watch_pattern"].strip()
+        if isinstance(raw_ch.get("channels"), list):
+            channels_cfg.extend(raw_ch["channels"])
+    except Exception as exc:
+        sys.stderr.write(f"WARN: Failed parsing {CHANNELS_FILE}: {exc}\n")
+
+extra_raw = os.environ.get("CD_EXTRA_CATALOGS", "").strip()
+if extra_raw:
+    for line in extra_raw.splitlines():
+        if "=" not in line:
+            sys.stderr.write(f"ERROR: --catalog expects id=url_or_file, got '{line}'\n")
+            sys.exit(1)
+        cid, curl_val = line.split("=", 1)
+        replaced = False
+        for c in channels_cfg:
+            if c.get("id") == cid.strip():
+                c["catalog_url"] = curl_val.strip()
+                replaced = True
+                break
+        if not replaced:
+            channels_cfg.append({"id": cid.strip(), "catalog_url": curl_val.strip(), "status": "healthy"})
+
+watch_re = re.compile(watch_pattern, re.IGNORECASE)
+
+quirks_list = []
+if os.path.isdir(QUIRKS_PATH):
+    q_files = sorted(glob.glob(os.path.join(QUIRKS_PATH, "*.toml")))
+elif os.path.isfile(QUIRKS_PATH):
+    q_files = [QUIRKS_PATH]
+else:
+    q_files = []
+
+for qf in q_files:
+    try:
+        qdata = load_toml_file(qf)
+        items = qdata.get("quirks", [])
+        if isinstance(items, list):
+            for item in items:
+                item["_source_file"] = os.path.basename(qf)
+                quirks_list.append(item)
+    except Exception as exc:
+        sys.stderr.write(f"WARN: Failed parsing quirk file {qf}: {exc}\n")
+
+
+# ---------------------------------------------------------------------------
+# 4. Catalog Fetch, Filter (1.5MB -> <2KB) & Structural Diff
+# ---------------------------------------------------------------------------
+def to_per_million(val):
+    if val is None or val == "":
+        return None
+    try:
+        f = float(val)
+    except (ValueError, TypeError):
+        return None
+    if f < 0:
+        return None
+    # OpenRouter / LiteLLM report per-token (e.g. 0.0000025 -> $2.50/1M); some APIs report per-1M directly
+    if 0 < f < 0.01:
+        return round(f * 1_000_000, 4)
+    return round(f, 4)
+
+
+def fetch_raw_json(url_or_path, auth_env=""):
+    if url_or_path.startswith("file://"):
+        local_p = url_or_path[7:]
+        with open(local_p, "r", encoding="utf-8") as f:
+            return json.load(f)
+    if os.path.isfile(url_or_path):
+        with open(url_or_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    token = os.environ.get(auth_env, "").strip() if auth_env else ""
+    if shutil.which("curl"):
+        cmd = ["curl", "-fsSL", "--connect-timeout", "5", "--max-time", "15"]
+        if token:
+            cmd.extend(["-H", f"Authorization: Bearer {token}"])
+        cmd.append(url_or_path)
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"curl exit {proc.returncode}: {proc.stderr.strip()[:140]}")
+        return json.loads(proc.stdout)
+    else:
+        headers = {"User-Agent": "t3-dispatch-collector/2.0"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url_or_path, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+
+def normalize_catalog(payload, ch_watch_re):
+    items = []
+    if isinstance(payload, dict):
+        if isinstance(payload.get("data"), list):
+            items = payload["data"]
+        elif isinstance(payload.get("models"), list):
+            items = payload["models"]
+    elif isinstance(payload, list):
+        items = payload
+
+    filtered = {}
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        mid = str(entry.get("id") or entry.get("name") or "").strip()
+        if not mid or not ch_watch_re.search(mid):
+            continue
+        ctx = entry.get("context_length") or entry.get("context_window") or entry.get("max_input_tokens") or 0
+        try:
+            ctx = int(ctx)
+        except (ValueError, TypeError):
+            ctx = 0
+
+        pricing = entry.get("pricing") if isinstance(entry.get("pricing"), dict) else {}
+        in_price = to_per_million(
+            pricing.get("prompt")
+            if "prompt" in pricing
+            else (pricing.get("input") if "input" in pricing else entry.get("input_cost_per_token"))
+        )
+        out_price = to_per_million(
+            pricing.get("completion")
+            if "completion" in pricing
+            else (pricing.get("output") if "output" in pricing else entry.get("output_cost_per_token"))
+        )
+        cache_price = to_per_million(pricing.get("input_cache_read"))
+        ratio = entry.get("model_ratio")
+        if in_price is None and ratio is not None:
+            try:
+                in_price = round(float(ratio) * 2.0, 4)
+            except (ValueError, TypeError):
+                pass
+
+        filtered[mid] = {
+            "context_length": ctx,
+            "input_per_1m": in_price,
+            "output_per_1m": out_price,
+            "cache_per_1m": cache_price,
+        }
+    return filtered
+
+
+catalog_deltas = []
+catalog_warnings = []
+bootstrapped_channels = []
+
+for ch in channels_cfg:
+    cid = str(ch.get("id") or "unnamed").strip()
+    status = str(ch.get("status") or "healthy").strip().lower()
+    cat_url = str(ch.get("catalog_url") or "").strip()
+    if not cat_url or status == "disabled":
+        continue
+
+    ch_re = re.compile(ch["watch_pattern"], re.IGNORECASE) if ch.get("watch_pattern") else watch_re
+    auth_env = str(ch.get("auth_env") or "").strip()
+    try:
+        raw_payload = fetch_raw_json(cat_url, auth_env=auth_env)
+        norm = normalize_catalog(raw_payload, ch_re)
+    except Exception as exc:
+        catalog_warnings.append(f"`{cid}` fetch failed ({exc})")
+        continue
+
+    safe_cid = re.sub(r"[^a-zA-Z0-9_.-]", "_", cid)
+    latest_file = os.path.join(CACHE_DIR, f"latest_{safe_cid}.json")
+    baseline_file = os.path.join(CACHE_DIR, f"baseline_{safe_cid}.json")
+
+    with open(latest_file, "w", encoding="utf-8") as f:
+        json.dump(norm, f, indent=2, sort_keys=True)
+
+    if not os.path.isfile(baseline_file):
+        shutil.copyfile(latest_file, baseline_file)
+        bootstrapped_channels.append((cid, len(norm)))
+        if BOOTSTRAP_DIFF:
+            for mid, spec in sorted(norm.items()):
+                catalog_deltas.append(
+                    f"[BOOTSTRAP `{cid}`] `{mid}` ctx={spec['context_length']} in=${spec['input_per_1m']}/1M out=${spec['output_per_1m']}/1M"
+                )
+        continue
+
+    with open(baseline_file, "r", encoding="utf-8") as f:
+        old_norm = json.load(f)
+
+    all_ids = sorted(set(old_norm.keys()) | set(norm.keys()))
+    for mid in all_ids:
+        if mid not in old_norm:
+            s = norm[mid]
+            p_str = f"in=${s['input_per_1m']}/1M out=${s['output_per_1m']}/1M" if s["input_per_1m"] is not None else "price=n/a"
+            catalog_deltas.append(f"[NEW_MODEL `{cid}`] `{mid}` (ctx={s['context_length']}, {p_str})")
+        elif mid not in norm:
+            catalog_deltas.append(f"[REMOVED_MODEL `{cid}`] `{mid}` disappeared from catalog")
+        else:
+            o = old_norm[mid]
+            n = norm[mid]
+            if o.get("context_length", 0) != n.get("context_length", 0) and (o.get("context_length") or n.get("context_length")):
+                catalog_deltas.append(
+                    f"[CONTEXT_SHIFT `{cid}`] `{mid}` context_length `{o.get('context_length')} -> {n.get('context_length')}`"
+                )
+            for field, label in (("input_per_1m", "input"), ("output_per_1m", "output"), ("cache_per_1m", "cache_read")):
+                ov, nv = o.get(field), n.get(field)
+                if ov is not None and nv is not None and ov != nv:
+                    if ov == 0:
+                        pct = 100.0
+                    else:
+                        pct = ((nv - ov) / ov) * 100.0
+                    if abs(pct) >= PRICE_PCT_THRESH:
+                        sign = "+" if pct > 0 else ""
+                        catalog_deltas.append(
+                            f"[PRICE_SHIFT `{cid}`] `{mid}` {label} `${ov} -> ${nv}/1M` ({sign}{pct:.1f}%)"
+                        )
+
+
+# ---------------------------------------------------------------------------
+# 5. Channel Promo / Cooldown & Quirk TTL Lifecycle Audit
+# ---------------------------------------------------------------------------
+channel_expiry_alerts = []
+for ch in channels_cfg:
+    cid = str(ch.get("id") or "unnamed").strip()
+    mult = ch.get("cost_multiplier", 1.0)
+    for field, tag in (("expires_at", "PROMO_EXPIRY"), ("cooldown_until", "COOLDOWN_END")):
+        dt = parse_iso_utc(str(ch.get(field) or ""))
+        if dt is None:
+            continue
+        rem_h = (dt - NOW).total_seconds() / 3600.0
+        if rem_h <= 0:
+            channel_expiry_alerts.append(
+                f"[{tag}_EXPIRED] channel=`{cid}` (multiplier={mult}) expired {-rem_h:.1f}h ago ({ch.get(field)})"
+            )
+        elif dt <= EXPIRY_HORIZON:
+            channel_expiry_alerts.append(
+                f"[{tag}_SOON] channel=`{cid}` (multiplier={mult}) expires in {rem_h:.1f}h ({ch.get(field)})"
+            )
+
+quirk_ttl_alerts = []
+brief_quirks_by_model = defaultdict(list)
+
+for q in quirks_list:
+    qid = str(q.get("id") or "unnamed-quirk")
+    qmodel = str(q.get("model") or "unknown")
+    qstatus = str(q.get("status") or "trial").lower()
+    qlever = str(q.get("lever") or "brief").lower()
+    qrule = str(q.get("rule") or "").strip()
+
+    if qstatus in ("expired", "rejected"):
+        continue
+
+    if qlever == "brief" and qrule:
+        brief_quirks_by_model[qmodel].append((qid, qrule))
+
+    exp_dt = parse_iso_utc(str(q.get("expires_at") or ""))
+    if exp_dt is None and q.get("created_at") and q.get("ttl_days"):
+        c_dt = parse_iso_utc(str(q.get("created_at")))
+        if c_dt is not None:
+            exp_dt = c_dt + datetime.timedelta(days=float(q["ttl_days"]))
+
+    if exp_dt is not None:
+        rem_h = (exp_dt - NOW).total_seconds() / 3600.0
+        if rem_h <= 0:
+            quirk_ttl_alerts.append((qid, qmodel, qstatus, qlever, f"EXPIRED {-rem_h:.1f}h ago"))
+        elif exp_dt <= EXPIRY_HORIZON:
+            quirk_ttl_alerts.append((qid, qmodel, qstatus, qlever, f"EXPIRES in {rem_h:.1f}h"))
+
+quirk_budget_alerts = []
+for qmodel, entries in sorted(brief_quirks_by_model.items()):
+    rule_count = len(entries)
+    word_count = sum(len(r.split()) for _, r in entries)
+    if rule_count > 4 or word_count > 120:
+        quirk_budget_alerts.append(
+            f"`{qmodel}` brief guardrail budget exceeded: {rule_count}/4 rules, {word_count}/120 words"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 6. Parse & Aggregate Local 1st-Party Ledger (outcomes.jsonl)
+# ---------------------------------------------------------------------------
+records_in_window = []
+corrupt_lines = 0
+
+if os.path.isfile(LEDGER_PATH):
+    with open(LEDGER_PATH, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                corrupt_lines += 1
+                continue
+            ts_dt = parse_iso_utc(obj.get("ts", ""))
+            if ts_dt is None:
+                continue
+            if WINDOW_START <= ts_dt <= NOW + datetime.timedelta(minutes=5):
+                obj["_dt"] = ts_dt
+                records_in_window.append(obj)
+
+records_in_window.sort(key=lambda r: r["_dt"])
+
+# Group by (model, channel) for channel reliability & downgrade isolation
+mc_stats = defaultdict(lambda: {
+    "runs": 0, "passes": 0, "fails": 0, "429_runs": 0, "429_total": 0,
+    "consec_shortcut_or_scope": 0, "max_consec_bad": 0, "reasons": defaultdict(int),
+    "dur_sum": 0
+})
+
+# Group by (model, domain, effort) for weekly empirical win-rate matrix
+mde_stats = defaultdict(lambda: {
+    "runs": 0, "passes": 0, "scope_fails": 0, "shortcut_fails": 0,
+    "cmd_fails": 0, "empty_fails": 0, "turns_sum": 0, "alt_rev": 0,
+    "shortcut_cats": defaultdict(int)
+})
+
+model_overall_pass_rate = {}
+model_channel_rates = defaultdict(dict)
+
+for rec in records_in_window:
+    model = str(rec.get("model") or "unknown")
+    channel = str(rec.get("channel") or "default")
+    effort = str(rec.get("effort") or "unspecified")
+    domain = str(rec.get("domain") or "general")
+    stage1 = str(rec.get("stage1") or "UNKNOWN")
+    detail = str(rec.get("detail") or "")
+    h429 = int(rec.get("http_429") or 0)
+    turns = int(rec.get("turns") or 0)
+    dur = int(rec.get("duration_s") or 0)
+
+    mc = mc_stats[(model, channel)]
+    if stage1 == "UNAVAILABLE_QUOTA":
+        mc["quota_events"] = mc.get("quota_events", 0) + 1
+        continue
+    mc["runs"] += 1
+    mc["dur_sum"] += dur
+    if h429 > 0:
+        mc["429_runs"] += 1
+        mc["429_total"] += h429
+    if stage1 == "PASS":
+        mc["passes"] += 1
+        mc["consec_shortcut_or_scope"] = 0
+    else:
+        mc["fails"] += 1
+        mc["reasons"][stage1] += 1
+        if stage1 in ("FAIL_SHORTCUT", "FAIL_SCOPE"):
+            mc["consec_shortcut_or_scope"] += 1
+            if mc["consec_shortcut_or_scope"] > mc["max_consec_bad"]:
+                mc["max_consec_bad"] = mc["consec_shortcut_or_scope"]
+        else:
+            mc["consec_shortcut_or_scope"] = 0
+
+    # Edit tasks populate the engineering win-rate matrix
+    if rec.get("mode", "edit") == "edit":
+        st = mde_stats[(model, domain, effort)]
+        st["runs"] += 1
+        st["turns_sum"] += turns
+        if rec.get("needs_alt_review"):
+            st["alt_rev"] += 1
+        if stage1 == "PASS":
+            st["passes"] += 1
+        elif stage1 == "FAIL_SCOPE":
+            st["scope_fails"] += 1
+        elif stage1 == "FAIL_SHORTCUT":
+            st["shortcut_fails"] += 1
+            for cat in re.findall(r"([a-z_]+)@", detail):
+                st["shortcut_cats"][cat] += 1
+        elif stage1 == "FAIL_CMD":
+            st["cmd_fails"] += 1
+        elif stage1 == "FAIL_EMPTY_DIFF":
+            st["empty_fails"] += 1
+
+for (model, channel), st in mc_stats.items():
+    if st["runs"] > 0:
+        model_channel_rates[model][channel] = (st["passes"] / st["runs"]) * 100.0
+
+telemetry_anomalies = []
+for (model, channel), st in sorted(mc_stats.items()):
+    runs = st["runs"]
+    if runs == 0:
+        continue
+    fail_pct = (st["fails"] / runs) * 100.0
+    t429_pct = (st["429_runs"] / runs) * 100.0
+
+    if (runs >= 2 and t429_pct >= THROTTLE_PCT_THRESH) or st["429_total"] >= 3:
+        telemetry_anomalies.append(
+            f"[THROTTLE_SPIKE] `{model}@{channel}` hit 429 in {st['429_runs']}/{runs} runs ({t429_pct:.0f}%, total_429={st['429_total']})"
+        )
+
+    if (st["fails"] >= 2 and fail_pct >= FAIL_PCT_THRESH) or st["max_consec_bad"] >= 2:
+        # Cross-channel isolation check: is another channel healthy for the same model?
+        peer_healthy = [
+            f"{peer_ch}={rate:.0f}%"
+            for peer_ch, rate in model_channel_rates[model].items()
+            if peer_ch != channel and mc_stats[(model, peer_ch)]["runs"] >= 2 and rate >= 80.0
+        ]
+        reason_str = ",".join(f"{k}:{v}" for k, v in sorted(st["reasons"].items()))
+        if peer_healthy:
+            telemetry_anomalies.append(
+                f"[SUSPECTED_CHANNEL_DEGRADATION] `{model}@{channel}` failed {st['fails']}/{runs} ({fail_pct:.0f}%, {reason_str}) while healthy on {', '.join(peer_healthy)} -> recommend channel cooldown"
+            )
+        else:
+            telemetry_anomalies.append(
+                f"[MODEL_FAILURE_SPIKE] `{model}@{channel}` failed {st['fails']}/{runs} ({fail_pct:.0f}%, {reason_str}, max_consec_shortcut_or_scope={st['max_consec_bad']})"
+            )
+
+
+# ---------------------------------------------------------------------------
+# 7. Scan Inbox Notes (inbox/*.md, excluding README.md and processed/)
+# ---------------------------------------------------------------------------
+inbox_notes = []
+urgent_inbox_notes = []
+
+if os.path.isdir(INBOX_DIR):
+    for p in sorted(glob.glob(os.path.join(INBOX_DIR, "*.md"))):
+        bname = os.path.basename(p)
+        if bname.lower() == "readme.md":
+            continue
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            raw_lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+        preview = " / ".join(raw_lines[:3])[:220]
+        is_urgent = any(
+            re.search(r"(\[URGENT\]|priority:\s*(urgent|immediate)|\[IMMEDIATE\])", ln, re.IGNORECASE)
+            for ln in raw_lines[:6]
+        )
+        entry = {"file": bname, "preview": preview, "urgent": is_urgent}
+        inbox_notes.append(entry)
+        if is_urgent:
+            urgent_inbox_notes.append(entry)
+
+
+# ---------------------------------------------------------------------------
+# 8. Render Mode-Specific Output & Enforce Zero-Noise Daily Exit Contract
+# ---------------------------------------------------------------------------
+def emit_output(text, has_actionable_delta):
+    if OUT_FILE:
+        os.makedirs(os.path.dirname(os.path.abspath(OUT_FILE)), exist_ok=True)
+        with open(OUT_FILE, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+    if text == "NO_DELTA" and QUIET:
+        pass
+    else:
+        print(text)
+    if EXIT_ON_DELTA and has_actionable_delta:
+        sys.exit(10)
+    sys.exit(0)
+
+
+if MODE == "daily":
+    has_daily_signal = bool(
+        catalog_deltas
+        or channel_expiry_alerts
+        or telemetry_anomalies
+        or urgent_inbox_notes
+    )
+    if not has_daily_signal:
+        emit_output("NO_DELTA", False)
+
+    out = []
+    out.append(f"# Daily Dispatch Pulse ({NOW.strftime('%Y-%m-%d %H:%M UTC')}, window={int(WINDOW_HOURS)}h)")
+    if catalog_deltas:
+        out.append("\n## 1. Channel Catalog & Pricing Deltas")
+        for d in catalog_deltas[:15]:
+            out.append(f"- {d}")
+    if channel_expiry_alerts:
+        out.append("\n## 2. Promo Discount & Cooldown Expiries")
+        for a in channel_expiry_alerts:
+            out.append(f"- {a}")
+    if telemetry_anomalies:
+        out.append("\n## 3. Local 24h Telemetry Anomalies")
+        for t in telemetry_anomalies:
+            out.append(f"- {t}")
+    if urgent_inbox_notes:
+        out.append("\n## 4. Urgent Inbox Notes")
+        for n in urgent_inbox_notes:
+            out.append(f"- `{n['file']}`: {n['preview']}")
+    if catalog_warnings:
+        out.append("\n## Fetch Warnings")
+        for w in catalog_warnings:
+            out.append(f"- {w}")
+    out.append(
+        "\n> Action: Update `channels.toml` -> run `scripts/compile.sh` -> run `scripts/collect-diff.sh --ack-snapshot`."
+    )
+    emit_output("\n".join(out), True)
+
+else:
+    # WEEKLY EMPIRICAL AUDIT DIGEST
+    has_weekly_delta = bool(
+        catalog_deltas
+        or channel_expiry_alerts
+        or quirk_ttl_alerts
+        or quirk_budget_alerts
+        or telemetry_anomalies
+        or inbox_notes
+    )
+    out = []
+    out.append(f"# Weekly Empirical Routing & Guardrail Digest ({NOW.strftime('%Y-%m-%d')}, window={int(WINDOW_HOURS)}h)")
+    out.append(
+        f"Window: `{WINDOW_START.strftime('%Y-%m-%d %H:%MZ')}` -> `{NOW.strftime('%Y-%m-%d %H:%MZ')}` | "
+        f"Recorded runs: `{len(records_in_window)}` (corrupt lines skipped: `{corrupt_lines}`)"
+    )
+
+    # Section 1: Channel Health & Catalog Diffs
+    out.append("\n## 1. Channel Reliability & Price/Catalog Deltas")
+    if mc_stats:
+        out.append("| Model @ Channel | Runs | Stage-1 Pass | 429 Runs | Avg Dur | Status Note |")
+        out.append("| :--- | ---: | ---: | ---: | ---: | :--- |")
+        for (model, ch_id), st in sorted(mc_stats.items()):
+            runs = st["runs"]
+            q_ev = st.get("quota_events", 0)
+            pr = (st["passes"] / runs) * 100.0 if runs else 0.0
+            pr_str = f"{pr:.0f}%" if runs else "-"
+            avg_d = st["dur_sum"] / runs if runs else 0.0
+            peers = [
+                p_ch for p_ch, p_rate in model_channel_rates[model].items()
+                if runs > 0 and p_ch != ch_id and mc_stats[(model, p_ch)]["runs"] >= 2 and (p_rate - pr) >= 25.0
+            ]
+            note = f"DEGRADED vs {','.join(peers)}" if peers else ("THROTTLED" if st["429_runs"] >= 2 else "OK")
+            if q_ev:
+                note = f"{note} (quota_rerouted={q_ev})" if runs else f"quota_rerouted={q_ev} (0% win-rate penalty)"
+            out.append(f"| `{model}@{ch_id}` | {runs} | {pr_str} | {st['429_runs']} ({st['429_total']}) | {avg_d:.1f}s | {note} |")
+    else:
+        out.append("- No execution records in `outcomes.jsonl` for this window.")
+
+    if catalog_deltas:
+        out.append("\n**Catalog / Price Shifts vs Baseline:**")
+        for d in catalog_deltas[:25]:
+            out.append(f"- {d}")
+    else:
+        out.append("- Catalog & watched pricing: `0` deltas vs acknowledged baseline.")
+
+    if channel_expiry_alerts:
+        for a in channel_expiry_alerts:
+            out.append(f"- {a}")
+
+    # Section 2: Model x Domain x Effort Win-Rate Matrix
+    out.append("\n## 2. Model × Domain × Effort Empirical Matrix (Edit Tasks)")
+    if mde_stats:
+        out.append("| Model | Domain | Effort | Runs | Win% | Scope / Shortcut / Cmd / Empty | Avg Turns | Top Shortcut Signatures |")
+        out.append("| :--- | :--- | :--- | ---: | ---: | :--- | ---: | :--- |")
+        for (model, domain, effort), st in sorted(mde_stats.items()):
+            runs = st["runs"]
+            win_pct = (st["passes"] / runs) * 100.0 if runs else 0.0
+            avg_t = st["turns_sum"] / runs if runs else 0.0
+            brk = f"{st['scope_fails']} / {st['shortcut_fails']} / {st['cmd_fails']} / {st['empty_fails']}"
+            top_sc = ", ".join(f"{k}({v})" for k, v in sorted(st["shortcut_cats"].items(), key=lambda x: -x[1])[:3]) or "-"
+            out.append(f"| `{model}` | `{domain}` | `{effort}` | {runs} | {win_pct:.0f}% | {brk} | {avg_t:.1f} | {top_sc} |")
+    else:
+        out.append("- No edit-mode runs recorded in this window.")
+
+    # Section 3: Quirk TTL Promotion/Expiration & 120-Word Budget Check
+    out.append("\n## 3. Quirk Lifecycle (Trial -> Active -> Expire) & Guardrail Budget")
+    model_fail_counts = defaultdict(int)
+    model_run_counts = defaultdict(int)
+    for (m, _ch), st in mc_stats.items():
+        model_fail_counts[m] += st["fails"]
+        model_run_counts[m] += st["runs"]
+
+    if quirk_ttl_alerts:
+        for qid, qmodel, qstatus, qlever, ttl_msg in quirk_ttl_alerts:
+            m_runs = model_run_counts.get(qmodel, 0)
+            m_fails = model_fail_counts.get(qmodel, 0)
+            if m_runs >= 3 and m_fails == 0:
+                rec = f"0/{m_runs} local failures -> retire if upstream fixed, or keep active if rule prevented regression"
+            elif m_fails > 0:
+                rec = f"{m_fails}/{m_runs} local failures persist -> harden into `verify-diff.sh` / routing ban or renew"
+            else:
+                rec = f"insufficient local runs ({m_runs}) -> extend trial +14d or retire"
+            out.append(f"- **[{ttl_msg}]** `{qid}` (model=`{qmodel}`, status=`{qstatus}`, lever=`{qlever}`) — {rec}")
+    else:
+        out.append("- Zero quirks expired or expiring within horizon.")
+
+    if quirk_budget_alerts:
+        for ba in quirk_budget_alerts:
+            out.append(f"- **[BUDGET_OVERFLOW]** {ba} (merge rules or push checks down to `verify-diff.sh`)")
+
+    # Section 4: Unprocessed Inbox Notes
+    out.append(f"\n## 4. Unprocessed Inbox Notes ({len(inbox_notes)})")
+    if inbox_notes:
+        for n in inbox_notes:
+            urg = " **[URGENT]**" if n["urgent"] else ""
+            out.append(f"- `{n['file']}`{urg}: {n['preview']}")
+    else:
+        out.append("- Inbox is empty.")
+
+    # Section 5: Auto-Synthesized Noise-Filtered Community Search Queries
+    out.append("\n## 5. Targeted High-SNR Community Search Queries (Zero-Fluff Syntax)")
+    queries = []
+    seen_q = set()
+    for (model, domain, _eff), st in sorted(mde_stats.items(), key=lambda x: (x[1]["passes"] / max(1, x[1]["runs"]))):
+        fails = st["runs"] - st["passes"]
+        if fails <= 0:
+            continue
+        if st["shortcut_cats"]:
+            top_sig = sorted(st["shortcut_cats"].items(), key=lambda x: -x[1])[0][0]
+            sig_terms = {
+                "type_suppress": '"ts-ignore" OR "as any" OR "type: ignore"',
+                "assertion_erosion": '"delete test" OR "assertion" OR "weaken test"',
+                "test_skip": '"skip test" OR "pytest.mark.skip" OR ".skip("',
+                "lint_suppress": '"eslint-disable" OR "noqa" OR "allow(dead_code)"',
+                "test_env_backdoor": '"NODE_ENV" OR "reward hacking" OR "fake test"',
+            }.get(top_sig, f'"{top_sig}"')
+            q = f'"{model}" ("codex" OR "claude code" OR "t3" OR "aider") ({sig_terms})'
+        else:
+            dom_clean = domain.replace("-", " ")
+            q = f'"{model}" ("{dom_clean}") ("regression" OR "tool loop" OR "blind spot" OR "effort")'
+        if q not in seen_q:
+            seen_q.add(q)
+            queries.append(q)
+
+    for d in catalog_deltas:
+        m = re.search(r"\[NEW_MODEL [^\]]+\] `([^`]+)`", d)
+        if m:
+            new_mid = m.group(1).split("/")[-1]
+            q = f'"{new_mid}" ("codex" OR "claude code" OR "terminal-bench" OR "aider") ("ttft" OR "blind spot" OR "outperforms")'
+            if q not in seen_q:
+                seen_q.add(q)
+                queries.append(q)
+
+    if queries:
+        for q in queries[:6]:
+            out.append(f"- `{q}`")
+    else:
+        out.append("- No local failure spikes or newly launched watched models requiring external search this week.")
+
+    if catalog_warnings:
+        out.append("\n## Fetch Warnings")
+        for w in catalog_warnings:
+            out.append(f"- {w}")
+
+    emit_output("\n".join(out), has_weekly_delta)
+PYEOF

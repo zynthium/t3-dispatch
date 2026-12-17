@@ -1,0 +1,105 @@
+# Empirical Model Quirks, Anti-Drift Guardrails & 4-Lever Control Rules
+# Lives in ~/.config/t3-dispatch/quirks.toml — preserved across all t3-dispatch upgrades!
+#
+# 4-Lever Priority (Zero-Token First):
+#   lever = "channel" | "routing" | "gate"  -> 0 subagent prompt tokens!
+#   lever = "brief"                         -> Injected into delegate_task brief (hard cap: <= 4 rules & <= 120 words/model)
+
+[[quirks]]
+id = "neon-batch-reads"
+model = "gemini-4-neon"
+domain = "all"
+lever = "brief"
+status = "active"
+created_at = "2026-12-16"
+ttl_days = 60
+evidence = "server-side 6-8s TTFT floor penalizes serial single-file reads"
+rule = "Batch file reads and searches in parallel on turn 1; cap exploration at <= 8 tool rounds."
+
+[[quirks]]
+id = "neon-stop-when-blocked"
+model = "gemini-4-neon"
+domain = "all"
+lever = "brief"
+status = "active"
+created_at = "2026-12-16"
+ttl_days = 60
+evidence = "high-confidence shortcutting under ambiguous cross-module constraints"
+rule = "Obey Non-Goals strictly; if blocked by out-of-scope contracts, stop as Blocked with path:line instead of faking green checks."
+
+[[quirks]]
+id = "carbon-no-reread-or-creep"
+model = "gemini-4-carbon"
+domain = "all"
+lever = "brief"
+status = "active"
+created_at = "2026-12-16"
+ttl_days = 60
+evidence = "39% community trace line-reread rate and opportunistic scope creep"
+rule = "Touch only listed anchors; never re-read viewed line ranges, and abort after 2 consecutive turns with zero new failing evidence."
+
+[[quirks]]
+id = "hydrogen-atomic-only"
+model = "gemini-4-hydrogen"
+domain = "all"
+lever = "brief"
+status = "active"
+created_at = "2026-12-16"
+ttl_days = 60
+evidence = "misses subtle multi-file invariants"
+rule = "Execute only explicit atomic edits; stop and report immediately if any symbol or requirement is ambiguous."
+
+[[quirks]]
+id = "gpt6-anchor-discipline"
+model = "gpt-6.3-astra"
+domain = "all"
+lever = "brief"
+status = "active"
+created_at = "2026-12-16"
+ttl_days = 60
+evidence = "quality and cost degrade when scanning unrelated directories past 272K"
+rule = "Stay anchored to listed paths without broad repo scans; add >= 1 regression assertion for every bug fix."
+
+[[quirks]]
+id = "gpt61-sol-review-evidence"
+model = "gpt-6.1-sol"
+domain = "all"
+lever = "brief"
+status = "active"
+created_at = "2026-12-16"
+ttl_days = 60
+evidence = "ensures high-SNR diff-anchored verification"
+rule = "Anchor all edits and review verdicts to exact path:line evidence; stop as Blocked if cross-module types conflict."
+
+[[quirks]]
+id = "terra-script-boundary"
+model = "gpt-6.1-terra"
+domain = "ui-data"
+lever = "brief"
+status = "active"
+created_at = "2026-12-16"
+ttl_days = 60
+evidence = "specialized visual/data worker"
+rule = "Limit changes to designated UI check or data script paths; report deterministic command outputs only."
+
+[[quirks]]
+id = "claude-concise-diff"
+model = "claude-4.5-sonnet"
+domain = "all"
+lever = "brief"
+status = "active"
+created_at = "2026-12-16"
+ttl_days = 60
+evidence = "prevents unsolicited opportunistic cleanup outside requested hunks"
+rule = "Modify only minimal required hunks in allowlisted files; do not reformat untouched lines or add unrequested abstractions."
+
+[[quirks]]
+id = "gate-ban-todo-mock-hack"
+model = "all"
+domain = "all"
+lever = "gate"
+status = "trial"
+created_at = "2026-12-16"
+ttl_days = 14
+evidence = "catches hardcoded placeholder returns added to bypass failing tests"
+rule = "FIXME_BYPASS_TEST|MOCK_RETURN_HACK"

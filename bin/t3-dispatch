@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# t3-dispatch — Unified Local CLI for T3 Code Role Governance, Quota Snooze, Web UI, MCP & Telemetry
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+BIN_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+ROOT_DIR="$(cd -P "$BIN_DIR/.." && pwd)"
+
+SUBCMD="${1:-help}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+
+case "$SUBCMD" in
+  ui)
+    exec python3 "$ROOT_DIR/lib/web_ui.py" "$@"
+    ;;
+  mcp)
+    exec python3 "$ROOT_DIR/lib/mcp_server.py" "$@"
+    ;;
+  models)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+reg = core.build_registered_models_catalog()
+t3s = reg["t3_settings"]
+sn_cnt = len(reg.get("active_snoozes") or [])
+q_ev = reg.get("telemetry_quota_events_7d", 0)
+orch_cnt = len(reg.get("orchestrator_candidates") or [])
+work_cnt = len(reg.get("worker_candidates") or [])
+print(
+    f"==> T3 Registered Models (settings.json={'OK' if t3s['valid_json'] else 'absent'}, "
+    f"orchestrators={orch_cnt}, workers={work_cnt}, 7d_runs={reg['telemetry_total_runs_7d']}, "
+    f"7d_quota_reroutes={q_ev}, active_snoozes={sn_cnt})"
+)
+print(f"{'Instance:Model':<36} | {'Cap':<3} | {'Roles':<9} | {'SubTier':<8} | {'Quota Status':<18} | {'7d Win%':<11} | {'Prompt'}")
+print("-" * 108)
+for m in reg["models"]:
+    if m["hidden_in_t3"] and not m.get("role_customized") and "--all" not in sys.argv[2:]:
+        continue
+    t = m["telemetry_7d"]
+    w_str = f"{t['win_rate_pct']}% ({t['passes']}/{t['runs']})" if t["runs"] else "-"
+    p = m["personalization"]
+    p_str = f"{p['edit_word_count']}w" if p["edit_word_count"] else "-"
+    tier = m.get("subscription_tier", "standard")
+    cap_lbl = m.get("capability_tier_label", "T2")
+    o_flag = "O" if m.get("can_orchestrate") else "-"
+    w_flag = "W" if m.get("can_delegate") else "-"
+    role_str = f"[{o_flag}/{w_flag}]"
+    sn = m.get("quota_snooze_info")
+    q_str = f"SNOOZED->{sn['reset_at'][11:16]}Z" if (m.get("quota_snoozed") and sn) else "ready"
+    print(f"{m['key']:<36} | {cap_lbl:<3} | {role_str:<9} | {tier:<8} | {q_str:<18} | {w_str:<11} | {p_str}")
+PYEOF
+    ;;
+  role)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import argparse, sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+ap = argparse.ArgumentParser(prog="t3-dispatch role", description="Configure orchestrator/worker eligibility & capability tier")
+ap.add_argument("target", help="<instance>:<model>, <model_id>, or 'all' (with --reset)")
+ap.add_argument("--orch", choices=["on", "off"], help="Enable or disable orchestrator permission")
+ap.add_argument("--worker", choices=["on", "off"], help="Enable or disable worker delegation permission")
+ap.add_argument("--tier", type=int, choices=[1, 2, 3], help="Capability tier: 1 (T1), 2 (T2), or 3 (T3)")
+ap.add_argument("--reset", action="store_true", help="Reset override back to smart defaults")
+ns = ap.parse_args(sys.argv[2:])
+
+res = core.set_model_role_policy(
+    target=ns.target,
+    can_orchestrate=(ns.orch == "on") if ns.orch else None,
+    can_delegate=(ns.worker == "on") if ns.worker else None,
+    capability_tier=ns.tier,
+    reset_default=ns.reset,
+)
+print(f"==> Updated role policy for '{res['target']}': {res['policy']} (symlink_sync={res['symlink_sync']})")
+PYEOF
+    ;;
+  policy)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import argparse, sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+ap = argparse.ArgumentParser(prog="t3-dispatch policy", description="Configure global anti-uphill & caller admission guardrails")
+ap.add_argument("--forbid-uphill", choices=["on", "off"], help="Block weaker orchestrator dispatching stronger worker on edit tasks")
+ap.add_argument("--t2-readonly-t3", choices=["on", "off"], help="Allow T2 orchestrator to call T3 on read-only DEEP_RCA/review")
+ap.add_argument("--block-unknown", choices=["on", "off"], help="Block unregistered or missing caller_model")
+ap.add_argument("--sync-links", action="store_true", help="Synchronize provider SKILL.md symlinks immediately")
+ns = ap.parse_args(sys.argv[2:])
+
+updates = {}
+if ns.forbid_uphill:
+    updates["forbid_uphill_edit"] = (ns.forbid_uphill == "on")
+if ns.t2_readonly_t3:
+    updates["allow_t2_readonly_t3"] = (ns.t2_readonly_t3 == "on")
+if ns.block_unknown:
+    updates["block_unknown_caller"] = (ns.block_unknown == "on")
+
+if updates:
+    res = core.set_global_role_policy(updates)
+    print(f"==> Global role policy updated: {res['global']} (symlink_sync={res['symlink_sync']})")
+elif ns.sync_links:
+    sres = core.sync_provider_skill_symlinks()
+    print(f"==> Provider SKILL.md symlinks synchronized: {sres}")
+else:
+    rp = core.load_role_policy()
+    print(f"==> Global role policy: {rp['global']} (customized_models={len(rp['models'])})")
+PYEOF
+    ;;
+  snooze)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+args = sys.argv[2:]
+if not args or args[0] in ("-h", "--help"):
+    sys.stderr.write("Usage: t3-dispatch snooze <instance_or_instance:model> [5h|24h|ISO-UTC] [reason]\n")
+    sys.exit(1)
+scope = args[0]
+when_spec = args[1] if len(args) >= 2 else "5h"
+reason = " ".join(args[2:]) if len(args) >= 3 else "CLI manual quota snooze"
+entry = core.set_quota_snooze(scope=scope, reset_in=when_spec, reason=reason)
+print(f"==> Snoozed '{entry['scope']}' until {entry['reset_at']} (~{entry['remaining_minutes']}m remaining; 0% win-rate penalty)")
+PYEOF
+    ;;
+  unsnooze)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+args = sys.argv[2:]
+scope = args[0] if args else "all"
+res = core.clear_quota_snooze(scope)
+print(f"==> Cleared quota snooze for: {', '.join(res['cleared']) if res['cleared'] else '(none matched)'} (active_snoozes={res['active_snoozes']})")
+PYEOF
+    ;;
+  sub)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+args = sys.argv[2:]
+if len(args) < 2:
+    sys.stderr.write("Usage: t3-dispatch sub <instance_id> <minimal|standard|premium|metered>\n")
+    sys.exit(1)
+res = core.set_instance_subscription(args[0], args[1])
+print(f"==> Instance '{res['instance_id']}' subscription headroom tier set to '{res['subscription_tier']}'")
+PYEOF
+    ;;
+  doctor)
+    exec env -u BASH_ENV bash "$ROOT_DIR/scripts/doctor.sh" "$@"
+    ;;
+  pulse)
+    exec env -u BASH_ENV bash "$ROOT_DIR/scripts/collect-diff.sh" --daily "$@"
+    ;;
+  weekly)
+    exec env -u BASH_ENV bash "$ROOT_DIR/scripts/collect-diff.sh" --weekly "$@"
+    ;;
+  verify)
+    exec env -u BASH_ENV bash "$ROOT_DIR/scripts/verify-diff.sh" "$@"
+    ;;
+  sync|compile)
+    exec env -u BASH_ENV bash "$ROOT_DIR/scripts/compile.sh" "$@"
+    ;;
+  -h|--help|help|*)
+    cat <<'EOF'
+Usage: t3-dispatch <command> [options]
+
+Commands:
+  ui [--port 7331] [--no-open]                    Launch localhost Web UI for orchestrator/worker checkboxes, Quota Snooze & prompts
+  models [--all]                                  Print T3 registered models, capability tiers (T3/T2/T1), [O/W] roles & 7d win-rates
+  role <target> [--orch on|off] [--worker on|off] [--tier 1|2|3] [--reset]
+                                                  Configure orchestrator/worker eligibility & capability tier for an instance:model
+  policy [--forbid-uphill on|off] [--t2-readonly-t3 on|off] [--sync-links]
+                                                  Configure global anti-uphill guardrails & synchronize provider SKILL.md symlinks
+  snooze <scope> [5h|ISO-UTC] [note]              Park a T3 instance or instance:model on Quota Snooze (0% win-rate penalty)
+  unsnooze [scope|all]                            Clear Quota Snooze immediately for an instance, model, or 'all'
+  sub <instance> <tier>                           Set T3 instance subscription tier (minimal | standard | premium | metered)
+  mcp                                             Run t3-dispatch-mcp stdio server (for T3 Code Settings -> Tools)
+  doctor [--repo <git-dir>]                       Run T3 workbench read-only health, MCP & orphan worktree check
+  pulse                                           Run 24h zero-noise channel price & degradation pulse
+  weekly                                          Generate 7-day empirical win-rate, TTL & inbox digest
+  verify [verify-diff flags]                      Run Stage-1 deterministic verification gate directly
+  sync                                            Recompile thin trigger SKILL.md
+EOF
+    ;;
+esac

@@ -1,0 +1,947 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>t3-dispatch · T3 Code 主控/子模型准入、配额挂起与提示词控制台</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --surface: #eef0f4;
+      --ink: #111827;
+      --muted: #5f6672;
+      --line: #dfe3ea;
+      --accent: #2563eb;
+      --accent-soft: #dbeafe;
+      --ok: #059669;
+      --ok-soft: #d1fae5;
+      --warn: #b45309;
+      --warn-soft: #fef3c7;
+      --err: #dc2626;
+      --err-soft: #fee2e2;
+      --mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1017;
+        --card: #161b26;
+        --surface: #202736;
+        --ink: #e5e7eb;
+        --muted: #9ca3af;
+        --line: #2a3346;
+        --accent: #60a5fa;
+        --accent-soft: #1e3a8a;
+        --ok: #34d399;
+        --ok-soft: #064e3b;
+        --warn: #fbbf24;
+        --warn-soft: #451a03;
+        --err: #f87171;
+        --err-soft: #450a0a;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: var(--sans); background: var(--bg); color: var(--ink); line-height: 1.45; }
+    .wrap { max-width: 1260px; margin: 0 auto; padding: 24px 20px 56px; }
+    header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+    h1 { font-size: 21px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+    .sub { font-size: 13px; color: var(--muted); margin-top: 4px; }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      font-family: var(--sans); font-size: 13px; font-weight: 500;
+      border: 1px solid var(--line); background: var(--card); color: var(--ink);
+      padding: 7px 12px; border-radius: 8px; cursor: pointer;
+    }
+    button:hover { background: var(--surface); }
+    button.sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+    button.primary { background: var(--accent); color: #ffffff; border-color: transparent; }
+    @media (prefers-color-scheme: dark) { button.primary { color: #0b1120; } }
+    button.warn-btn { color: var(--warn); border-color: var(--warn-soft); }
+    button.ok-btn { color: var(--ok); border-color: var(--ok-soft); }
+    button.danger { color: var(--err); border-color: var(--err-soft); }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+    .kpi-lbl { font-size: 12px; color: var(--muted); }
+    .kpi-val { font-size: 21px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .kpi-note { font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .tabs { display: flex; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--line); padding-bottom: 10px; flex-wrap: wrap; }
+    .tab.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin-bottom: 18px; }
+    .card-hd { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); gap: 12px; flex-wrap: wrap; }
+    .card-hd-title { font-size: 13.5px; font-weight: 600; }
+    .card-hd-sub { font-size: 12px; color: var(--muted); }
+    .policy-bar { display: flex; gap: 16px; padding: 11px 16px; border-bottom: 1px solid var(--line); background: var(--surface); flex-wrap: wrap; align-items: center; justify-content: space-between; }
+    .policy-checks { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; font-size: 12.5px; }
+    .policy-checks label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+    .inst-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(265px, 1fr)); gap: 12px; padding: 14px 16px; }
+    .inst-box { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--bg); display: flex; flex-direction: column; gap: 9px; }
+    .inst-box.snoozed { border-color: var(--warn); background: var(--warn-soft); }
+    .inst-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .inst-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .filter-bar { display: flex; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; align-items: center; }
+    .role-cell { display: flex; flex-direction: column; gap: 5px; min-width: 158px; }
+    .role-chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; user-select: none; }
+    input[type="text"], input[type="number"], select, textarea {
+      font-family: var(--sans); font-size: 13px; color: var(--ink);
+      background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 6px 10px;
+    }
+    textarea { width: 100%; min-height: 68px; resize: vertical; font-family: var(--mono); font-size: 12.5px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 11px 13px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { font-size: 12px; font-weight: 600; color: var(--muted); background: var(--surface); }
+    tr:last-child td { border-bottom: none; }
+    tr.row-snoozed td { opacity: 0.78; }
+    .mono { font-family: var(--mono); font-size: 12.5px; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 500; margin: 1px 3px 1px 0; }
+    .b-ok { background: var(--ok-soft); color: var(--ok); }
+    .b-warn { background: var(--warn-soft); color: var(--warn); }
+    .b-err { background: var(--err-soft); color: var(--err); }
+    .b-info { background: var(--accent-soft); color: var(--accent); }
+    .b-neutral { background: var(--surface); color: var(--muted); }
+    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.48); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
+    .modal-bg.open { display: flex; }
+    .modal { background: var(--card); border: 1px solid var(--line); border-radius: 14px; width: 100%; max-width: 640px; padding: 20px 22px; max-height: 90vh; overflow-y: auto; }
+    .modal h2 { margin: 0 0 14px; font-size: 17px; }
+    .field { margin-bottom: 12px; }
+    .field label { display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 500; margin-bottom: 5px; color: var(--muted); }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .preset-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+    .meter { height: 6px; border-radius: 99px; background: var(--surface); overflow: hidden; margin-top: 5px; }
+    .meter-fill { height: 100%; background: var(--ok); transition: width 0.15s ease; }
+    pre.report { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overflow-x: auto; }
+    .toast { position: fixed; bottom: 20px; right: 20px; background: var(--ink); color: var(--bg); padding: 10px 15px; border-radius: 8px; font-size: 13px; display: none; z-index: 90; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>t3-dispatch · T3 Code 主控/子模型准入、配额挂起与提示词控制台</h1>
+        <div class="sub" id="hdr-meta">正在读取 ~/.t3/userdata/settings.json（只读）、主控/子模型双勾选策略与 outcomes.jsonl 胜率...</div>
+      </div>
+      <div class="toolbar">
+        <button type="button" onclick="openSnoozeModal('', '5h')">+ 配额挂起 (Quota Snooze)</button>
+        <button type="button" onclick="openPromptModal('')">+ 新增通配/实例提示</button>
+        <button type="button" onclick="runPulse('daily')">运行日度脉冲</button>
+        <button type="button" onclick="runPulse('weekly')">生成周度胜率报告</button>
+        <button type="button" class="primary" onclick="loadState()">刷新数据</button>
+      </div>
+    </header>
+
+    <div class="kpis">
+      <div class="kpi">
+        <div class="kpi-lbl">主控候选 × 子模型候选池</div>
+        <div class="kpi-val" id="kpi-roles">-</div>
+        <div class="kpi-note" id="kpi-t3-status">-</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">配额挂起 (Quota Snooze)</div>
+        <div class="kpi-val" id="kpi-snoozes">-</div>
+        <div class="kpi-note" id="kpi-snoozes-note">到点自动恢复 · 绝不扣减胜率</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">生效个性化提示规则</div>
+        <div class="kpi-val" id="kpi-prompts">-</div>
+        <div class="kpi-note">单模型硬上限 ≤ 4 条 / ≤ 120 词</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">活跃渠道与折扣池</div>
+        <div class="kpi-val" id="kpi-channels">-</div>
+        <div class="kpi-note" id="kpi-channels-note">-</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">近 7 天质量记账单数</div>
+        <div class="kpi-val" id="kpi-runs">-</div>
+        <div class="kpi-note" id="kpi-runs-note">来自 telemetry/outcomes.jsonl</div>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button type="button" class="tab active" data-tab="models" onclick="switchTab('models')">T3 实例水位、配额挂起与模型提示</button>
+      <button type="button" class="tab" data-tab="rules" onclick="switchTab('rules')">全部提示词条目 (model-prompts.toml)</button>
+      <button type="button" class="tab" data-tab="channels" onclick="switchTab('channels')">来源渠道折扣与熔断 (channels.toml)</button>
+      <button type="button" class="tab" data-tab="digest" onclick="switchTab('digest')">脉冲与周审输出</button>
+    </div>
+
+    <div id="panel-models" class="panel active">
+      <div class="card">
+        <div class="card-hd">
+          <div>
+            <div class="card-hd-title">T3 实例订阅水位与一键配额挂起 (Quota Snooze)</div>
+            <div class="card-hd-sub">额度耗尽 ≠ 模型能力失败：挂起期间自动顺延健康实例，到点无感恢复，且零污染 outcomes.jsonl 质量胜率；minimal 档自动在常规杂活中惜售保额</div>
+          </div>
+          <div id="clear-all-snooze-wrap"></div>
+        </div>
+        <div class="inst-grid" id="inst-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="policy-bar">
+          <div class="policy-checks">
+            <strong>防倒挂全局护栏：</strong>
+            <label title="开启后，主控模型在写代码任务中只能调度同级或更低水位的子模型，杜绝弱主控拆单失真与合入倒挂">
+              <input type="checkbox" id="pol-forbid-uphill" onchange="saveGlobalPolicy()">
+              禁止弱主控越级派写单 (子模型水位 ≤ 主控水位)
+            </label>
+            <label title="开启后，T2 主力模型在遇到高风险跨家族终验或只读 DEEP_RCA 会诊时，可单向呼叫 T3 旗舰出具只读诊断">
+              <input type="checkbox" id="pol-t2-readonly-t3" onchange="saveGlobalPolicy()">
+              允许 T2 主力呼叫 T3 旗舰做只读终验/深审
+            </label>
+            <label title="开启后，未在主控白名单内或漏传 caller_model 的弱模型调用 dispatch_plan 将被直接硬拦截">
+              <input type="checkbox" id="pol-block-unknown" onchange="saveGlobalPolicy()">
+              硬拦截未授权/未知主控模型
+            </label>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="sm" onclick="resetAllRoles()" title="恢复为按 T3/T2/T1 自动推断的主控与子模型勾选矩阵">重置角色默认推荐</button>
+          </div>
+        </div>
+        <div class="filter-bar">
+          <input type="text" id="q-search" placeholder="筛选实例、模型名或领域标签..." oninput="renderModels()" style="min-width: 220px;">
+          <select id="q-prov" onchange="renderModels()">
+            <option value="">全部 T3 Provider</option>
+            <option value="antigravity">antigravity (Gemini)</option>
+            <option value="codex">codex (OpenAI)</option>
+            <option value="claude">claude (Anthropic)</option>
+            <option value="opencode">opencode</option>
+          </select>
+          <select id="q-role" onchange="renderModels()">
+            <option value="">全部准入角色</option>
+            <option value="orch">已勾选主控候选 (Orchestrator)</option>
+            <option value="worker">已勾选子模型候选 (Worker)</option>
+            <option value="t1">T1 轻量/默认禁派模型</option>
+          </select>
+          <label style="font-size:12.5px; color:var(--muted); display:flex; align-items:center; gap:5px;">
+            <input type="checkbox" id="q-show-hidden" onchange="renderModels()"> 显示 T3 中已隐藏模型 (hiddenModels)
+          </label>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>T3 实例 : 模型</th>
+              <th>主控 / 子模型勾选与能力水位</th>
+              <th>订阅水位 / 配额状态</th>
+              <th>7 天一次胜率（已剔除限额）</th>
+              <th>领域偏好与个性化提示</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="tbody-models"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="panel-rules" class="panel">
+      <div class="card">
+        <table>
+          <thead>
+            <tr>
+              <th>规则 ID / 匹配目标</th>
+              <th>状态与期效</th>
+              <th>写代码提示 (edit_prompt)</th>
+              <th>终验提示 (review_prompt)</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="tbody-rules"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="panel-channels" class="panel">
+      <div class="card">
+        <table>
+          <thead>
+            <tr>
+              <th>渠道 ID</th>
+              <th>状态</th>
+              <th>成本倍率 / 折扣期效</th>
+              <th>7 天质量运行 / 429 次数</th>
+              <th>备注</th>
+              <th>快速操作</th>
+            </tr>
+          </thead>
+          <tbody id="tbody-channels"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="panel-digest" class="panel">
+      <pre class="report" id="digest-box">点击右上角“运行日度脉冲”或“生成周度胜率报告”即可在此查看实时对账结果。</pre>
+    </div>
+  </div>
+
+  <div class="modal-bg" id="snooze-modal">
+    <div class="modal">
+      <h2>设置 T3 实例/模型配额挂起 (Quota Snooze)</h2>
+      <div class="field">
+        <label><span>挂起作用域 (T3 实例 ID 或 实例:模型)</span></label>
+        <input type="text" id="sm-scope" class="mono" style="width:100%;" placeholder="如 codex、claudex 或 antigravity:gemini-4-carbon">
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label><span>相对滚动恢复时长 (reset_in)</span></label>
+          <input type="text" id="sm-reset-in" class="mono" style="width:100%;" value="5h" placeholder="如 30m, 1h, 5h, 24h, 7d">
+          <div class="preset-row">
+            <button type="button" class="sm" onclick="pickSnoozePreset('1h')">1h</button>
+            <button type="button" class="sm" onclick="pickSnoozePreset('5h')">5h 窗口</button>
+            <button type="button" class="sm" onclick="pickSnoozePreset('24h')">24h</button>
+            <button type="button" class="sm" onclick="pickSnoozePreset('7d')">7d 周配额</button>
+          </div>
+        </div>
+        <div class="field">
+          <label><span>或指定精确重置时刻 (ISO UTC, 优先)</span></label>
+          <input type="text" id="sm-reset-at" class="mono" style="width:100%;" placeholder="2026-12-17T08:00:00Z (留空则按左侧时长)">
+        </div>
+      </div>
+      <div class="field">
+        <label><span>挂起备注原因</span></label>
+        <input type="text" id="sm-reason" style="width:100%;" value="Subscription quota window exhausted">
+      </div>
+      <div style="font-size:12px; color:var(--muted); background:var(--surface); padding:10px 12px; border-radius:8px;">
+        提示：挂起仅记录在 <code>quota-state.json</code>，绝不写入能力失败、绝不修改 T3 <code>settings.json</code>。到达重置时间后路由将自动无感恢复。
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
+        <button type="button" onclick="closeModal('snooze-modal')">取消</button>
+        <button type="button" class="primary" onclick="saveSnoozeModal()">立即挂起并顺延路由</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-bg" id="prompt-modal">
+    <div class="modal">
+      <h2 id="pm-title">编辑模型个性化提示</h2>
+      <div class="row2">
+        <div class="field">
+          <label><span>匹配目标 (实例:模型 或 *:通配)</span></label>
+          <input type="text" id="pm-target" class="mono" style="width:100%;" placeholder="如 claudex:gpt-6.2-sol 或 *:gpt-6.2*">
+        </div>
+        <div class="field">
+          <label><span>生命周期状态</span></label>
+          <div style="display:flex; gap:8px;">
+            <select id="pm-status" style="flex:1;">
+              <option value="trial">trial (试用观察)</option>
+              <option value="active">active (正式长期)</option>
+              <option value="disabled">disabled (停用)</option>
+            </select>
+            <input type="number" id="pm-ttl" value="14" min="1" max="365" style="width:86px;" title="TTL 天数">
+          </div>
+        </div>
+      </div>
+      <div class="field">
+        <label>
+          <span>写代码个性化提示 (edit_prompt · 仅写可观测正向动作)</span>
+          <span id="pm-edit-wc">0 / 120 词</span>
+        </label>
+        <textarea id="pm-edit" oninput="updateWordMeters()" placeholder="例如：If generic types fail across module boundaries, stop as Blocked with symbol:line; never cast to any."></textarea>
+        <div class="meter"><div class="meter-fill" id="pm-edit-bar" style="width:0%;"></div></div>
+      </div>
+      <div class="field">
+        <label>
+          <span>跨家族终验/只读诊断提示 (review_prompt)</span>
+          <span id="pm-rev-wc">0 / 120 词</span>
+        </label>
+        <textarea id="pm-rev" oninput="updateWordMeters()" placeholder="例如：Focus on transaction rollback paths and silent assertion removals."></textarea>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label><span>优先派单领域 (逗号分隔)</span></label>
+          <input type="text" id="pm-pref-dom" style="width:100%;" placeholder="sql-migration, rust-async">
+        </div>
+        <div class="field">
+          <label><span>规避短板领域 (逗号分隔)</span></label>
+          <input type="text" id="pm-avoid-dom" style="width:100%;" placeholder="large-ts-ui-refactor">
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label><span>禁用档位 (逗号分隔)</span></label>
+          <input type="text" id="pm-ban-eff" style="width:100%;" placeholder="low">
+        </div>
+        <div class="field">
+          <label><span>人类备忘依据 (不注入子代理)</span></label>
+          <input type="text" id="pm-notes" style="width:100%;" placeholder="记录社区帖子链接或本机翻车现象">
+        </div>
+      </div>
+      <input type="hidden" id="pm-id">
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
+        <button type="button" onclick="closeModal('prompt-modal')">取消</button>
+        <button type="button" class="primary" onclick="savePrompt()">保存并立即生效</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-bg" id="channel-modal">
+    <div class="modal">
+      <h2>编辑渠道倍率与折扣期效</h2>
+      <div class="row2">
+        <div class="field">
+          <label><span>渠道 ID</span></label>
+          <input type="text" id="cm-id" class="mono" style="width:100%;">
+        </div>
+        <div class="field">
+          <label><span>渠道状态</span></label>
+          <select id="cm-status" style="width:100%;">
+            <option value="healthy">healthy (健康)</option>
+            <option value="throttled">throttled (降权防限流)</option>
+            <option value="cooldown">cooldown (熔断冷却)</option>
+            <option value="down">down (停机)</option>
+          </select>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label><span>成本倍率 (0.0=包月内含, 0.5=五折)</span></label>
+          <input type="number" step="0.05" min="0" max="10" id="cm-mult" style="width:100%;">
+        </div>
+        <div class="field">
+          <label><span>折扣到期时间 (ISO UTC, 可留空)</span></label>
+          <input type="text" id="cm-exp" class="mono" style="width:100%;" placeholder="2026-12-25T00:00:00Z">
+        </div>
+      </div>
+      <div class="field">
+        <label><span>熔断冷却截止时间 (cooldown_until, 可留空)</span></label>
+        <input type="text" id="cm-cool" class="mono" style="width:100%;" placeholder="2026-12-19T00:00:00Z">
+      </div>
+      <div class="field">
+        <label><span>备注说明</span></label>
+        <input type="text" id="cm-notes" style="width:100%;">
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
+        <button type="button" onclick="closeModal('channel-modal')">取消</button>
+        <button type="button" class="primary" onclick="saveChannel()">保存渠道配置</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const CSRF = "__T3_CSRF_TOKEN__";
+    let STATE = null;
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    function fmtRem(min) {
+      const m = Number(min || 0);
+      if (m >= 1440) return `${(m / 1440).toFixed(1)}d`;
+      if (m >= 60) return `${Math.floor(m / 60)}h${m % 60 ? (m % 60) + "m" : ""}`;
+      return `${m}m`;
+    }
+
+    function tierBadgeHtml(tier) {
+      const map = {
+        premium: ["b-ok", "premium · 高水位主力"],
+        standard: ["b-info", "standard · 标准订阅"],
+        minimal: ["b-warn", "minimal · 惜售保额"],
+        metered: ["b-neutral", "metered · 按量计费"]
+      };
+      const pair = map[tier] || ["b-info", tier || "standard"];
+      return `<span class="badge ${pair[0]}">${esc(pair[1])}</span>`;
+    }
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(window._tTimer);
+      window._tTimer = setTimeout(() => { el.style.display = "none"; }, 2800);
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+      document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + name));
+    }
+
+    async function apiPost(path, payload) {
+      const r = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-T3-Token": CSRF },
+        body: JSON.stringify(payload)
+      });
+      const j = await r.json();
+      if (!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
+      return j;
+    }
+
+    async function loadState() {
+      const r = await fetch("/api/state");
+      const j = await r.json();
+      if (!j.ok) { toast("加载失败: " + j.error); return; }
+      STATE = j.data;
+      const t3s = STATE.t3_settings;
+      document.getElementById("hdr-meta").textContent =
+        (t3s.exists ? `已只读关联 ${t3s.path}（${t3s.instance_count} 个 T3 自定义实例）` : `未检测到 ${t3s.path}（使用基线配置）`) +
+        (STATE.capabilities_synced_at ? ` · 最近能力同步 ${STATE.capabilities_synced_at}` : " · 首次调用 dispatch_plan 后自动同步实时内置目录");
+
+      const orchCount = (STATE.orchestrator_candidates || []).length;
+      const workerCount = (STATE.worker_candidates || []).length;
+      const activeSnoozes = STATE.active_snoozes || [];
+      const quotaEvents = STATE.telemetry_quota_events_7d || 0;
+      const gp = STATE.role_policy_global || {};
+
+      document.getElementById("pol-forbid-uphill").checked = gp.forbid_uphill_edit !== false;
+      document.getElementById("pol-t2-readonly-t3").checked = gp.allow_t2_readonly_t3 !== false;
+      document.getElementById("pol-block-unknown").checked = gp.block_unknown_caller !== false;
+
+      document.getElementById("kpi-roles").textContent = `${orchCount} 主控 / ${workerCount} 子模型`;
+      document.getElementById("kpi-t3-status").textContent = t3s.exists ? (t3s.valid_json ? "弱模型默认禁派 · settings.json 只读" : "settings.json 解析告警") : "弱模型默认禁派已开启";
+      document.getElementById("kpi-snoozes").textContent = activeSnoozes.length ? `${activeSnoozes.length} 项挂起中` : "全部就绪";
+      document.getElementById("kpi-snoozes-note").textContent = activeSnoozes.length
+        ? activeSnoozes.map(s => `${s.scope} (${fmtRem(s.remaining_minutes)})`).slice(0, 2).join(" · ")
+        : "额度耗尽可一键挂起 5h / 定时恢复";
+      document.getElementById("kpi-prompts").textContent = `${STATE.raw_prompts.length} 条`;
+      const healthyCh = STATE.channels.filter(c => c.effective_status === "healthy").length;
+      document.getElementById("kpi-channels").textContent = `${healthyCh} / ${STATE.channels.length}`;
+      document.getElementById("kpi-channels-note").textContent = "支持限时折扣自动回退与一键熔断";
+      document.getElementById("kpi-runs").textContent = `${STATE.telemetry_total_runs_7d} 单`;
+      document.getElementById("kpi-runs-note").textContent = quotaEvents > 0
+        ? `另已无损剥离 ${quotaEvents} 次配额耗尽事件`
+        : "来自 telemetry/outcomes.jsonl";
+
+      renderInstances();
+      renderModels();
+      renderRules();
+      renderChannels();
+    }
+
+    function renderInstances() {
+      if (!STATE) return;
+      const instances = STATE.instances || [];
+      const activeSnoozes = STATE.active_snoozes || [];
+      document.getElementById("clear-all-snooze-wrap").innerHTML = activeSnoozes.length
+        ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('all')">全部立即恢复 (${activeSnoozes.length})</button>`
+        : "";
+
+      const cards = instances.map(inst => {
+        const sn = inst.quota_snooze_info;
+        const isSn = Boolean(inst.quota_snoozed && sn);
+        const tier = inst.subscription_tier || "standard";
+        const statusLine = isSn
+          ? `<div style="font-size:12px;color:var(--warn);"><strong>配额挂起中</strong> · 剩余 ${fmtRem(sn.remaining_minutes)}（至 <span class="mono">${esc(sn.reset_at)}</span>）</div>`
+          : `<div style="font-size:12px;color:var(--muted);">${esc(inst.t3_provider)} · ${inst.model_count} 个模型${inst.base_url ? ' · 自定义网关' : ''}</div>`;
+
+        const btns = isSn
+          ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('${esc(inst.instance_id)}')">立即恢复</button>
+             <button type="button" class="sm" onclick="openSnoozeModal('${esc(inst.instance_id)}', '5h')">改期</button>`
+          : `<button type="button" class="sm warn-btn" onclick="quickSnooze('${esc(inst.instance_id)}', '5h')">挂起 5h</button>
+             <button type="button" class="sm" onclick="openSnoozeModal('${esc(inst.instance_id)}', '24h')">定时挂起</button>`;
+
+        return `<div class="inst-box ${isSn ? 'snoozed' : ''}">
+          <div class="inst-top">
+            <span class="mono" style="font-size:14px;"><strong>${esc(inst.instance_id)}</strong></span>
+            ${isSn ? '<span class="badge b-warn">SNOOZED</span>' : '<span class="badge b-ok">ACTIVE</span>'}
+          </div>
+          ${statusLine}
+          <div class="inst-actions">
+            <select aria-label="订阅水位" onchange="changeSubscription('${esc(inst.instance_id)}', this.value)" style="flex:1; min-width:130px; font-size:12px; padding:4px 8px;">
+              <option value="premium" ${tier === 'premium' ? 'selected' : ''}>水位: premium (主力高额)</option>
+              <option value="standard" ${tier === 'standard' ? 'selected' : ''}>水位: standard (标准)</option>
+              <option value="minimal" ${tier === 'minimal' ? 'selected' : ''}>水位: minimal (惜售保额)</option>
+              <option value="metered" ${tier === 'metered' ? 'selected' : ''}>水位: metered (按量 API)</option>
+            </select>
+            ${btns}
+          </div>
+        </div>`;
+      });
+
+      document.getElementById("inst-grid").innerHTML = cards.join("") || `<div style="color:var(--muted);font-size:13px;">暂无已注册 T3 实例</div>`;
+    }
+
+    function renderModels() {
+      if (!STATE) return;
+      const q = document.getElementById("q-search").value.trim().toLowerCase();
+      const prov = document.getElementById("q-prov").value;
+      const roleFilter = document.getElementById("q-role").value;
+      const showHidden = document.getElementById("q-show-hidden").checked;
+
+      const rows = STATE.models.filter(m => {
+        if (!showHidden && m.hidden_in_t3 && !m.role_customized) return false;
+        if (prov && m.t3_provider !== prov) return false;
+        if (roleFilter === "orch" && !m.can_orchestrate) return false;
+        if (roleFilter === "worker" && !m.can_delegate) return false;
+        if (roleFilter === "t1" && m.capability_tier !== 1) return false;
+        if (q) {
+          const hay = `${m.key} ${m.family} ${m.capability_tier_label} ${m.subscription_tier || ""} ${m.personalization.preferred_domains.join(" ")} ${m.personalization.edit_rules.join(" ")}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      }).map(m => {
+        const p = m.personalization;
+        const t = m.telemetry_7d;
+        const sn = m.quota_snooze_info;
+        const isSn = Boolean(m.quota_snoozed && sn);
+        const capTier = Number(m.capability_tier || 2);
+
+        const winBadge = t.runs === 0
+          ? `<span class="badge b-neutral">暂无质量记录</span>`
+          : `<span class="badge ${t.win_rate_pct >= 80 ? 'b-ok' : (t.win_rate_pct >= 55 ? 'b-warn' : 'b-err')}">${t.win_rate_pct}% (${t.passes}/${t.runs})</span>`;
+        const warnBadges =
+          (t.quota_events > 0 ? `<span class="badge b-info" title="已从胜率分母无损剔除">限额绕行×${t.quota_events}</span>` : "") +
+          (t.shortcut_fails > 0 ? `<span class="badge b-err">偷懒拦截 ${t.shortcut_fails}</span>` : "") +
+          (t.http_429 > 0 ? `<span class="badge b-warn">429×${t.http_429}</span>` : "") +
+          (m.hidden_in_t3 ? `<span class="badge b-neutral">T3 已隐藏</span>` : "") +
+          (!m.enabled ? `<span class="badge b-err">实例已禁用</span>` : "");
+
+        const srcBadges = m.sources.map(s => `<span class="badge b-neutral">${esc(s)}</span>`).join("");
+        const effStr = m.allowed_efforts.filter(e => !p.banned_efforts.includes(e)).join("/");
+        const quotaStateHtml = isSn
+          ? `<span class="badge b-warn">挂起至 ${esc(sn.reset_at)} (${fmtRem(sn.remaining_minutes)})</span>`
+          : tierBadgeHtml(m.subscription_tier);
+
+        const domHtml = p.preferred_domains.map(d => `<span class="badge b-info">+${esc(d)}</span>`).join("") +
+                        p.avoid_domains.map(d => `<span class="badge b-warn">-${esc(d)}</span>`).join("");
+        const rulesHtml = p.edit_rules.length
+          ? `<div style="font-size:12px;"><strong>写(${p.edit_word_count}w):</strong> ${esc(p.edit_rules.join(" | "))}</div>`
+          : `<span style="color:var(--muted);font-size:12px;">未定制提示</span>`;
+        const revHtml = p.review_rules.length
+          ? `<div style="font-size:12px;margin-top:3px;color:var(--muted);"><strong>审(${p.review_word_count}w):</strong> ${esc(p.review_rules.join(" | "))}</div>`
+          : "";
+
+        const snoozeActionBtn = isSn
+          ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('${esc(sn.scope)}')">恢复</button>`
+          : `<button type="button" class="sm warn-btn" onclick="quickSnooze('${esc(m.key)}', '5h')" title="仅挂起此模型 5 小时，不影响同实例其他模型">挂起 5h</button>`;
+
+        const roleControlsHtml = `<div class="role-cell">
+          <label class="role-chk" title="勾选后，当你在 T3 顶层选中该模型时允许调用 dispatch_plan 调度同级或下级子模型">
+            <input type="checkbox" ${m.can_orchestrate ? 'checked' : ''} ${!m.enabled ? 'disabled' : ''} onchange="toggleModelRole('${esc(m.key)}', 'can_orchestrate', this.checked)">
+            <span>允许做主控</span>
+          </label>
+          <label class="role-chk" title="勾选后，允许 dispatch_plan 与跨家族终验把该模型选为执行子代理">
+            <input type="checkbox" ${m.can_delegate ? 'checked' : ''} ${!m.enabled ? 'disabled' : ''} onchange="toggleModelRole('${esc(m.key)}', 'can_delegate', this.checked)">
+            <span>允许做子模型</span>
+          </label>
+          <select aria-label="能力水位" onchange="changeModelTier('${esc(m.key)}', Number(this.value))" style="font-size:11.5px; padding:3px 6px;">
+            <option value="3" ${capTier === 3 ? 'selected' : ''}>能力: T3 旗舰架构</option>
+            <option value="2" ${capTier === 2 ? 'selected' : ''}>能力: T2 主力工程</option>
+            <option value="1" ${capTier === 1 ? 'selected' : ''}>能力: T1 轻量快扫</option>
+          </select>
+        </div>`;
+
+        return `<tr class="${isSn ? 'row-snoozed' : ''}">
+          <td>
+            <div class="mono"><strong>${esc(m.instance_id)}</strong>:${esc(m.model_id)}</div>
+            <div style="font-size:11.5px;color:var(--muted);">${esc(m.t3_provider)} · ${esc(m.family)} · ≤${m.max_input_k}K${m.role_customized ? ' · <span style="color:var(--accent)">已自定义角色</span>' : ''}</div>
+          </td>
+          <td>${roleControlsHtml}</td>
+          <td><div>${quotaStateHtml}</div><div style="margin-top:3px;">${srcBadges} <span class="mono" style="font-size:11.5px;color:var(--muted);">档位:${esc(effStr)}</span></div></td>
+          <td>${winBadge}<div>${warnBadges}</div></td>
+          <td style="max-width:290px;">${domHtml ? `<div style="margin-bottom:4px;">${domHtml}</div>` : ''}${rulesHtml}${revHtml}</td>
+          <td>
+            <div style="display:flex; gap:5px; flex-wrap:wrap;">
+              <button type="button" class="sm" onclick="openPromptModal('${esc(m.key)}')">定制提示</button>
+              ${snoozeActionBtn}
+            </div>
+          </td>
+        </tr>`;
+      });
+
+      document.getElementById("tbody-models").innerHTML = rows.join("") || `<tr><td colspan="6" style="color:var(--muted);">没有匹配的注册模型</td></tr>`;
+    }
+
+    async function toggleModelRole(targetKey, field, checkedVal) {
+      try {
+        const payload = { target: targetKey };
+        payload[field] = Boolean(checkedVal);
+        const res = await apiPost("/api/role-policy", payload);
+        const syncMsg = (res.symlink_sync && res.symlink_sync.synced && res.symlink_sync.unlinked && res.symlink_sync.unlinked.length)
+          ? `（已同步卸载纯执行器 Skill 软链: ${res.symlink_sync.unlinked.join(",")}）`
+          : "";
+        toast(`已更新 ${targetKey} 角色准入${syncMsg}`);
+        await loadState();
+      } catch (e) {
+        toast("更新角色失败: " + e.message);
+        await loadState();
+      }
+    }
+
+    async function changeModelTier(targetKey, tierNum) {
+      try {
+        await apiPost("/api/role-policy", { target: targetKey, capability_tier: tierNum });
+        toast(`已将 ${targetKey} 能力水位设为 T${tierNum}`);
+        await loadState();
+      } catch (e) {
+        toast("更新能力水位失败: " + e.message);
+      }
+    }
+
+    async function saveGlobalPolicy() {
+      try {
+        await apiPost("/api/role-policy", {
+          global: {
+            forbid_uphill_edit: document.getElementById("pol-forbid-uphill").checked,
+            allow_t2_readonly_t3: document.getElementById("pol-t2-readonly-t3").checked,
+            block_unknown_caller: document.getElementById("pol-block-unknown").checked
+          }
+        });
+        toast("全局主控防越级护栏已更新");
+        await loadState();
+      } catch (e) {
+        toast("保存全局护栏失败: " + e.message);
+      }
+    }
+
+    async function resetAllRoles() {
+      try {
+        await apiPost("/api/role-policy", { target: "all", reset_default: true });
+        toast("已恢复智能推荐主控/子模型矩阵（T1 轻量模型默认禁派单）");
+        await loadState();
+      } catch (e) {
+        toast("重置失败: " + e.message);
+      }
+    }
+
+    function renderRules() {
+      if (!STATE) return;
+      const rows = STATE.raw_prompts.map(p => `<tr>
+        <td><div class="mono"><strong>${esc(p.target)}</strong></div><div style="font-size:11.5px;color:var(--muted);">id: ${esc(p.id)}</div></td>
+        <td><span class="badge ${p.status === 'active' ? 'b-ok' : (p.status === 'trial' ? 'b-warn' : 'b-neutral')}">${esc(p.status)}</span><div style="font-size:11.5px;color:var(--muted);margin-top:3px;">TTL: ${esc(p.ttl_days || '-')}d</div></td>
+        <td class="mono" style="max-width:260px;">${esc(p.edit_prompt || '—')}</td>
+        <td class="mono" style="max-width:220px;">${esc(p.review_prompt || '—')}</td>
+        <td>
+          <button type="button" class="sm" onclick="editExistingRule('${esc(p.id)}')">编辑</button>
+          <button type="button" class="sm danger" onclick="deleteRule('${esc(p.id)}')">删除</button>
+        </td>
+      </tr>`);
+      document.getElementById("tbody-rules").innerHTML = rows.join("") || `<tr><td colspan="5" style="color:var(--muted);">暂无个性化提示条目</td></tr>`;
+    }
+
+    function renderChannels() {
+      if (!STATE) return;
+      const rows = STATE.channels.map(c => {
+        const stClass = c.effective_status === "healthy" ? "b-ok" : (c.effective_status === "throttled" ? "b-warn" : "b-err");
+        const count429 = c.telemetry_7d["429_total"] || 0;
+        const qEv = c.telemetry_7d["quota_events"] || 0;
+        return `<tr>
+          <td class="mono"><strong>${esc(c.id)}</strong></td>
+          <td><span class="badge ${stClass}">${esc(c.effective_status)}</span></td>
+          <td class="mono">${c.cost_multiplier}x ${c.promo_expired ? '<span class="badge b-warn">折扣已过期回退</span>' : (c.expires_at ? `<span style="font-size:11.5px;color:var(--muted);">至 ${esc(c.expires_at)}</span>` : '')}</td>
+          <td class="mono">${c.telemetry_7d.runs} 单 / 429×${count429}${qEv ? ` / 限额绕行×${qEv}` : ''}</td>
+          <td style="font-size:12.5px;color:var(--muted);">${esc(c.notes)}</td>
+          <td>
+            <button type="button" class="sm" onclick="openChannelModal('${esc(c.id)}')">调价/状态</button>
+            <button type="button" class="sm danger" onclick="tripCooldown('${esc(c.id)}')">熔断 72h</button>
+          </td>
+        </tr>`;
+      });
+      document.getElementById("tbody-channels").innerHTML = rows.join("");
+    }
+
+    async function changeSubscription(instanceId, tier) {
+      try {
+        await apiPost("/api/subscription", { instance_id: instanceId, subscription_tier: tier });
+        toast(`实例 ${instanceId} 订阅水位已设为 ${tier}`);
+        await loadState();
+      } catch (e) {
+        toast("更新订阅水位失败: " + e.message);
+      }
+    }
+
+    async function quickSnooze(scope, resetIn) {
+      try {
+        const res = await apiPost("/api/quota-snooze", {
+          scope,
+          reset_in: resetIn || "5h",
+          reason: `Quick ${resetIn || '5h'} quota snooze from Web UI`
+        });
+        toast(`已挂起 ${scope} 至 ${res.snooze.reset_at}（零胜率扣罚）`);
+        await loadState();
+      } catch (e) {
+        toast("配额挂起失败: " + e.message);
+      }
+    }
+
+    async function unsnoozeScope(scope) {
+      try {
+        await apiPost("/api/quota-snooze", { scope, clear: true });
+        toast(scope === "all" ? "已恢复全部配额挂起实例/模型" : `已恢复 ${scope} 派单路由`);
+        await loadState();
+      } catch (e) {
+        toast("恢复失败: " + e.message);
+      }
+    }
+
+    function openSnoozeModal(scope, defaultResetIn) {
+      document.getElementById("sm-scope").value = scope || (STATE && STATE.instances && STATE.instances[0] ? STATE.instances[0].instance_id : "codex");
+      document.getElementById("sm-reset-in").value = defaultResetIn || "5h";
+      document.getElementById("sm-reset-at").value = "";
+      document.getElementById("sm-reason").value = "Subscription quota window exhausted";
+      document.getElementById("snooze-modal").classList.add("open");
+    }
+
+    function pickSnoozePreset(val) {
+      document.getElementById("sm-reset-in").value = val;
+      document.getElementById("sm-reset-at").value = "";
+    }
+
+    async function saveSnoozeModal() {
+      const scope = document.getElementById("sm-scope").value.trim();
+      const resetIn = document.getElementById("sm-reset-in").value.trim();
+      const resetAt = document.getElementById("sm-reset-at").value.trim();
+      const reason = document.getElementById("sm-reason").value.trim();
+      try {
+        const res = await apiPost("/api/quota-snooze", {
+          scope,
+          reset_in: resetIn || "5h",
+          reset_at: resetAt,
+          reason
+        });
+        closeModal("snooze-modal");
+        toast(`已挂起 ${res.snooze.scope} 至 ${res.snooze.reset_at}`);
+        await loadState();
+      } catch (e) {
+        toast("挂起参数错误: " + e.message);
+      }
+    }
+
+    function countWords(s) {
+      const t = s.trim();
+      return t ? t.split(/\s+/).length : 0;
+    }
+
+    function updateWordMeters() {
+      const ew = countWords(document.getElementById("pm-edit").value);
+      const rw = countWords(document.getElementById("pm-rev").value);
+      document.getElementById("pm-edit-wc").textContent = `${ew} / 120 词`;
+      document.getElementById("pm-rev-wc").textContent = `${rw} / 120 词`;
+      const bar = document.getElementById("pm-edit-bar");
+      bar.style.width = `${Math.min(100, (ew / 120) * 100)}%`;
+      bar.style.background = ew > 120 ? "var(--err)" : (ew > 90 ? "var(--warn)" : "var(--ok)");
+    }
+
+    function openPromptModal(targetKey) {
+      const existing = STATE && STATE.raw_prompts.find(p => p.target === targetKey);
+      if (existing) {
+        editExistingRule(existing.id);
+        return;
+      }
+      document.getElementById("pm-id").value = "";
+      document.getElementById("pm-target").value = targetKey || "";
+      document.getElementById("pm-status").value = "trial";
+      document.getElementById("pm-ttl").value = "14";
+      document.getElementById("pm-edit").value = "";
+      document.getElementById("pm-rev").value = "";
+      document.getElementById("pm-pref-dom").value = "";
+      document.getElementById("pm-avoid-dom").value = "";
+      document.getElementById("pm-ban-eff").value = "";
+      document.getElementById("pm-notes").value = "";
+      updateWordMeters();
+      document.getElementById("prompt-modal").classList.add("open");
+    }
+
+    function editExistingRule(id) {
+      const p = STATE.raw_prompts.find(x => x.id === id);
+      if (!p) return;
+      document.getElementById("pm-id").value = p.id || "";
+      document.getElementById("pm-target").value = p.target || "";
+      document.getElementById("pm-status").value = p.status || "active";
+      document.getElementById("pm-ttl").value = p.ttl_days || 14;
+      document.getElementById("pm-edit").value = p.edit_prompt || "";
+      document.getElementById("pm-rev").value = p.review_prompt || "";
+      document.getElementById("pm-pref-dom").value = (p.preferred_domains || []).join(", ");
+      document.getElementById("pm-avoid-dom").value = (p.avoid_domains || []).join(", ");
+      document.getElementById("pm-ban-eff").value = (p.banned_efforts || []).join(", ");
+      document.getElementById("pm-notes").value = p.notes || "";
+      updateWordMeters();
+      document.getElementById("prompt-modal").classList.add("open");
+    }
+
+    function closeModal(id) {
+      document.getElementById(id).classList.remove("open");
+    }
+
+    async function savePrompt() {
+      const splitCsv = id => document.getElementById(id).value.split(",").map(s => s.trim()).filter(Boolean);
+      try {
+        await apiPost("/api/model-prompt", {
+          id: document.getElementById("pm-id").value || undefined,
+          target: document.getElementById("pm-target").value.trim(),
+          status: document.getElementById("pm-status").value,
+          ttl_days: parseInt(document.getElementById("pm-ttl").value || "14", 10),
+          edit_prompt: document.getElementById("pm-edit").value.trim(),
+          review_prompt: document.getElementById("pm-rev").value.trim(),
+          preferred_domains: splitCsv("pm-pref-dom"),
+          avoid_domains: splitCsv("pm-avoid-dom"),
+          banned_efforts: splitCsv("pm-ban-eff"),
+          notes: document.getElementById("pm-notes").value.trim()
+        });
+        closeModal("prompt-modal");
+        toast("已保存至 model-prompts.toml，下一次 dispatch_plan 即刻生效");
+        await loadState();
+      } catch (e) {
+        toast("保存被拦截: " + e.message);
+      }
+    }
+
+    async function deleteRule(id) {
+      try {
+        await apiPost("/api/model-prompt", { delete: true, id });
+        toast("已移除规则 " + id);
+        await loadState();
+      } catch (e) {
+        toast("删除失败: " + e.message);
+      }
+    }
+
+    function openChannelModal(cid) {
+      const c = STATE.channels.find(x => x.id === cid);
+      if (!c) return;
+      document.getElementById("cm-id").value = c.id;
+      document.getElementById("cm-status").value = c.status;
+      document.getElementById("cm-mult").value = c.configured_multiplier;
+      document.getElementById("cm-exp").value = c.expires_at || "";
+      document.getElementById("cm-cool").value = c.cooldown_until || "";
+      document.getElementById("cm-notes").value = c.notes || "";
+      document.getElementById("channel-modal").classList.add("open");
+    }
+
+    async function saveChannel() {
+      try {
+        await apiPost("/api/channel", {
+          id: document.getElementById("cm-id").value.trim(),
+          status: document.getElementById("cm-status").value,
+          cost_multiplier: parseFloat(document.getElementById("cm-mult").value || "1.0"),
+          expires_at: document.getElementById("cm-exp").value.trim(),
+          cooldown_until: document.getElementById("cm-cool").value.trim(),
+          notes: document.getElementById("cm-notes").value.trim()
+        });
+        closeModal("channel-modal");
+        toast("渠道配置已更新");
+        await loadState();
+      } catch (e) {
+        toast("渠道保存失败: " + e.message);
+      }
+    }
+
+    async function tripCooldown(cid) {
+      const until = new Date(Date.now() + 72 * 3600 * 1000).toISOString().replace(/\.\d+Z$/, "Z");
+      try {
+        await apiPost("/api/channel", { id: cid, status: "cooldown", cooldown_until: until });
+        toast(`渠道 ${cid} 已熔断冷却至 ${until}`);
+        await loadState();
+      } catch (e) {
+        toast("熔断失败: " + e.message);
+      }
+    }
+
+    async function runPulse(mode) {
+      switchTab("digest");
+      document.getElementById("digest-box").textContent = "正在执行 collect-diff.sh --" + mode + " ...";
+      try {
+        const res = await apiPost("/api/pulse", { mode });
+        document.getElementById("digest-box").textContent = res.report;
+      } catch (e) {
+        document.getElementById("digest-box").textContent = "执行出错: " + e.message;
+      }
+    }
+
+    loadState();
+  </script>
+</body>
+</html>

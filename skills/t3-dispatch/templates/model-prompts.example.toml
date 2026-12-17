@@ -1,0 +1,33 @@
+# Personalized Per-Instance & Per-Model Prompts for T3 Code
+# Lives in ~/.config/t3-dispatch/model-prompts.toml — editable via `t3-dispatch ui`,
+# `dispatch_customize` MCP tool in chat, or any text editor. Never overwritten on upgrade!
+#
+# Target Specificity (merged from general -> specific, total brief words capped at <= 120w):
+#   1. "<driver_or_family>:*"       e.g. "antigravity:*" or "family:gemini"
+#   2. "*:<model_glob>"             e.g. "*:gpt-6.2*"
+#   3. "<instance_id>:<model_id>"   e.g. "claudex:deepseek-v4.1" or "codex:gpt-6.3-astra"
+
+[[prompts]]
+id = "antigravity-ttft-batch"
+target = "antigravity:*"
+status = "active"
+ttl_days = 90
+created_at = "2026-12-16"
+edit_prompt = "Batch file reads and searches in parallel on turn 1 to amortize TTFT."
+review_prompt = "Inspect all hunks in one turn without serial exploratory reads."
+preferred_domains = ["long-context-map", "multimodal-pdf"]
+avoid_domains = []
+notes = "Amortizes Antigravity server-side TTFT floor across turns."
+
+[[prompts]]
+id = "gpt62-generic-safety"
+target = "*:gpt-6.2*"
+status = "trial"
+ttl_days = 14
+created_at = "2026-12-16"
+edit_prompt = "If generic types fail across module boundaries, stop as Blocked with symbol:line; never cast to any or drop assertions."
+review_prompt = "Check specifically for silent assertion removal or unsafe type casts."
+preferred_domains = ["sql-migration", "backend-tdd"]
+avoid_domains = ["large-ts-ui-refactor"]
+banned_efforts = ["low"]
+notes = "14-day trial rule from community + local outcomes.jsonl traces on >400 LoC TS files."

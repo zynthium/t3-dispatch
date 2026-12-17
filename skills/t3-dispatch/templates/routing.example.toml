@@ -1,0 +1,130 @@
+# T3 Code Model Inventory, Native Provider Bindings & Cross-Family Verification Matrix
+# Lives in ~/.config/t3-dispatch/routing.toml — edit freely and run compile.sh (or install.sh --sync).
+
+# 1. T3 Provider-Bound Model Inventory
+# Valid t3_provider values: "antigravity" | "codex" | "claude" | "opencode"
+[[models]]
+id = "gemini-4-hydrogen"
+t3_provider = "antigravity"
+family = "gemini"
+preferred_channel = "t3-subscriptions"
+max_input_k = 220
+allowed_efforts = ["low"]
+banned_efforts = ["medium", "high", "xhigh"]
+disqualified_from_review = true
+domain_strengths = ["boilerplate", "formatting", "log-scan", "doc-fanout"]
+
+[[models]]
+id = "gemini-4-neon"
+t3_provider = "antigravity"
+family = "gemini"
+preferred_channel = "t3-subscriptions"
+max_input_k = 512
+allowed_efforts = ["low", "medium", "high"]
+banned_efforts = ["xhigh"]
+disqualified_from_review = false
+domain_strengths = ["long-context-map", "multimodal-pdf", "cross-repo-plan", "codex-code-review"]
+
+[[models]]
+id = "gemini-4-carbon"
+t3_provider = "antigravity"
+family = "gemini"
+preferred_channel = "t3-subscriptions"
+max_input_k = 300
+allowed_efforts = ["medium", "high"]
+banned_efforts = ["low"]
+disqualified_from_review = false
+domain_strengths = ["deep-async-rca", "architecture-audit", "security-invariants"]
+
+[[models]]
+id = "gpt-6.3-astra"
+t3_provider = "codex"
+family = "openai"
+preferred_channel = "t3-subscriptions"
+max_input_k = 272
+allowed_efforts = ["low", "medium", "high", "xhigh"]
+banned_efforts = []
+disqualified_from_review = false
+domain_strengths = ["ts-frontend", "production-tdd", "rapid-edit-loop", "concurrency-fix"]
+
+[[models]]
+id = "gpt-6.1-sol"
+t3_provider = "codex"
+family = "openai"
+preferred_channel = "t3-subscriptions"
+max_input_k = 272
+allowed_efforts = ["medium", "high", "xhigh"]
+banned_efforts = []
+disqualified_from_review = false
+domain_strengths = ["backend-tdd", "sql-migration", "high-snr-code-review"]
+
+[[models]]
+id = "gpt-6.1-terra"
+t3_provider = "codex"
+family = "openai"
+preferred_channel = "t3-subscriptions"
+max_input_k = 272
+allowed_efforts = ["medium", "high"]
+banned_efforts = ["low"]
+disqualified_from_review = true
+domain_strengths = ["ui-screenshot-check", "desktop-ops", "data-pipeline-script"]
+
+[[models]]
+id = "claude-4.5-sonnet"
+t3_provider = "claude"
+family = "anthropic"
+preferred_channel = "t3-subscriptions"
+max_input_k = 200
+allowed_efforts = ["medium", "high"]
+banned_efforts = []
+disqualified_from_review = false
+domain_strengths = ["refactor-ergonomics", "cli-tooling", "rust-borrow-check"]
+
+# 2. T3 Capability Role Slots (Compiled directly into delegate_task target specs)
+[[roles]]
+slot = "SCANNER"
+primary = "gemini-4-hydrogen"
+default_effort = "low"
+fallback = "gemini-4-neon"
+worktree = false
+purpose = "Atomic boilerplate, formatting, parallel read-only file/log fan-out"
+
+[[roles]]
+slot = "MAPPER"
+primary = "gemini-4-neon"
+default_effort = "medium"
+fallback = "claude-4.5-sonnet"
+worktree = false
+purpose = ">250K repo mapping, multimodal/PDF specs, pre-slicing context for builders"
+
+[[roles]]
+slot = "BUILDER"
+primary = "gpt-6.3-astra"
+default_effort = "high"
+fallback = "gpt-6.1-sol"
+worktree = true
+purpose = "Bounded production TDD, frontend/backend implementation, test-fix loops"
+
+[[roles]]
+slot = "DEEP_RCA"
+primary = "gemini-4-carbon"
+default_effort = "medium"
+fallback = "gpt-6.3-astra"
+worktree = false
+purpose = "Pre-sliced deep root-cause analysis, subtle concurrency/security architecture"
+
+[[roles]]
+slot = "VISUAL_DATA"
+primary = "gpt-6.1-terra"
+default_effort = "medium"
+fallback = "gpt-6.1-sol"
+worktree = false
+purpose = "UI screenshot inspection, desktop automation, isolated scientific/data scripts"
+
+# 3. Cross-Family Semantic Verification Pairing (author_family -> reviewer_model_id)
+[reviewers]
+gemini = "gpt-6.1-sol"
+openai = "gemini-4-neon"
+anthropic = "gpt-6.1-sol"
+reviewer_effort = "high"
+deep_arch_reviewer_for_openai = "gemini-4-carbon"

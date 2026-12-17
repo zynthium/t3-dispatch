@@ -1,0 +1,2131 @@
+#!/usr/bin/env python3
+"""t3-dispatch core engine (Zero external pip dependencies; Python 3.8+ stdlib only).
+
+Responsibilities:
+1. Read-only discovery of T3 Code's registered providerInstances, customModels & hiddenModels
+   from ~/.t3/userdata/settings.json, merged with live orchestrator_capabilities cache and routing.toml.
+2. Quota Snooze & Subscription Headroom Profiles (minimal | standard | premium | metered):
+   strictly decouples quota exhaustion (UNAVAILABLE_QUOTA) from quality failure (FAIL_*),
+   auto-parks snoozed instances/models until reset_at, and seamlessly reroutes work.
+3. 3-tier personalized prompt resolution (<driver>:*, *:<model_glob>, <instance>:<model>) + quirks.toml
+   with automatic TTL expiry and <= 120-word / <= 4-rule budget enforcement.
+4. Ticket-locked brief assembly (dispatch_plan) and deterministic verification wrapper (dispatch_verify).
+"""
+
+import datetime
+import fnmatch
+import glob
+import json
+import os
+import re
+import subprocess
+import tempfile
+import uuid
+from collections import defaultdict
+
+# ---------------------------------------------------------------------------
+# 1. Zero-Dependency TOML Loader & Serializer
+# ---------------------------------------------------------------------------
+try:
+    import tomllib  # Python 3.11+
+
+    def load_toml_file(path):
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+except ImportError:
+    def _strip_comment(line):
+        in_s, q, esc = False, "", False
+        for i, ch in enumerate(line):
+            if in_s:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == q:
+                    in_s = False
+            else:
+                if ch in ('"', "'"):
+                    in_s, q = True, ch
+                elif ch == "#":
+                    return line[:i]
+        return line
+
+    def _parse_val(raw):
+        s = raw.strip()
+        if not s:
+            return ""
+        if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+            return bytes(s[1:-1], "utf-8").decode("unicode_escape") if s.startswith('"') else s[1:-1]
+        if s.lower() == "true":
+            return True
+        if s.lower() == "false":
+            return False
+        if s.startswith("[") and s.endswith("]"):
+            inner = s[1:-1].strip()
+            if not inner:
+                return []
+            parts, cur, in_q, q_ch = [], [], False, ""
+            for ch in inner:
+                if in_q:
+                    cur.append(ch)
+                    if ch == q_ch:
+                        in_q = False
+                else:
+                    if ch in ('"', "'"):
+                        in_q, q_ch = True, ch
+                        cur.append(ch)
+                    elif ch == ",":
+                        parts.append("".join(cur).strip())
+                        cur = []
+                    else:
+                        cur.append(ch)
+            if cur:
+                parts.append("".join(cur).strip())
+            return [_parse_val(p) for p in parts if p]
+        if re.match(r"^[+-]?\d+$", s):
+            return int(s)
+        if re.match(r"^[+-]?(\d+\.\d*|\.\d+)([eE][+-]?\d+)?$", s):
+            return float(s)
+        return s
+
+    def load_toml_file(path):
+        root = {}
+        target = root
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        i = 0
+        while i < len(lines):
+            line = _strip_comment(lines[i]).strip()
+            i += 1
+            if not line:
+                continue
+            if line.startswith("[[") and line.endswith("]]"):
+                key = line[2:-2].strip()
+                obj = {}
+                root.setdefault(key, []).append(obj)
+                target = obj
+            elif line.startswith("[") and line.endswith("]"):
+                target = root.setdefault(line[1:-1].strip(), {})
+            elif "=" in line:
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip()
+                while v.startswith("[") and not v.endswith("]") and i < len(lines):
+                    v += " " + _strip_comment(lines[i]).strip()
+                    i += 1
+                target[k] = _parse_val(v)
+        return root
+
+
+def toml_quote(val):
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return f"{val:g}" if "." in f"{val:g}" or "e" in f"{val:g}" else f"{val:.1f}"
+    if isinstance(val, list):
+        return "[" + ", ".join(toml_quote(str(x)) for x in val) + "]"
+    s = str(val if val is not None else "")
+    s = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "")
+    return f'"{s}"'
+
+
+def atomic_write_text(path, content):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_p = tempfile.mkstemp(prefix=".t3d-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_p, path)
+    finally:
+        if os.path.exists(tmp_p):
+            os.unlink(tmp_p)
+
+
+# ---------------------------------------------------------------------------
+# 2. Paths, Time & Duration Utilities
+# ---------------------------------------------------------------------------
+def get_runtime_dir():
+    env = os.environ.get("T3_DISPATCH_HOME", "").strip()
+    if env:
+        return os.path.abspath(env)
+    here = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.dirname(here)
+    if os.path.isfile(os.path.join(repo_root, "scripts", "verify-diff.sh")):
+        return repo_root
+    xdg_data = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+    return os.path.join(xdg_data, "t3-dispatch")
+
+
+def get_state_dir():
+    env = os.environ.get("T3_DISPATCH_STATE_DIR", "").strip()
+    if env:
+        return os.path.abspath(env)
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    return os.path.join(xdg_cfg, "t3-dispatch")
+
+
+def get_t3_settings_path():
+    env = os.environ.get("T3_SETTINGS_PATH", "").strip()
+    if env:
+        return os.path.abspath(env)
+    return os.path.expanduser("~/.t3/userdata/settings.json")
+
+
+def utc_now(override_iso=""):
+    if override_iso:
+        dt = parse_iso_utc(override_iso)
+        if dt:
+            return dt
+    env_now = os.environ.get("T3_DISPATCH_NOW_ISO", "").strip()
+    if env_now:
+        dt = parse_iso_utc(env_now)
+        if dt:
+            return dt
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def parse_iso_utc(s):
+    if not s or not isinstance(s, str) or not s.strip():
+        return None
+    txt = s.strip()
+    try:
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", txt):
+            return datetime.datetime.strptime(txt, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+        if txt.endswith("Z"):
+            txt = txt[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(txt)
+        return dt.replace(tzinfo=datetime.timezone.utc) if dt.tzinfo is None else dt.astimezone(datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def resolve_reset_timestamp(reset_in="", reset_at="", now_dt=None):
+    """Resolves either an explicit ISO-8601 reset_at timestamp or a relative duration
+    like '30m', '5h', '24h', '7d' (defaults to '5h' rolling window) into a UTC datetime.
+    """
+    now_dt = now_dt or utc_now()
+    if reset_at and str(reset_at).strip():
+        dt = parse_iso_utc(str(reset_at).strip())
+        if dt is None:
+            raise ValueError(f"Invalid ISO-8601 reset_at timestamp: '{reset_at}'")
+        if dt <= now_dt:
+            raise ValueError(f"reset_at '{reset_at}' must be in the future (now={now_dt.strftime('%Y-%m-%dT%H:%M:%SZ')})")
+        return dt
+
+    spec = str(reset_in or "5h").strip().lower()
+    # Allow passing an ISO timestamp directly inside reset_in too
+    iso_try = parse_iso_utc(spec)
+    if iso_try is not None:
+        if iso_try <= now_dt:
+            raise ValueError(f"Reset timestamp '{spec}' is already in the past.")
+        return iso_try
+
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(m|min|mins|h|hr|hrs|d|day|days)$", spec)
+    if not m:
+        raise ValueError(f"Invalid duration '{spec}' (use e.g. '30m', '5h', '24h', '7d', or ISO-8601 UTC timestamp)")
+    val = float(m.group(1))
+    unit = m.group(2)[0]
+    if unit == "m":
+        delta = datetime.timedelta(minutes=val)
+    elif unit == "h":
+        delta = datetime.timedelta(hours=val)
+    else:
+        delta = datetime.timedelta(days=val)
+    return now_dt + delta
+
+
+# ---------------------------------------------------------------------------
+# 3. Quota Snooze & Subscription Headroom Manager (quota-state.json)
+# ---------------------------------------------------------------------------
+VALID_SUBSCRIPTION_TIERS = ("premium", "standard", "minimal", "metered")
+
+
+def _quota_state_path(state_dir=None):
+    return os.path.join(state_dir or get_state_dir(), "quota-state.json")
+
+
+def load_quota_state(state_dir=None, now_dt=None):
+    """Loads active quota snoozes (auto-expiring any entry with reset_at <= now_dt)
+    and per-instance subscription headroom tiers (premium | standard | minimal | metered).
+    """
+    now_dt = now_dt or utc_now()
+    qpath = _quota_state_path(state_dir)
+    raw = {"subscriptions": {}, "snoozes": {}}
+    if os.path.isfile(qpath):
+        try:
+            with open(qpath, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                raw["subscriptions"] = dict(loaded.get("subscriptions") or {})
+                raw["snoozes"] = dict(loaded.get("snoozes") or {})
+        except Exception:
+            pass
+
+    active_snoozes = {}
+    expired_removed = False
+    for scope, info in raw["snoozes"].items():
+        if not isinstance(info, dict):
+            expired_removed = True
+            continue
+        r_dt = parse_iso_utc(str(info.get("reset_at") or ""))
+        if r_dt is None or r_dt <= now_dt:
+            expired_removed = True
+            continue
+        rem_min = max(1, int(round((r_dt - now_dt).total_seconds() / 60.0)))
+        entry = dict(info)
+        entry["scope"] = scope
+        entry["remaining_minutes"] = rem_min
+        active_snoozes[scope] = entry
+
+    if expired_removed and os.path.isfile(qpath):
+        _save_quota_state_raw(qpath, raw["subscriptions"], active_snoozes)
+
+    return {"subscriptions": raw["subscriptions"], "snoozes": active_snoozes}
+
+
+def _save_quota_state_raw(qpath, subscriptions, snoozes):
+    clean_snoozes = {}
+    for scope, info in sorted(snoozes.items()):
+        c = dict(info)
+        c.pop("remaining_minutes", None)
+        clean_snoozes[scope] = c
+    doc = {
+        "updated_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "subscriptions": dict(sorted(subscriptions.items())),
+        "snoozes": clean_snoozes,
+    }
+    atomic_write_text(qpath, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+
+
+def set_quota_snooze(scope, reset_in="5h", reset_at="", reason="", state_dir=None, now_dt=None):
+    """Parks a T3 instance ('codex') or specific model ('antigravity:gemini-4-carbon')
+    until reset_at without recording any quality failure.
+    """
+    sdir = state_dir or get_state_dir()
+    now_dt = now_dt or utc_now()
+    scope_clean = str(scope or "").strip()
+    if not scope_clean:
+        raise ValueError("Quota snooze 'scope' (e.g. 'codex' or 'antigravity:gemini-4-carbon') is required.")
+
+    target_dt = resolve_reset_timestamp(reset_in=reset_in, reset_at=reset_at, now_dt=now_dt)
+    qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
+    entry = {
+        "scope": scope_clean,
+        "snoozed_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "reset_at": target_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "reason": str(reason or "Subscription quota window exhausted").strip(),
+    }
+    qs["snoozes"][scope_clean] = entry
+    _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"])
+    entry["remaining_minutes"] = max(1, int(round((target_dt - now_dt).total_seconds() / 60.0)))
+    return entry
+
+
+def clear_quota_snooze(scope, state_dir=None, now_dt=None):
+    sdir = state_dir or get_state_dir()
+    now_dt = now_dt or utc_now()
+    qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
+    scope_clean = str(scope or "").strip()
+    removed = []
+    if scope_clean.lower() == "all":
+        removed = list(qs["snoozes"].keys())
+        qs["snoozes"] = {}
+    else:
+        # Clear exact match AND any child instance:model entries if an instance was cleared
+        for k in list(qs["snoozes"].keys()):
+            if k == scope_clean or k.startswith(scope_clean + ":"):
+                removed.append(k)
+                qs["snoozes"].pop(k, None)
+    _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"])
+    return {"cleared": removed, "active_snoozes": len(qs["snoozes"])}
+
+
+def set_instance_subscription(instance_id, tier, state_dir=None, now_dt=None):
+    sdir = state_dir or get_state_dir()
+    now_dt = now_dt or utc_now()
+    iid = str(instance_id or "").strip()
+    tier_l = str(tier or "").strip().lower()
+    if not iid:
+        raise ValueError("'instance_id' is required.")
+    if tier_l not in VALID_SUBSCRIPTION_TIERS:
+        raise ValueError(f"Invalid subscription tier '{tier}' (valid: {', '.join(VALID_SUBSCRIPTION_TIERS)})")
+    qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
+    qs["subscriptions"][iid] = tier_l
+    _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"])
+    return {"instance_id": iid, "subscription_tier": tier_l}
+
+
+def append_quota_unavailable_ledger(model_id, channel_id, effort, domain, task_id="", detail="quota_window_exhausted", state_dir=None, now_dt=None):
+    """Logs UNAVAILABLE_QUOTA to outcomes.jsonl for quota-burn visibility while guaranteeing
+    0% impact on model quality win_rate_pct or failure counts.
+    """
+    sdir = state_dir or get_state_dir()
+    now_dt = now_dt or utc_now()
+    ledger = os.environ.get("T3_DISPATCH_LEDGER") or os.path.join(sdir, "telemetry", "outcomes.jsonl")
+    os.makedirs(os.path.dirname(os.path.abspath(ledger)), exist_ok=True)
+    row = {
+        "ts": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "task_id": task_id or f"quota-{now_dt.strftime('%Y%m%d%H%M%S')}",
+        "repo": "-",
+        "base_ref": "-",
+        "base_sha": "-",
+        "model": str(model_id or "unknown"),
+        "channel": str(channel_id or "t3-subscriptions"),
+        "effort": str(effort or "unspecified"),
+        "domain": str(domain or "general"),
+        "mode": "edit",
+        "files_changed": 0,
+        "lines_added": 0,
+        "lines_deleted": 0,
+        "turns": 0,
+        "ctx_k": 0,
+        "http_429": 1,
+        "cmd_count": 0,
+        "duration_s": 0,
+        "stage1": "UNAVAILABLE_QUOTA",
+        "exit_code": 0,
+        "detail": str(detail),
+        "needs_alt_review": False,
+        "risk_reasons": "none",
+    }
+    with open(ledger, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return row
+
+
+def resolve_snooze_for_model(snoozes_dict, instance_id, t3_provider, model_id):
+    """Checks exact <instance>:<model>, instance-wide <instance>, provider-wide <provider>, or *:<model>."""
+    for candidate_key in (f"{instance_id}:{model_id}", instance_id, t3_provider, f"*:{model_id}"):
+        if candidate_key in snoozes_dict:
+            return snoozes_dict[candidate_key]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 3b. Orchestrator vs. Worker Eligibility Matrix & Capability Tier Governance
+# ---------------------------------------------------------------------------
+DEFAULT_ROLE_POLICY_GLOBAL = {
+    "forbid_uphill_edit": True,
+    "allow_t2_readonly_t3": True,
+    "block_unknown_caller": True,
+    "auto_sync_provider_symlinks": True,
+}
+
+TIER_LABELS = {1: "T1", 2: "T2", 3: "T3"}
+
+
+def _role_policy_path(state_dir=None):
+    return os.path.join(state_dir or get_state_dir(), "role-policy.json")
+
+
+def _read_install_meta(state_dir=None):
+    mpath = os.path.join(state_dir or get_state_dir(), ".install-meta.env")
+    meta = {}
+    if not os.path.isfile(mpath):
+        return meta
+    try:
+        with open(mpath, "r", encoding="utf-8") as f:
+            for line in f:
+                ln = line.strip()
+                if not ln or ln.startswith("#") or "=" not in ln:
+                    continue
+                k, v = ln.split("=", 1)
+                meta[k.strip()] = v.strip()
+    except Exception:
+        pass
+    return meta
+
+
+def infer_default_role_policy(model_id, t3_provider="", base_cfg=None, hidden_in_t3=False, enabled=True, cap_can_delegate=True, install_meta=None):
+    """Infers capability_tier (1=T1 lightweight, 2=T2 workhorse, 3=T3 flagship),
+    can_orchestrate (default OFF for T1 weak/specialized models and install-isolated providers),
+    and can_delegate (default ON for enabled, non-hidden models).
+    """
+    base_cfg = base_cfg or {}
+    install_meta = install_meta or {}
+    mid_l = str(model_id or "").lower()
+    disq = bool(base_cfg.get("disqualified_from_review", False))
+    effs = [str(e).lower() for e in base_cfg.get("allowed_efforts", [])]
+
+    explicit_tier = base_cfg.get("capability_tier")
+    if explicit_tier is not None and str(explicit_tier).isdigit() and int(explicit_tier) in (1, 2, 3):
+        tier = int(explicit_tier)
+    elif (
+        disq
+        or effs == ["low"]
+        or re.search(r"(?:^|[-_./])(hydrogen|terra|mini|nano|lite|haiku|small|7b|8b)(?:$|[-_./])", mid_l)
+    ):
+        tier = 1
+    elif (
+        re.search(r"(?:^|[-_./])(astra|carbon|opus|ultra|r1)(?:$|[-_./])", mid_l)
+        or any(k in mid_l for k in ("gpt-6.3", "o3-pro", "deepseek-r1"))
+    ):
+        tier = 3
+    else:
+        tier = 2
+
+    prov_allowed_by_install = True
+    if install_meta:
+        if t3_provider == "antigravity" and install_meta.get("ENABLE_GEMINI") == "0":
+            prov_allowed_by_install = False
+        elif t3_provider in ("codex", "opencode") and install_meta.get("ENABLE_AGENTS") == "0":
+            prov_allowed_by_install = False
+        elif t3_provider == "claude" and install_meta.get("ENABLE_CLAUDE") == "0":
+            prov_allowed_by_install = False
+
+    can_orch = bool(enabled and not hidden_in_t3 and tier >= 2 and prov_allowed_by_install)
+    can_del = bool(enabled and not hidden_in_t3 and cap_can_delegate)
+    return {
+        "capability_tier": tier,
+        "can_orchestrate": can_orch,
+        "can_delegate": can_del,
+    }
+
+
+def load_role_policy(state_dir=None):
+    rpath = _role_policy_path(state_dir)
+    glob_cfg = dict(DEFAULT_ROLE_POLICY_GLOBAL)
+    models_cfg = {}
+    if os.path.isfile(rpath):
+        try:
+            with open(rpath, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                raw_g = loaded.get("global")
+                if isinstance(raw_g, dict):
+                    for k in DEFAULT_ROLE_POLICY_GLOBAL:
+                        if k in raw_g:
+                            glob_cfg[k] = bool(raw_g[k])
+                raw_m = loaded.get("models")
+                if isinstance(raw_m, dict):
+                    for mk, mv in raw_m.items():
+                        if isinstance(mv, dict):
+                            models_cfg[str(mk)] = dict(mv)
+        except Exception:
+            pass
+    return {"global": glob_cfg, "models": models_cfg}
+
+
+def _save_role_policy_raw(rpath, glob_cfg, models_cfg):
+    clean_models = {}
+    for mk, mv in sorted(models_cfg.items()):
+        if not isinstance(mv, dict) or not mv:
+            continue
+        item = {}
+        if "can_orchestrate" in mv and mv["can_orchestrate"] is not None:
+            item["can_orchestrate"] = bool(mv["can_orchestrate"])
+        if "can_delegate" in mv and mv["can_delegate"] is not None:
+            item["can_delegate"] = bool(mv["can_delegate"])
+        if "capability_tier" in mv and mv["capability_tier"] is not None:
+            tval = int(mv["capability_tier"])
+            if tval not in (1, 2, 3):
+                raise ValueError(f"Invalid capability_tier '{mv['capability_tier']}' (must be 1, 2, or 3)")
+            item["capability_tier"] = tval
+        if item:
+            clean_models[mk] = item
+    doc = {
+        "updated_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "global": {k: bool(glob_cfg.get(k, DEFAULT_ROLE_POLICY_GLOBAL[k])) for k in DEFAULT_ROLE_POLICY_GLOBAL},
+        "models": clean_models,
+    }
+    atomic_write_text(rpath, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    return doc
+
+
+def resolve_role_policy_for_model(policy_models, key, model_id, defaults):
+    eff = dict(defaults)
+    customized = False
+    for cand in (f"*:{model_id}", model_id, key):
+        ov = policy_models.get(cand)
+        if isinstance(ov, dict):
+            customized = True
+            if "capability_tier" in ov and ov["capability_tier"] in (1, 2, 3):
+                eff["capability_tier"] = int(ov["capability_tier"])
+            if "can_orchestrate" in ov and ov["can_orchestrate"] is not None:
+                eff["can_orchestrate"] = bool(ov["can_orchestrate"])
+            if "can_delegate" in ov and ov["can_delegate"] is not None:
+                eff["can_delegate"] = bool(ov["can_delegate"])
+    eff["capability_tier_label"] = TIER_LABELS.get(eff["capability_tier"], "T2")
+    eff["role_customized"] = customized
+    return eff
+
+
+def sync_provider_skill_symlinks(state_dir=None, runtime_dir=None, t3_settings_path=None):
+    """Synchronizes provider-level thin SKILL.md symlinks (~/.gemini, ~/.agents, ~/.claude)
+    with the currently checked `can_orchestrate` models. When a provider has 0 enabled
+    orchestrator candidates, its SKILL.md symlink is cleanly removed so weak/worker-only
+    providers pay zero skill-token overhead.
+    """
+    sdir = state_dir or get_state_dir()
+    meta = _read_install_meta(sdir)
+    if not meta:
+        return {"synced": False, "reason": "not_installed_environment", "linked": [], "unlinked": []}
+
+    rdir = runtime_dir or meta.get("RUNTIME_DIR") or get_runtime_dir()
+    if not os.path.isdir(rdir):
+        return {"synced": False, "reason": "runtime_dir_missing", "linked": [], "unlinked": []}
+
+    reg = build_registered_models_catalog(state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3_settings_path)
+    orch_provs = {
+        m["t3_provider"]
+        for m in reg["models"]
+        if m["enabled"] and m["can_orchestrate"]
+    }
+
+    home_dir = os.path.expanduser("~")
+    targets = [
+        ("antigravity" in orch_provs, os.path.join(home_dir, ".gemini", "config", "skills", "t3-dispatch"), "gemini"),
+        (bool(orch_provs & {"codex", "opencode"}), os.path.join(home_dir, ".agents", "skills", "t3-dispatch"), "agents"),
+        ("claude" in orch_provs, os.path.join(home_dir, ".claude", "skills", "t3-dispatch"), "claude"),
+    ]
+
+    linked = []
+    unlinked = []
+    for should_enable, link_path, label in targets:
+        if should_enable:
+            if os.path.exists(link_path) and not os.path.islink(link_path):
+                continue
+            os.makedirs(os.path.dirname(link_path), exist_ok=True)
+            if os.path.islink(link_path):
+                cur = os.readlink(link_path)
+                if os.path.abspath(cur) == os.path.abspath(rdir):
+                    linked.append(label)
+                    continue
+                os.unlink(link_path)
+            os.symlink(rdir, link_path)
+            linked.append(label)
+        else:
+            if os.path.islink(link_path):
+                os.unlink(link_path)
+                unlinked.append(label)
+
+    return {
+        "synced": True,
+        "active_orchestrator_providers": sorted(orch_provs),
+        "linked": linked,
+        "unlinked": unlinked,
+    }
+
+
+def set_model_role_policy(
+    target,
+    can_orchestrate=None,
+    can_delegate=None,
+    capability_tier=None,
+    reset_default=False,
+    state_dir=None,
+    runtime_dir=None,
+    t3_settings_path=None,
+):
+    sdir = state_dir or get_state_dir()
+    tgt = str(target or "").strip()
+    if not tgt:
+        raise ValueError("'target' (e.g. 'codex:gpt-6.3-astra', 'antigravity:gemini-4-hydrogen', or 'all') is required.")
+
+    rp = load_role_policy(sdir)
+    if reset_default:
+        if tgt.lower() == "all":
+            rp["models"] = {}
+        else:
+            rp["models"].pop(tgt, None)
+    else:
+        cur = dict(rp["models"].get(tgt) or {})
+        if can_orchestrate is not None:
+            cur["can_orchestrate"] = bool(can_orchestrate)
+        if can_delegate is not None:
+            cur["can_delegate"] = bool(can_delegate)
+        if capability_tier is not None:
+            t_int = int(capability_tier)
+            if t_int not in (1, 2, 3):
+                raise ValueError(f"capability_tier must be 1 (T1), 2 (T2), or 3 (T3); got {capability_tier}")
+            cur["capability_tier"] = t_int
+        rp["models"][tgt] = cur
+
+    doc = _save_role_policy_raw(_role_policy_path(sdir), rp["global"], rp["models"])
+    sync_res = (
+        sync_provider_skill_symlinks(state_dir=sdir, runtime_dir=runtime_dir, t3_settings_path=t3_settings_path)
+        if rp["global"].get("auto_sync_provider_symlinks", True)
+        else {"synced": False}
+    )
+    return {"target": tgt, "policy": doc["models"].get(tgt), "symlink_sync": sync_res}
+
+
+def set_global_role_policy(updates, state_dir=None, runtime_dir=None, t3_settings_path=None):
+    sdir = state_dir or get_state_dir()
+    rp = load_role_policy(sdir)
+    for k in DEFAULT_ROLE_POLICY_GLOBAL:
+        if k in updates and updates[k] is not None:
+            rp["global"][k] = bool(updates[k])
+    doc = _save_role_policy_raw(_role_policy_path(sdir), rp["global"], rp["models"])
+    sync_res = (
+        sync_provider_skill_symlinks(state_dir=sdir, runtime_dir=runtime_dir, t3_settings_path=t3_settings_path)
+        if rp["global"].get("auto_sync_provider_symlinks", True)
+        else {"synced": False}
+    )
+    return {"global": doc["global"], "symlink_sync": sync_res}
+
+
+DRIVER_TO_PROVIDER = {
+    "antigravity": "antigravity",
+    "gemini": "antigravity",
+    "agy": "antigravity",
+    "codex": "codex",
+    "codexagent": "codex",
+    "openai": "codex",
+    "claude": "claude",
+    "claudeagent": "claude",
+    "claude-code": "claude",
+    "anthropic": "claude",
+    "opencode": "opencode",
+}
+
+
+def normalize_driver(raw_driver):
+    key = re.sub(r"[^a-z0-9-]", "", str(raw_driver or "").lower())
+    return DRIVER_TO_PROVIDER.get(key, str(raw_driver or "opencode").lower())
+
+
+def infer_family(model_id, t3_provider=""):
+    m = str(model_id or "").lower()
+    if any(k in m for k in ("gemini", "neon", "carbon", "hydrogen", "argon")):
+        return "gemini"
+    if any(k in m for k in ("gpt-", "codex", "astra", "sol", "terra", "o3", "o4")):
+        return "openai"
+    if any(k in m for k in ("claude", "sonnet", "opus", "haiku", "fable")):
+        return "anthropic"
+    if "deepseek" in m:
+        return "deepseek"
+    if "qwen" in m:
+        return "qwen"
+    if "grok" in m:
+        return "xai"
+    return {"antigravity": "gemini", "codex": "openai", "claude": "anthropic"}.get(t3_provider, "other")
+
+
+# ---------------------------------------------------------------------------
+# 4. Read-Only T3 settings.json + Live Capabilities Model Registry Discovery
+# ---------------------------------------------------------------------------
+def inspect_t3_settings_readonly(settings_path=None):
+    spath = settings_path or get_t3_settings_path()
+    result = {
+        "exists": False,
+        "valid_json": False,
+        "path": spath,
+        "instances": {},
+        "hidden_models": defaultdict(set),
+        "model_order": defaultdict(list),
+        "error": "",
+    }
+    if not os.path.isfile(spath):
+        return result
+    result["exists"] = True
+    try:
+        with open(spath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        result["error"] = str(exc)
+        return result
+
+    if not isinstance(data, dict):
+        result["error"] = "Root JSON value is not an object"
+        return result
+
+    result["valid_json"] = True
+
+    prefs = data.get("providerModelPreferences")
+    if isinstance(prefs, dict):
+        for inst_id, p_obj in prefs.items():
+            if isinstance(p_obj, dict):
+                hm = p_obj.get("hiddenModels")
+                if isinstance(hm, list):
+                    result["hidden_models"][inst_id].update(str(x) for x in hm if x)
+                mo = p_obj.get("modelOrder")
+                if isinstance(mo, list):
+                    result["model_order"][inst_id] = [str(x) for x in mo if x]
+
+    legacy_provs = data.get("providers")
+    if isinstance(legacy_provs, dict):
+        for pid, pobj in legacy_provs.items():
+            if not isinstance(pobj, dict):
+                continue
+            norm_p = normalize_driver(pobj.get("driver") or pid)
+            result["instances"][pid] = {
+                "instance_id": pid,
+                "driver": str(pobj.get("driver") or pid),
+                "t3_provider": norm_p,
+                "display_name": str(pobj.get("displayName") or pid),
+                "enabled": bool(pobj.get("enabled", True)),
+                "base_url": "",
+                "custom_models": _extract_custom_models(pobj),
+            }
+
+    p_instances = data.get("providerInstances")
+    if isinstance(p_instances, dict):
+        for inst_id, iobj in p_instances.items():
+            if not isinstance(iobj, dict):
+                continue
+            raw_drv = str(iobj.get("driver") or inst_id)
+            norm_p = normalize_driver(raw_drv)
+            base_url = ""
+            env_list = iobj.get("environment")
+            if isinstance(env_list, list):
+                for ev in env_list:
+                    if isinstance(ev, dict) and not ev.get("sensitive") and not ev.get("valueRedacted"):
+                        ename = str(ev.get("name") or "")
+                        if "BASE_URL" in ename or "ENDPOINT" in ename:
+                            base_url = str(ev.get("value") or "")
+            result["instances"][inst_id] = {
+                "instance_id": inst_id,
+                "driver": raw_drv,
+                "t3_provider": norm_p,
+                "display_name": str(iobj.get("displayName") or inst_id),
+                "enabled": bool(iobj.get("enabled", True)),
+                "base_url": base_url,
+                "custom_models": _extract_custom_models(iobj),
+            }
+
+    return result
+
+
+def _extract_custom_models(inst_obj):
+    out = []
+    cfg = inst_obj.get("config") if isinstance(inst_obj.get("config"), dict) else {}
+    raw_list = cfg.get("customModels")
+    if not isinstance(raw_list, list):
+        raw_list = inst_obj.get("customModels") if isinstance(inst_obj.get("customModels"), list) else []
+    for item in raw_list:
+        if isinstance(item, str) and item.strip():
+            out.append({"id": item.strip(), "label": item.strip(), "max_input_k": 200, "efforts": ["low", "medium", "high"]})
+        elif isinstance(item, dict):
+            mid = str(item.get("id") or item.get("slug") or item.get("model") or "").strip()
+            if not mid:
+                continue
+            ctx_raw = item.get("contextWindow") or item.get("contextLength") or item.get("max_input_k") or 200
+            try:
+                ctx_v = int(ctx_raw)
+                if ctx_v > 2000:
+                    ctx_v = ctx_v // 1000
+            except (ValueError, TypeError):
+                ctx_v = 200
+            effs = item.get("efforts") or item.get("reasoningEfforts") or ["low", "medium", "high"]
+            out.append({
+                "id": mid,
+                "label": str(item.get("label") or item.get("displayName") or mid),
+                "max_input_k": ctx_v,
+                "efforts": [str(e) for e in effs] if isinstance(effs, list) else ["low", "medium", "high"],
+            })
+    return out
+
+
+def save_capabilities_snapshot(capabilities_payload, state_dir=None):
+    sdir = state_dir or get_state_dir()
+    cache_path = os.path.join(sdir, "cache", "t3_capabilities.json")
+    entries = []
+
+    raw_providers = []
+    if isinstance(capabilities_payload, list):
+        raw_providers = capabilities_payload
+    elif isinstance(capabilities_payload, dict):
+        for key in ("providers", "providerInstances", "instances", "models"):
+            if isinstance(capabilities_payload.get(key), list):
+                raw_providers = capabilities_payload[key]
+                break
+            elif isinstance(capabilities_payload.get(key), dict):
+                for k_id, v_obj in capabilities_payload[key].items():
+                    if isinstance(v_obj, dict):
+                        copy_o = dict(v_obj)
+                        copy_o.setdefault("instanceId", k_id)
+                        raw_providers.append(copy_o)
+                break
+
+    for item in raw_providers:
+        if not isinstance(item, dict):
+            continue
+        if isinstance(item.get("models"), list):
+            inst_id = str(item.get("instanceId") or item.get("id") or item.get("provider") or "default")
+            t3p = normalize_driver(item.get("driver") or item.get("provider") or inst_id)
+            enabled = bool(item.get("enabled", True))
+            can_child = bool(item.get("canRunChildTasks", item.get("canDelegate", True)))
+            for m in item["models"]:
+                if isinstance(m, str):
+                    entries.append({
+                        "instance_id": inst_id,
+                        "t3_provider": t3p,
+                        "id": m,
+                        "enabled": enabled,
+                        "can_delegate": can_child,
+                        "efforts": ["low", "medium", "high"],
+                    })
+                elif isinstance(m, dict):
+                    mid = str(m.get("id") or m.get("model") or m.get("slug") or "").strip()
+                    if not mid:
+                        continue
+                    effs = m.get("efforts") or m.get("reasoningEfforts") or (
+                        m.get("options", {}).get("reasoningEffort") if isinstance(m.get("options"), dict) else None
+                    ) or ["low", "medium", "high"]
+                    ctx_v = m.get("contextWindow") or m.get("max_input_k") or 0
+                    try:
+                        ctx_v = int(ctx_v)
+                        if ctx_v > 2000:
+                            ctx_v = ctx_v // 1000
+                    except (ValueError, TypeError):
+                        ctx_v = 0
+                    entries.append({
+                        "instance_id": inst_id,
+                        "t3_provider": t3p,
+                        "id": mid,
+                        "label": str(m.get("label") or m.get("name") or mid),
+                        "enabled": enabled and bool(m.get("enabled", True)),
+                        "can_delegate": can_child and bool(m.get("canRunChildTasks", True)),
+                        "efforts": [str(e) for e in effs] if isinstance(effs, list) else ["low", "medium", "high"],
+                        "max_input_k": ctx_v,
+                    })
+        else:
+            mid = str(item.get("model") or item.get("id") or "").strip()
+            if not mid:
+                continue
+            inst_id = str(item.get("instanceId") or item.get("provider") or "default")
+            t3p = normalize_driver(item.get("driver") or item.get("provider") or inst_id)
+            effs = item.get("efforts") or ["low", "medium", "high"]
+            entries.append({
+                "instance_id": inst_id,
+                "t3_provider": t3p,
+                "id": mid,
+                "enabled": bool(item.get("enabled", True)),
+                "can_delegate": bool(item.get("canRunChildTasks", True)),
+                "efforts": [str(e) for e in effs] if isinstance(effs, list) else ["low", "medium", "high"],
+            })
+
+    doc = {
+        "synced_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "models": entries,
+    }
+    atomic_write_text(cache_path, json.dumps(doc, indent=2) + "\n")
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# 5. Load User Configs, Prompts, Quirks & Outcomes Telemetry
+# ---------------------------------------------------------------------------
+def load_state_configs(state_dir=None, runtime_dir=None):
+    sdir = state_dir or get_state_dir()
+    rdir = runtime_dir or get_runtime_dir()
+    tmpl_dir = os.path.join(rdir, "skills", "t3-dispatch", "templates")
+    if not os.path.isdir(tmpl_dir):
+        tmpl_dir = os.path.join(rdir, "templates")
+
+    def _load_or_example(fname, ex_name):
+        p = os.path.join(sdir, fname)
+        if os.path.isfile(p):
+            return load_toml_file(p)
+        ex = os.path.join(tmpl_dir, ex_name)
+        if os.path.isfile(ex):
+            return load_toml_file(ex)
+        return {}
+
+    channels_doc = _load_or_example("channels.toml", "channels.example.toml")
+    routing_doc = _load_or_example("routing.toml", "routing.example.toml")
+    prompts_doc = _load_or_example("model-prompts.toml", "model-prompts.example.toml")
+
+    quirks = []
+    qdir = os.path.join(sdir, "quirks")
+    if os.path.isdir(qdir):
+        for qf in sorted(glob.glob(os.path.join(qdir, "*.toml"))):
+            quirks.extend(load_toml_file(qf).get("quirks", []))
+    elif os.path.isfile(os.path.join(sdir, "quirks.toml")):
+        quirks.extend(load_toml_file(os.path.join(sdir, "quirks.toml")).get("quirks", []))
+    elif os.path.isfile(os.path.join(tmpl_dir, "quirks.example.toml")):
+        quirks.extend(load_toml_file(os.path.join(tmpl_dir, "quirks.example.toml")).get("quirks", []))
+
+    cap_cache = {}
+    cap_path = os.path.join(sdir, "cache", "t3_capabilities.json")
+    if os.path.isfile(cap_path):
+        try:
+            with open(cap_path, "r", encoding="utf-8") as f:
+                cap_cache = json.load(f)
+        except Exception:
+            cap_cache = {}
+
+    return {
+        "channels_doc": channels_doc,
+        "routing_doc": routing_doc,
+        "prompts_doc": prompts_doc,
+        "quirks": quirks,
+        "cap_cache": cap_cache,
+    }
+
+
+def summarize_telemetry(state_dir=None, now_dt=None, days=7):
+    """Aggregates outcomes.jsonl while strictly excluding UNAVAILABLE_QUOTA events
+    from quality win_rate_pct denominators and failure counts!
+    """
+    sdir = state_dir or get_state_dir()
+    now_dt = now_dt or utc_now()
+    cutoff = now_dt - datetime.timedelta(days=days)
+    ledger = os.environ.get("T3_DISPATCH_LEDGER") or os.path.join(sdir, "telemetry", "outcomes.jsonl")
+
+    by_model = defaultdict(lambda: {
+        "runs": 0, "passes": 0, "shortcut_fails": 0, "scope_fails": 0,
+        "cmd_fails": 0, "quota_events": 0, "429_total": 0, "turns_sum": 0,
+        "domains": defaultdict(lambda: [0, 0])
+    })
+    by_channel = defaultdict(lambda: {"runs": 0, "passes": 0, "429_total": 0, "quota_events": 0})
+    total_quality_runs = 0
+    total_quota_events = 0
+
+    if os.path.isfile(ledger):
+        with open(ledger, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                dt = parse_iso_utc(rec.get("ts", ""))
+                if not dt or dt < cutoff:
+                    continue
+                mid = str(rec.get("model") or "unknown")
+                cid = str(rec.get("channel") or "default")
+                dom = str(rec.get("domain") or "general")
+                st = str(rec.get("stage1") or "")
+                h429 = int(rec.get("http_429") or 0)
+                turns = int(rec.get("turns") or 0)
+
+                bm = by_model[mid]
+                bc = by_channel[cid]
+
+                # Core decoupling: quota exhaustion is NOT a model quality failure!
+                if st == "UNAVAILABLE_QUOTA":
+                    total_quota_events += 1
+                    bm["quota_events"] += 1
+                    bc["quota_events"] += 1
+                    continue
+
+                total_quality_runs += 1
+                bm["runs"] += 1
+                bm["429_total"] += h429
+                bm["turns_sum"] += turns
+                bm["domains"][dom][1] += 1
+                if st == "PASS":
+                    bm["passes"] += 1
+                    bm["domains"][dom][0] += 1
+                elif st == "FAIL_SHORTCUT":
+                    bm["shortcut_fails"] += 1
+                elif st == "FAIL_SCOPE":
+                    bm["scope_fails"] += 1
+                elif st == "FAIL_CMD":
+                    bm["cmd_fails"] += 1
+
+                bc["runs"] += 1
+                bc["429_total"] += h429
+                if st == "PASS":
+                    bc["passes"] += 1
+
+    model_summary = {}
+    for mid, st in by_model.items():
+        r = st["runs"]
+        model_summary[mid] = {
+            "runs": r,
+            "passes": st["passes"],
+            "win_rate_pct": round((st["passes"] / r) * 100.0, 1) if r else None,
+            "shortcut_fails": st["shortcut_fails"],
+            "scope_fails": st["scope_fails"],
+            "cmd_fails": st["cmd_fails"],
+            "quota_events": st["quota_events"],
+            "http_429": st["429_total"],
+            "avg_turns": round(st["turns_sum"] / r, 1) if r else 0.0,
+            "domain_win": {d: {"passes": p, "runs": tot} for d, (p, tot) in st["domains"].items()},
+        }
+    return {
+        "total_runs": total_quality_runs,
+        "total_quota_events": total_quota_events,
+        "models": model_summary,
+        "channels": dict(by_channel),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Unified Registered Model Catalog + 3-Tier Personalized Prompt Resolver
+# ---------------------------------------------------------------------------
+def is_entry_expired(entry, now_dt):
+    exp_dt = parse_iso_utc(str(entry.get("expires_at") or ""))
+    if exp_dt is None and entry.get("created_at") and entry.get("ttl_days"):
+        c_dt = parse_iso_utc(str(entry.get("created_at")))
+        if c_dt is not None:
+            exp_dt = c_dt + datetime.timedelta(days=float(entry["ttl_days"]))
+    if exp_dt is not None and exp_dt <= now_dt:
+        return True, exp_dt
+    return False, exp_dt
+
+
+def _target_specificity_and_match(target_pat, instance_id, t3_provider, family, model_id):
+    pat = str(target_pat or "").strip()
+    if not pat or ":" not in pat:
+        if pat in ("all", "*"):
+            return 5
+        return 20 if fnmatch.fnmatchcase(model_id.lower(), pat.lower()) else 0
+
+    left, right = pat.split(":", 1)
+    left_l, right_l = left.strip().lower(), right.strip().lower()
+    inst_l, prov_l, fam_l, mod_l = instance_id.lower(), t3_provider.lower(), family.lower(), model_id.lower()
+
+    if left_l == "family":
+        return 10 if fnmatch.fnmatchcase(fam_l, right_l) else 0
+
+    left_matches_inst = (left_l == inst_l)
+    left_matches_prov = (left_l == prov_l)
+    left_wild = (left_l == "*")
+
+    if not (left_matches_inst or left_matches_prov or left_wild):
+        return 0
+    if not fnmatch.fnmatchcase(mod_l, right_l):
+        return 0
+
+    if left_wild:
+        return 10 if right_l == "*" else 20
+    if right_l == "*":
+        return 12 if left_matches_inst else 10
+    return 35 if (left_matches_inst and right_l == mod_l) else (30 if left_matches_inst else 25)
+
+
+def resolve_personalized_profile(instance_id, t3_provider, family, model_id, base_model_cfg, prompts_list, quirks_list, now_dt=None):
+    now_dt = now_dt or utc_now()
+    matched = []
+    for p in prompts_list:
+        st = str(p.get("status") or "active").lower()
+        if st in ("disabled", "expired", "rejected"):
+            continue
+        expired, exp_dt = is_entry_expired(p, now_dt)
+        if expired:
+            continue
+        score = _target_specificity_and_match(p.get("target", ""), instance_id, t3_provider, family, model_id)
+        if score > 0:
+            matched.append((score, p, exp_dt))
+
+    matched.sort(key=lambda x: x[0])
+
+    edit_rules = []
+    review_rules = []
+    pref_domains = list(base_model_cfg.get("domain_strengths", []))
+    avoid_domains = []
+    banned_efforts = set(str(e).lower() for e in base_model_cfg.get("banned_efforts", []))
+    default_effort_override = ""
+    matched_ids = []
+
+    for q in quirks_list:
+        qst = str(q.get("status") or "trial").lower()
+        if qst in ("expired", "rejected", "disabled") or str(q.get("lever") or "brief").lower() != "brief":
+            continue
+        expired, _ = is_entry_expired(q, now_dt)
+        if expired:
+            continue
+        qm = str(q.get("model") or "").strip()
+        if qm == "all" or qm.lower() == model_id.lower():
+            rtxt = str(q.get("rule") or "").strip()
+            if rtxt and rtxt not in edit_rules:
+                edit_rules.append(rtxt)
+                matched_ids.append(f"quirk:{q.get('id', 'unnamed')}")
+
+    for _score, p, _exp_dt in matched:
+        pid = str(p.get("id") or p.get("target") or "prompt")
+        matched_ids.append(pid)
+        ep = str(p.get("edit_prompt") or "").strip()
+        rp = str(p.get("review_prompt") or "").strip()
+        if ep and ep not in edit_rules:
+            edit_rules.append(ep)
+        if rp and rp not in review_rules:
+            review_rules.append(rp)
+        for d in p.get("preferred_domains", []) if isinstance(p.get("preferred_domains"), list) else []:
+            if d not in pref_domains:
+                pref_domains.append(d)
+        for d in p.get("avoid_domains", []) if isinstance(p.get("avoid_domains"), list) else []:
+            if d not in avoid_domains:
+                avoid_domains.append(d)
+        for be in p.get("banned_efforts", []) if isinstance(p.get("banned_efforts"), list) else []:
+            banned_efforts.add(str(be).lower())
+        if p.get("default_effort"):
+            default_effort_override = str(p["default_effort"]).strip()
+
+    edit_words = sum(len(r.split()) for r in edit_rules)
+    review_words = sum(len(r.split()) for r in review_rules)
+
+    return {
+        "matched_ids": matched_ids,
+        "edit_rules": edit_rules,
+        "review_rules": review_rules,
+        "edit_word_count": edit_words,
+        "review_word_count": review_words,
+        "budget_ok": len(edit_rules) <= 4 and edit_words <= 120 and len(review_rules) <= 4 and review_words <= 120,
+        "preferred_domains": pref_domains,
+        "avoid_domains": avoid_domains,
+        "banned_efforts": sorted(banned_efforts),
+        "default_effort_override": default_effort_override,
+    }
+
+
+def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_settings_path=None, now_dt=None):
+    now_dt = now_dt or utc_now()
+    sdir = state_dir or get_state_dir()
+    cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
+    t3_info = inspect_t3_settings_readonly(t3_settings_path)
+    telemetry = summarize_telemetry(state_dir=sdir, now_dt=now_dt, days=7)
+    q_state = load_quota_state(state_dir=sdir, now_dt=now_dt)
+    role_pol = load_role_policy(state_dir=sdir)
+    install_meta = _read_install_meta(state_dir=sdir)
+
+    routing_models = {str(m["id"]): m for m in cfgs["routing_doc"].get("models", []) if m.get("id")}
+    prompts_list = cfgs["prompts_doc"].get("prompts", [])
+    quirks_list = cfgs["quirks"]
+
+    catalog = {}
+    inst_by_provider = defaultdict(list)
+    for inst_id, iobj in t3_info["instances"].items():
+        inst_by_provider[iobj["t3_provider"]].append(iobj)
+
+    for mid, mcfg in routing_models.items():
+        t3p = normalize_driver(mcfg.get("t3_provider") or "codex")
+        fam = str(mcfg.get("family") or infer_family(mid, t3p)).lower()
+        cand_instances = inst_by_provider.get(t3p) or [{"instance_id": t3p, "t3_provider": t3p, "enabled": True, "base_url": ""}]
+        for iobj in cand_instances:
+            iid = iobj["instance_id"]
+            key = f"{iid}:{mid}"
+            hidden = mid in t3_info["hidden_models"].get(iid, set())
+            catalog[key] = {
+                "key": key,
+                "instance_id": iid,
+                "t3_provider": t3p,
+                "family": fam,
+                "model_id": mid,
+                "display": str(mcfg.get("display") or mid),
+                "sources": ["routing.toml"] + (["t3:settings.json"] if iid in t3_info["instances"] else []),
+                "enabled": bool(iobj.get("enabled", True)),
+                "can_delegate": True,
+                "hidden_in_t3": hidden,
+                "base_url": iobj.get("base_url", ""),
+                "max_input_k": int(mcfg.get("max_input_k") or 272),
+                "allowed_efforts": [str(e) for e in mcfg.get("allowed_efforts", ["low", "medium", "high"])],
+                "disqualified_from_review": bool(mcfg.get("disqualified_from_review", False)),
+                "preferred_channel": str(mcfg.get("preferred_channel") or "t3-subscriptions"),
+                "_base_cfg": mcfg,
+            }
+
+    for iid, iobj in t3_info["instances"].items():
+        t3p = iobj["t3_provider"]
+        for cm in iobj.get("custom_models", []):
+            mid = cm["id"]
+            key = f"{iid}:{mid}"
+            base_cfg = routing_models.get(mid, {})
+            fam = str(base_cfg.get("family") or infer_family(mid, t3p)).lower()
+            hidden = mid in t3_info["hidden_models"].get(iid, set())
+            if key in catalog:
+                if "t3:customModels" not in catalog[key]["sources"]:
+                    catalog[key]["sources"].append("t3:customModels")
+                catalog[key]["hidden_in_t3"] = hidden
+                catalog[key]["enabled"] = bool(iobj.get("enabled", True))
+            else:
+                catalog[key] = {
+                    "key": key,
+                    "instance_id": iid,
+                    "t3_provider": t3p,
+                    "family": fam,
+                    "model_id": mid,
+                    "display": cm.get("label") or mid,
+                    "sources": ["t3:customModels"],
+                    "enabled": bool(iobj.get("enabled", True)),
+                    "can_delegate": True,
+                    "hidden_in_t3": hidden,
+                    "base_url": iobj.get("base_url", ""),
+                    "max_input_k": int(cm.get("max_input_k") or base_cfg.get("max_input_k") or 200),
+                    "allowed_efforts": cm.get("efforts") or ["low", "medium", "high"],
+                    "disqualified_from_review": bool(base_cfg.get("disqualified_from_review", False)),
+                    "preferred_channel": str(base_cfg.get("preferred_channel") or "t3-subscriptions"),
+                    "_base_cfg": base_cfg,
+                }
+
+    for cap_m in cfgs["cap_cache"].get("models", []):
+        iid = str(cap_m.get("instance_id") or cap_m.get("t3_provider") or "default")
+        t3p = normalize_driver(cap_m.get("t3_provider") or iid)
+        mid = str(cap_m.get("id") or "").strip()
+        if not mid:
+            continue
+        key = f"{iid}:{mid}"
+        base_cfg = routing_models.get(mid, {})
+        fam = str(base_cfg.get("family") or infer_family(mid, t3p)).lower()
+        hidden = mid in t3_info["hidden_models"].get(iid, set())
+        if key in catalog:
+            if "t3:capabilities" not in catalog[key]["sources"]:
+                catalog[key]["sources"].append("t3:capabilities")
+            catalog[key]["enabled"] = bool(cap_m.get("enabled", True))
+            catalog[key]["can_delegate"] = bool(cap_m.get("can_delegate", True))
+            if cap_m.get("efforts"):
+                catalog[key]["allowed_efforts"] = [str(e) for e in cap_m["efforts"]]
+            if cap_m.get("max_input_k"):
+                catalog[key]["max_input_k"] = int(cap_m["max_input_k"])
+        else:
+            catalog[key] = {
+                "key": key,
+                "instance_id": iid,
+                "t3_provider": t3p,
+                "family": fam,
+                "model_id": mid,
+                "display": str(cap_m.get("label") or mid),
+                "sources": ["t3:capabilities"],
+                "enabled": bool(cap_m.get("enabled", True)),
+                "can_delegate": bool(cap_m.get("can_delegate", True)),
+                "hidden_in_t3": hidden,
+                "base_url": t3_info["instances"].get(iid, {}).get("base_url", ""),
+                "max_input_k": int(cap_m.get("max_input_k") or base_cfg.get("max_input_k") or 200),
+                "allowed_efforts": [str(e) for e in cap_m.get("efforts", ["low", "medium", "high"])],
+                "disqualified_from_review": bool(base_cfg.get("disqualified_from_review", False)),
+                "preferred_channel": str(base_cfg.get("preferred_channel") or "t3-subscriptions"),
+                "_base_cfg": base_cfg,
+            }
+
+    models_out = []
+    seen_instances = {}
+
+    for key in sorted(catalog.keys()):
+        entry = catalog[key]
+        iid = entry["instance_id"]
+        t3p = entry["t3_provider"]
+        sub_tier = q_state["subscriptions"].get(iid) or ("metered" if entry["base_url"] else "standard")
+        snooze_info = resolve_snooze_for_model(q_state["snoozes"], iid, t3p, entry["model_id"])
+
+        base_cfg_obj = entry.pop("_base_cfg", {})
+        cap_can_del = bool(entry.get("can_delegate", True))
+        def_role = infer_default_role_policy(
+            model_id=entry["model_id"],
+            t3_provider=t3p,
+            base_cfg=base_cfg_obj,
+            hidden_in_t3=entry["hidden_in_t3"],
+            enabled=entry["enabled"],
+            cap_can_delegate=cap_can_del,
+            install_meta=install_meta,
+        )
+        eff_role = resolve_role_policy_for_model(role_pol["models"], key, entry["model_id"], def_role)
+
+        prof = resolve_personalized_profile(
+            iid, t3p, entry["family"], entry["model_id"],
+            base_cfg_obj, prompts_list, quirks_list, now_dt=now_dt,
+        )
+        t_stats = telemetry["models"].get(entry["model_id"], {
+            "runs": 0, "passes": 0, "win_rate_pct": None, "shortcut_fails": 0,
+            "scope_fails": 0, "cmd_fails": 0, "quota_events": 0, "http_429": 0,
+            "avg_turns": 0.0, "domain_win": {}
+        })
+        entry["capability_tier"] = eff_role["capability_tier"]
+        entry["capability_tier_label"] = eff_role["capability_tier_label"]
+        entry["can_orchestrate"] = bool(entry["enabled"] and eff_role["can_orchestrate"])
+        entry["can_delegate"] = bool(entry["enabled"] and cap_can_del and eff_role["can_delegate"])
+        entry["role_customized"] = eff_role["role_customized"]
+        entry["subscription_tier"] = sub_tier
+        entry["quota_snoozed"] = snooze_info is not None
+        entry["quota_snooze_info"] = snooze_info
+        entry["personalization"] = prof
+        entry["telemetry_7d"] = t_stats
+        models_out.append(entry)
+
+        if iid not in seen_instances:
+            inst_snooze = q_state["snoozes"].get(iid) or q_state["snoozes"].get(t3p)
+            seen_instances[iid] = {
+                "instance_id": iid,
+                "t3_provider": t3p,
+                "enabled": entry["enabled"],
+                "base_url": entry["base_url"],
+                "subscription_tier": sub_tier,
+                "quota_snoozed": inst_snooze is not None,
+                "quota_snooze_info": inst_snooze,
+                "model_count": 0,
+            }
+        seen_instances[iid]["model_count"] += 1
+
+    return {
+        "t3_settings": {
+            "exists": t3_info["exists"],
+            "valid_json": t3_info["valid_json"],
+            "path": t3_info["path"],
+            "instance_count": len(t3_info["instances"]),
+            "error": t3_info["error"],
+        },
+        "capabilities_synced_at": cfgs["cap_cache"].get("synced_at", ""),
+        "role_policy_global": role_pol["global"],
+        "orchestrator_candidates": [m["key"] for m in models_out if m["enabled"] and m["can_orchestrate"]],
+        "worker_candidates": [m["key"] for m in models_out if m["enabled"] and m["can_delegate"]],
+        "instances": [seen_instances[k] for k in sorted(seen_instances.keys())],
+        "active_snoozes": list(q_state["snoozes"].values()),
+        "models": models_out,
+        "channels": _evaluate_channels(cfgs["channels_doc"].get("channels", []), telemetry["channels"], now_dt),
+        "roles": cfgs["routing_doc"].get("roles", []),
+        "reviewers": cfgs["routing_doc"].get("reviewers", {}),
+        "raw_prompts": prompts_list,
+        "quirks": quirks_list,
+        "telemetry_total_runs_7d": telemetry["total_runs"],
+        "telemetry_quota_events_7d": telemetry["total_quota_events"],
+    }
+
+
+def _evaluate_channels(channels_list, ch_telemetry, now_dt):
+    out = []
+    for ch in sorted(channels_list, key=lambda c: int(c.get("priority", 50))):
+        cid = str(ch.get("id") or "default")
+        st = str(ch.get("status") or "healthy").lower()
+        mult = float(ch.get("cost_multiplier", 1.0))
+        effective_st = st
+        cd_dt = parse_iso_utc(str(ch.get("cooldown_until") or ""))
+        if cd_dt is not None and cd_dt > now_dt:
+            effective_st = "cooldown"
+        exp_dt = parse_iso_utc(str(ch.get("expires_at") or ""))
+        promo_expired = False
+        if exp_dt is not None and exp_dt <= now_dt:
+            mult = 1.0
+            promo_expired = True
+        t_st = ch_telemetry.get(cid, {"runs": 0, "passes": 0, "429_total": 0, "quota_events": 0})
+        out.append({
+            "id": cid,
+            "provider_family": str(ch.get("provider_family") or "mixed"),
+            "status": st,
+            "effective_status": effective_st,
+            "cost_multiplier": mult,
+            "configured_multiplier": ch.get("cost_multiplier", 1.0),
+            "promo_expired": promo_expired,
+            "expires_at": str(ch.get("expires_at") or ""),
+            "cooldown_until": str(ch.get("cooldown_until") or ""),
+            "catalog_url": str(ch.get("catalog_url") or ""),
+            "priority": int(ch.get("priority", 50)),
+            "notes": str(ch.get("notes") or ""),
+            "telemetry_7d": t_st,
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 7. Dispatch Planner (Subscription-Aware + Snooze-Rerouting Ticket Locker)
+# ---------------------------------------------------------------------------
+def infer_role_slot(goal, mode="edit", domain="", anchors=None):
+    txt = f"{goal} {domain}".lower()
+    if mode == "read_only":
+        if any(k in txt for k in ("rca", "root cause", "race", "deadlock", "security", "audit", "architecture")):
+            return "DEEP_RCA"
+        if any(k in txt for k in ("map", "250k", "entire repo", "pdf", "spec", "overview")):
+            return "MAPPER"
+        return "SCANNER"
+    if any(k in txt for k in ("screenshot", "ui check", "visual", "csv", "dataset", "plot")):
+        return "VISUAL_DATA"
+    if any(k in txt for k in ("format", "typo", "rename", "boilerplate")) and len(anchors or []) <= 2:
+        return "SCANNER"
+    return "BUILDER"
+
+
+def _resolve_caller_entry(caller_raw, models_list):
+    cr = str(caller_raw or "").strip().lower()
+    if not cr:
+        return None
+    for m in models_list:
+        if m["key"].lower() == cr:
+            return m
+    id_matches = [m for m in models_list if m["model_id"].lower() == cr]
+    if not id_matches and ":" in cr:
+        _, tail = cr.split(":", 1)
+        id_matches = [m for m in models_list if m["model_id"].lower() == tail]
+    if id_matches:
+        id_matches.sort(key=lambda x: (x["enabled"], x["can_orchestrate"], not x["quota_snoozed"]), reverse=True)
+        return id_matches[0]
+    return None
+
+
+def plan_and_lock_task(
+    goal,
+    caller_model="",
+    mode="edit",
+    role="AUTO",
+    domain="general",
+    anchors=None,
+    allow_globs=None,
+    deny_globs=None,
+    verify_cmds=None,
+    parallel=False,
+    preferred_model="",
+    sync_capabilities=None,
+    state_dir=None,
+    runtime_dir=None,
+    t3_settings_path=None,
+    now_dt=None,
+):
+    sdir = state_dir or get_state_dir()
+    rdir = runtime_dir or get_runtime_dir()
+    now_dt = now_dt or utc_now()
+
+    if sync_capabilities:
+        save_capabilities_snapshot(sync_capabilities, state_dir=sdir)
+
+    reg = build_registered_models_catalog(
+        state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3_settings_path, now_dt=now_dt
+    )
+    pol_global = reg.get("role_policy_global") or DEFAULT_ROLE_POLICY_GLOBAL
+
+    slot = infer_role_slot(goal, mode=mode, domain=domain, anchors=anchors) if (not role or role == "AUTO") else role.upper()
+    role_cfg = next((r for r in reg["roles"] if str(r.get("slot", "")).upper() == slot), None)
+    if role_cfg is None and reg["roles"]:
+        role_cfg = reg["roles"][0]
+
+    top_orchestrators = [
+        m["key"]
+        for m in sorted(
+            reg["models"],
+            key=lambda x: (not x["quota_snoozed"], x["capability_tier"], (x["telemetry_7d"]["win_rate_pct"] or 80.0)),
+            reverse=True,
+        )
+        if m["enabled"] and m["can_orchestrate"]
+    ][:4]
+
+    # Gate 1: Orchestrator Eligibility Verification on caller_model
+    caller_raw = str(caller_model or "").strip()
+    caller_entry = _resolve_caller_entry(caller_raw, reg["models"])
+    is_small_task = (len(anchors or []) <= 2 and slot in ("SCANNER", "BUILDER") and not parallel)
+
+    if caller_entry is None and pol_global.get("block_unknown_caller", True):
+        return {
+            "delegation_blocked": True,
+            "block_reason": "UNKNOWN_OR_MISSING_CALLER_MODEL",
+            "caller_model": caller_raw or "(missing)",
+            "recommended_action": "direct_in_thread" if is_small_task else "switch_top_level_orchestrator",
+            "recommended_orchestrators": top_orchestrators,
+            "message": (
+                f"Delegation blocked: caller_model '{caller_raw or '(missing)'}' is not registered in the approved orchestrator allowlist. "
+                "Do NOT call delegate_task—handle small edits directly in this thread, or ask the user to switch the top-level T3 chat to: "
+                + (", ".join(top_orchestrators) if top_orchestrators else "(enable an orchestrator in t3-dispatch ui)")
+                + "."
+            ),
+        }
+
+    if caller_entry is not None and (not caller_entry["can_orchestrate"] or not caller_entry["enabled"]):
+        return {
+            "delegation_blocked": True,
+            "block_reason": "CALLER_NOT_ORCHESTRATOR",
+            "caller_model": caller_entry["key"],
+            "caller_capability_tier": caller_entry["capability_tier"],
+            "caller_capability_tier_label": caller_entry["capability_tier_label"],
+            "recommended_action": "direct_in_thread" if is_small_task else "switch_top_level_orchestrator",
+            "recommended_orchestrators": top_orchestrators,
+            "message": (
+                f"Delegation blocked: active top-level model '{caller_entry['key']}' ({caller_entry['capability_tier_label']}) "
+                "is disabled as an orchestrator to prevent weak-orchestrator delegation distortion. "
+                + (
+                    "Complete this localized task directly in the current thread without calling delegate_task."
+                    if is_small_task
+                    else f"Do NOT call delegate_task; advise the user to switch the top-level T3 thread to: {', '.join(top_orchestrators) or '(none enabled)'}."
+                )
+            ),
+        }
+
+    channels_by_id = {c["id"]: c for c in reg["channels"]}
+
+    # Gate 2: Strictly enforce UI-checked Worker Allowlist (can_delegate)
+    base_pool = [m for m in reg["models"] if m["enabled"] and m["can_delegate"]]
+    if not base_pool:
+        return {
+            "delegation_blocked": True,
+            "block_reason": "EMPTY_WORKER_POOL",
+            "caller_model": caller_entry["key"] if caller_entry else caller_raw,
+            "recommended_action": "direct_in_thread",
+            "recommended_orchestrators": top_orchestrators,
+            "message": "Delegation blocked: zero worker models currently have 'can_delegate' enabled in t3-dispatch ui.",
+        }
+
+    # Gate 3: Anti-Uphill Capability Tier Lock (worker_tier <= caller_tier for edit tasks,
+    # with optional read-only DEEP_RCA consultation exception for T2 -> T3)
+    skipped_uphill = []
+    if caller_entry is not None and pol_global.get("forbid_uphill_edit", True):
+        c_tier = caller_entry["capability_tier"]
+        readonly_t2_consult = (
+            mode == "read_only"
+            and slot == "DEEP_RCA"
+            and c_tier >= 2
+            and pol_global.get("allow_t2_readonly_t3", True)
+        )
+        max_worker_tier = 3 if readonly_t2_consult else c_tier
+
+        if preferred_model:
+            pm_l = preferred_model.strip().lower()
+            pref_hit = next(
+                (m for m in base_pool if m["key"].lower() == pm_l or m["model_id"].lower() == pm_l),
+                None,
+            )
+            if pref_hit is not None and pref_hit["capability_tier"] > max_worker_tier:
+                return {
+                    "delegation_blocked": True,
+                    "block_reason": "UPHILL_ORCHESTRATION_FORBIDDEN",
+                    "caller_model": caller_entry["key"],
+                    "caller_capability_tier": c_tier,
+                    "requested_worker": pref_hit["key"],
+                    "requested_worker_tier": pref_hit["capability_tier"],
+                    "recommended_action": "switch_top_level_orchestrator",
+                    "recommended_orchestrators": [k for k in top_orchestrators if k != caller_entry["key"]] or top_orchestrators,
+                    "message": (
+                        f"Delegation blocked: {caller_entry['capability_tier_label']} orchestrator '{caller_entry['key']}' "
+                        f"cannot dispatch stronger {pref_hit['capability_tier_label']} worker '{pref_hit['key']}' in '{mode}' mode. "
+                        "Either dispatch a peer/downhill worker or ask the user to switch the top-level T3 chat to a T3 orchestrator."
+                    ),
+                }
+
+        skipped_uphill = [m["key"] for m in base_pool if m["capability_tier"] > max_worker_tier]
+        tier_pool = [m for m in base_pool if m["capability_tier"] <= max_worker_tier]
+        if not tier_pool:
+            return {
+                "delegation_blocked": True,
+                "block_reason": "UPHILL_ORCHESTRATION_FORBIDDEN",
+                "caller_model": caller_entry["key"],
+                "caller_capability_tier": c_tier,
+                "skipped_uphill_models": skipped_uphill,
+                "recommended_action": "switch_top_level_orchestrator",
+                "recommended_orchestrators": top_orchestrators,
+                "message": (
+                    f"Delegation blocked: all enabled worker models ({', '.join(skipped_uphill)}) exceed "
+                    f"caller '{caller_entry['key']}' ({caller_entry['capability_tier_label']}) capability tier."
+                ),
+            }
+        base_pool = tier_pool
+
+    non_snoozed_pool = [m for m in base_pool if not m["quota_snoozed"]]
+    snoozed_skipped = [
+        {"key": m["key"], "reset_at": m["quota_snooze_info"]["reset_at"]}
+        for m in base_pool if m["quota_snoozed"] and m["quota_snooze_info"]
+    ]
+
+    all_snoozed_warning = False
+    if non_snoozed_pool:
+        candidates = non_snoozed_pool
+    else:
+        # Every registered model on the machine is snoozed -> sort by earliest reset_at as graceful last resort
+        candidates = sorted(base_pool, key=lambda m: (m["quota_snooze_info"] or {}).get("reset_at", "9999"))
+        all_snoozed_warning = True
+
+    def _score_candidate(m):
+        if preferred_model:
+            pm_l = preferred_model.lower()
+            if (m["key"].lower() == pm_l or m["model_id"].lower() == pm_l) and not m["quota_snoozed"]:
+                return 10_000.0
+        sc = 0.0
+        if role_cfg:
+            if m["model_id"] == role_cfg.get("primary"):
+                sc += 55.0
+            elif m["model_id"] == role_cfg.get("fallback"):
+                sc += 35.0
+
+        # Subscription Headroom Tier Weighting (prevents minimal plans burning out in 3 min!)
+        sub_tier = m.get("subscription_tier", "standard")
+        if sub_tier == "premium":
+            sc += 18.0
+        elif sub_tier == "standard":
+            sc += 6.0
+        elif sub_tier == "minimal":
+            # Conserve minimal subscription pools by penalizing routine high-volume tasks,
+            # so a healthy standard/premium peer instance handles bulk work while preserving
+            # minimal headroom at full weight for high-value DEEP_RCA & cross-family verification
+            if slot in ("SCANNER", "MAPPER", "BUILDER"):
+                sc -= 45.0
+
+        prof = m["personalization"]
+        dom_l = str(domain or "").lower()
+        if dom_l:
+            if any(dom_l in d.lower() or d.lower() in dom_l for d in prof["preferred_domains"]):
+                sc += 28.0
+            if any(dom_l in d.lower() or d.lower() in dom_l for d in prof["avoid_domains"]):
+                sc -= 40.0
+
+        ch = channels_by_id.get(m["preferred_channel"])
+        if ch:
+            if ch["effective_status"] in ("cooldown", "down", "disabled"):
+                sc -= 120.0
+            elif ch["effective_status"] == "throttled":
+                sc -= 35.0
+            sc -= float(ch["cost_multiplier"]) * 12.0
+
+        t7 = m["telemetry_7d"]
+        if t7["runs"] >= 2 and t7["win_rate_pct"] is not None:
+            sc += ((t7["win_rate_pct"] - 70.0) / 30.0) * 20.0
+        if t7["http_429"] >= 3:
+            sc -= 20.0
+        return sc
+
+    ranked = sorted(candidates, key=_score_candidate, reverse=True)
+    chosen = ranked[0]
+    prof = chosen["personalization"]
+
+    want_eff = prof["default_effort_override"] or (role_cfg.get("default_effort") if role_cfg else "medium") or "medium"
+    allowed_effs = [e.lower() for e in chosen["allowed_efforts"]]
+    banned_effs = set(prof["banned_efforts"])
+    legal_effs = [e for e in allowed_effs if e not in banned_effs] or allowed_effs or ["medium"]
+    effort = want_eff.lower() if want_eff.lower() in legal_effs else legal_effs[-1]
+
+    ch_id = chosen["preferred_channel"]
+    ch_obj = channels_by_id.get(ch_id)
+    if ch_obj and ch_obj["effective_status"] in ("cooldown", "down", "disabled"):
+        healthy_ch = next((c for c in reg["channels"] if c["effective_status"] == "healthy"), None)
+        if healthy_ch:
+            ch_id = healthy_ch["id"]
+            ch_obj = healthy_ch
+
+    anchors = anchors or []
+    allow_globs = allow_globs or []
+    deny_globs = deny_globs or []
+    verify_cmds = verify_cmds or []
+
+    if mode == "read_only":
+        header = "[Role: T3 Delegated Subagent — Read-Only Analysis | Modify ZERO files. Single thread. Do NOT load t3-dispatch or call delegate_task.]"
+        custom_rules = prof["review_rules"] or prof["edit_rules"]
+    else:
+        header = "[Role: T3 Delegated Subagent — Bounded Edit | Single thread. Do NOT load t3-dispatch or call delegate_task.]"
+        custom_rules = prof["edit_rules"]
+
+    brief_lines = [header, "", f"## Goal (Domain: `{domain}`)", goal.strip()]
+    if anchors:
+        brief_lines.append("\n## Target Anchors (No Blind Full-Repo Scans)")
+        for a in anchors:
+            brief_lines.append(f"- `{a}`")
+    if mode == "edit":
+        brief_lines.append("\n## Strict Scope Boundaries")
+        brief_lines.append(f"- **Allowlisted globs**: `{', '.join(allow_globs) if allow_globs else '(repo-wide except protected configs)'}`")
+        if deny_globs:
+            brief_lines.append(f"- **Forbidden globs**: `{', '.join(deny_globs)}`")
+        if verify_cmds:
+            brief_lines.append("\n## Required Verification Commands (Run & Report Real Exit Codes)")
+            for c in verify_cmds:
+                brief_lines.append(f"- `{c}`")
+    else:
+        brief_lines.append("\n## Read-Only Discipline")
+        brief_lines.append("- Modify ZERO files (`git status --porcelain` must stay empty). Cap exploration at `<= 10` tool rounds; abort if 2 consecutive rounds add no new `path:line` evidence.")
+
+    if custom_rules:
+        brief_lines.append(f"\n## Personalized Model Guardrails (`{chosen['key']}`)")
+        for idx, rtxt in enumerate(custom_rules[:4], 1):
+            brief_lines.append(f"{idx}. {rtxt}")
+
+    brief_lines.append("\n## Output Format\nReport concisely in 3 sections (`Completed / Unverified / Blocked`) with exact `path:line` and real exit codes.")
+    assembled_brief = "\n".join(brief_lines)
+
+    use_worktree = bool(mode == "edit" and parallel)
+    delegate_args = {
+        "mode": "async",
+        "target": {
+            "provider": chosen["t3_provider"],
+            "providerInstanceId": chosen["instance_id"],
+            "model": chosen["model_id"],
+            "options": {"reasoningEffort": effort},
+        },
+        "prompt": assembled_brief,
+    }
+    if use_worktree:
+        delegate_args["isolation"] = "worktree"
+
+    task_id = f"t3d-{now_dt.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    ticket = {
+        "task_id": task_id,
+        "created_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "caller_model": caller_entry["key"] if caller_entry else caller_raw,
+        "goal": goal,
+        "mode": mode,
+        "role": slot,
+        "domain": domain,
+        "anchors": anchors,
+        "parallel": bool(parallel),
+        "instance_id": chosen["instance_id"],
+        "t3_provider": chosen["t3_provider"],
+        "model_id": chosen["model_id"],
+        "family": chosen["family"],
+        "effort": effort,
+        "channel": ch_id,
+        "allow_globs": allow_globs,
+        "deny_globs": deny_globs,
+        "verify_cmds": verify_cmds,
+    }
+    tickets_dir = os.path.join(sdir, "tickets")
+    atomic_write_text(os.path.join(tickets_dir, f"{task_id}.json"), json.dumps(ticket, indent=2) + "\n")
+
+    return {
+        "delegation_blocked": False,
+        "task_id": task_id,
+        "caller_model": caller_entry["key"] if caller_entry else caller_raw,
+        "caller_capability_tier": caller_entry["capability_tier"] if caller_entry else None,
+        "role_slot": slot,
+        "selected": {
+            "key": chosen["key"],
+            "instance_id": chosen["instance_id"],
+            "t3_provider": chosen["t3_provider"],
+            "model": chosen["model_id"],
+            "family": chosen["family"],
+            "capability_tier": chosen["capability_tier"],
+            "capability_tier_label": chosen["capability_tier_label"],
+            "subscription_tier": chosen["subscription_tier"],
+            "reasoning_effort": effort,
+            "channel": ch_id,
+            "channel_multiplier": ch_obj["cost_multiplier"] if ch_obj else 1.0,
+            "win_rate_7d_pct": chosen["telemetry_7d"]["win_rate_pct"],
+            "matched_prompt_ids": prof["matched_ids"],
+            "injected_word_count": prof["edit_word_count"] if mode == "edit" else prof["review_word_count"],
+            "skipped_quota_snoozed": snoozed_skipped,
+            "skipped_uphill_models": skipped_uphill,
+            "all_snoozed_warning": all_snoozed_warning,
+        },
+        "delegate_task_args": delegate_args,
+    }
+
+
+def verify_locked_task(
+    task_id,
+    repo_path=".",
+    base_ref="HEAD",
+    turns=0,
+    ctx_k=0,
+    http_429=0,
+    quota_exhausted=False,
+    reset_in="5h",
+    reset_at="",
+    snooze_scope="instance",
+    quota_reason="",
+    state_dir=None,
+    runtime_dir=None,
+    t3_settings_path=None,
+    now_dt=None,
+):
+    sdir = state_dir or get_state_dir()
+    rdir = runtime_dir or get_runtime_dir()
+    now_dt = now_dt or utc_now()
+
+    ticket_path = os.path.join(sdir, "tickets", f"{task_id}.json")
+    if not os.path.isfile(ticket_path):
+        raise ValueError(f"Unknown task_id '{task_id}' (no locked ticket at {ticket_path})")
+
+    with open(ticket_path, "r", encoding="utf-8") as f:
+        ticket = json.load(f)
+
+    # Branch A: Out-of-Quota / Usage-Limit Abort -> Park via Quota Snooze, 0% Quality Penalty, Auto-Reroute!
+    if quota_exhausted:
+        scope_key = (
+            f"{ticket['instance_id']}:{ticket['model_id']}"
+            if str(snooze_scope).lower() == "model"
+            else ticket["instance_id"]
+        )
+        snooze_entry = set_quota_snooze(
+            scope=scope_key,
+            reset_in=reset_in,
+            reset_at=reset_at,
+            reason=quota_reason or f"Quota limit hit on task {task_id}",
+            state_dir=sdir,
+            now_dt=now_dt,
+        )
+        append_quota_unavailable_ledger(
+            model_id=ticket["model_id"],
+            channel_id=ticket["channel"],
+            effort=ticket["effort"],
+            domain=ticket["domain"],
+            task_id=task_id,
+            detail=f"quota_snoozed:{scope_key}_until_{snooze_entry['reset_at']}",
+            state_dir=sdir,
+            now_dt=now_dt,
+        )
+        rerouted = plan_and_lock_task(
+            goal=ticket["goal"],
+            caller_model=ticket.get("caller_model") or "",
+            mode=ticket["mode"],
+            role=ticket["role"],
+            domain=ticket["domain"],
+            anchors=ticket.get("anchors") or [],
+            allow_globs=ticket.get("allow_globs") or [],
+            deny_globs=ticket.get("deny_globs") or [],
+            verify_cmds=ticket.get("verify_cmds") or [],
+            parallel=bool(ticket.get("parallel", False)),
+            state_dir=sdir,
+            runtime_dir=rdir,
+            t3_settings_path=t3_settings_path,
+            now_dt=now_dt,
+        )
+        return {
+            "task_id": task_id,
+            "passed": False,
+            "quota_exhausted": True,
+            "quota_snoozed": True,
+            "stage1_status": "UNAVAILABLE_QUOTA",
+            "win_rate_penalized": False,
+            "snooze": snooze_entry,
+            "rerouted_plan": rerouted,
+        }
+
+    # Branch B: Standard Deterministic Git & Test Verification Gate
+    verify_script = os.path.join(rdir, "scripts", "verify-diff.sh")
+    if not os.path.isfile(verify_script):
+        raise RuntimeError(f"Missing verify-diff.sh at {verify_script}")
+
+    cfgs = load_state_configs(state_dir=sdir, runtime_dir=rdir)
+    gate_regexes = []
+    for q in cfgs["quirks"]:
+        if str(q.get("lever") or "").lower() == "gate" and str(q.get("status") or "trial").lower() not in ("expired", "rejected", "disabled"):
+            expired, _ = is_entry_expired(q, now_dt)
+            if not expired and q.get("rule"):
+                gate_regexes.append(f"({q['rule']})")
+
+    bundle_dir = os.path.join(sdir, "cache", "bundles")
+    os.makedirs(bundle_dir, exist_ok=True)
+    bundle_path = os.path.join(bundle_dir, f"review-{task_id}.md")
+    if os.path.exists(bundle_path):
+        os.unlink(bundle_path)
+
+    cmd = [
+        "bash", verify_script,
+        "--repo", os.path.abspath(repo_path),
+        "--base", base_ref,
+        "--state-dir", sdir,
+        "--task-id", task_id,
+        "--model", ticket["model_id"],
+        "--channel", ticket["channel"],
+        "--effort", ticket["effort"],
+        "--domain", ticket["domain"],
+        "--turns", str(int(turns or 0)),
+        "--ctx-k", str(int(ctx_k or 0)),
+        "--http-429", str(int(http_429 or 0)),
+    ]
+
+    if ticket["mode"] == "read_only":
+        cmd.append("--read-only")
+    else:
+        if ticket.get("allow_globs"):
+            cmd.extend(["--allow", ",".join(ticket["allow_globs"])])
+        if ticket.get("deny_globs"):
+            cmd.extend(["--deny", ",".join(ticket["deny_globs"])])
+        for vcmd in ticket.get("verify_cmds", []):
+            cmd.extend(["--cmd", vcmd])
+        if gate_regexes:
+            cmd.extend(["--extra-ban-regex", "|".join(gate_regexes)])
+        cmd.extend(["--emit-review-bundle", bundle_path, "--bundle-on-risk-only"])
+
+    env_clean = dict(os.environ)
+    env_clean.pop("BASH_ENV", None)
+    proc = subprocess.run(cmd, env=env_clean, capture_output=True, text=True)
+
+    stdout_txt = proc.stdout.strip()
+    stderr_txt = proc.stderr.strip()
+    daily_pulse_alert = ""
+    if "[T3-DISPATCH DAILY PULSE ALERT]" in stdout_txt:
+        main_part, pulse_part = stdout_txt.split("[T3-DISPATCH DAILY PULSE ALERT]", 1)
+        stdout_txt = main_part.strip()
+        daily_pulse_alert = pulse_part.strip()
+
+    passed = (proc.returncode == 0)
+    needs_alt = ("NEEDS_ALT_REVIEW=true" in stdout_txt) and os.path.isfile(bundle_path)
+
+    stage1_map = {0: "PASS", 2: "FAIL_SCOPE", 3: "FAIL_SHORTCUT", 4: "FAIL_CMD", 5: "FAIL_EMPTY_DIFF"}
+    resp = {
+        "task_id": task_id,
+        "passed": passed,
+        "exit_code": proc.returncode,
+        "stage1_status": stage1_map.get(proc.returncode, "ERROR"),
+        "summary": stdout_txt or stderr_txt,
+        "needs_alt_review": needs_alt,
+        "daily_pulse_alert": daily_pulse_alert,
+    }
+
+    if passed and needs_alt:
+        reg = build_registered_models_catalog(
+            state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3_settings_path, now_dt=now_dt
+        )
+        author_fam = ticket.get("family", "openai")
+        rev_map = reg["reviewers"]
+        pref_rev_id = str(rev_map.get(author_fam, "")).strip()
+        rev_eff = str(rev_map.get("reviewer_effort") or "high")
+
+        # Prefer non-snoozed cross-family reviewers first!
+        cross_cands = [
+            m for m in reg["models"]
+            if m["enabled"] and m["can_delegate"] and not m["disqualified_from_review"]
+            and m["family"] != author_fam and not m["quota_snoozed"]
+        ]
+        if not cross_cands:
+            cross_cands = [
+                m for m in reg["models"]
+                if m["enabled"] and m["can_delegate"] and not m["disqualified_from_review"] and m["family"] != author_fam
+            ]
+
+        reviewer = next((m for m in cross_cands if m["model_id"] == pref_rev_id), None)
+        if reviewer is None and cross_cands:
+            reviewer = cross_cands[0]
+
+        with open(bundle_path, "r", encoding="utf-8") as bf:
+            bundle_md = bf.read()
+
+        if reviewer:
+            rev_rules = reviewer["personalization"]["review_rules"]
+            if rev_rules:
+                extra_sec = "\n## Personalized Reviewer Guardrails (`" + reviewer["key"] + "`)\n" + "\n".join(
+                    f"{i}. {r}" for i, r in enumerate(rev_rules[:4], 1)
+                ) + "\n"
+                bundle_md = bundle_md.replace("## 3. Touched Files Manifest", extra_sec + "\n## 3. Touched Files Manifest", 1)
+
+            resp["alt_reviewer"] = {
+                "key": reviewer["key"],
+                "t3_provider": reviewer["t3_provider"],
+                "instance_id": reviewer["instance_id"],
+                "model": reviewer["model_id"],
+                "family": reviewer["family"],
+                "reasoning_effort": rev_eff,
+            }
+            resp["alt_review_delegate_task_args"] = {
+                "mode": "async",
+                "target": {
+                    "provider": reviewer["t3_provider"],
+                    "providerInstanceId": reviewer["instance_id"],
+                    "model": reviewer["model_id"],
+                    "options": {"reasoningEffort": rev_eff},
+                },
+                "prompt": bundle_md,
+            }
+
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# 8. Personalized Model Prompt & Channel Persistence Writers (TOML)
+# ---------------------------------------------------------------------------
+def upsert_model_prompt(entry, state_dir=None, runtime_dir=None):
+    sdir = state_dir or get_state_dir()
+    cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
+    prompts = list(cfgs["prompts_doc"].get("prompts", []))
+
+    target = str(entry.get("target") or "").strip()
+    if not target:
+        raise ValueError("'target' (e.g. 'claudex:gpt-6.2' or '*:gpt-6.2*') is required.")
+
+    pid = str(entry.get("id") or re.sub(r"[^a-zA-Z0-9_-]+", "-", target).strip("-").lower() or "custom-prompt")
+    ep = str(entry.get("edit_prompt") or "").strip()
+    rp = str(entry.get("review_prompt") or "").strip()
+
+    if len(ep.split()) > 120 or len(rp.split()) > 120:
+        raise ValueError(f"Prompt exceeds 120-word budget (edit={len(ep.split())}w, review={len(rp.split())}w).")
+
+    clean_obj = {
+        "id": pid,
+        "target": target,
+        "status": str(entry.get("status") or "active").lower(),
+        "ttl_days": int(entry.get("ttl_days") or (14 if str(entry.get("status", "")).lower() == "trial" else 90)),
+        "created_at": str(entry.get("created_at") or utc_now().strftime("%Y-%m-%d")),
+        "edit_prompt": ep,
+        "review_prompt": rp,
+        "preferred_domains": [str(x).strip() for x in entry.get("preferred_domains", []) if str(x).strip()],
+        "avoid_domains": [str(x).strip() for x in entry.get("avoid_domains", []) if str(x).strip()],
+        "default_effort": str(entry.get("default_effort") or "").strip(),
+        "banned_efforts": [str(x).strip().lower() for x in entry.get("banned_efforts", []) if str(x).strip()],
+        "notes": str(entry.get("notes") or "").strip(),
+    }
+
+    replaced = False
+    for i, existing in enumerate(prompts):
+        if existing.get("id") == pid or existing.get("target") == target:
+            clean_obj["id"] = existing.get("id") or pid
+            prompts[i] = clean_obj
+            replaced = True
+            break
+    if not replaced:
+        prompts.append(clean_obj)
+
+    for m in cfgs["routing_doc"].get("models", []):
+        mid = str(m.get("id") or "")
+        t3p = normalize_driver(m.get("t3_provider") or "codex")
+        fam = str(m.get("family") or infer_family(mid, t3p))
+        prof = resolve_personalized_profile(t3p, t3p, fam, mid, m, prompts, cfgs["quirks"])
+        if not prof["budget_ok"]:
+            raise ValueError(
+                f"Budget overflow on model '{mid}': edit={len(prof['edit_rules'])}/4 rules ({prof['edit_word_count']}/120w), "
+                f"review={len(prof['review_rules'])}/4 rules ({prof['review_word_count']}/120w)."
+            )
+
+    _write_prompts_toml(os.path.join(sdir, "model-prompts.toml"), prompts)
+    return clean_obj
+
+
+def delete_model_prompt(prompt_id_or_target, state_dir=None, runtime_dir=None):
+    sdir = state_dir or get_state_dir()
+    cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
+    prompts = [
+        p for p in cfgs["prompts_doc"].get("prompts", [])
+        if p.get("id") != prompt_id_or_target and p.get("target") != prompt_id_or_target
+    ]
+    _write_prompts_toml(os.path.join(sdir, "model-prompts.toml"), prompts)
+    return len(prompts)
+
+
+def _write_prompts_toml(path, prompts):
+    lines = ["# T3 Code Personalized Per-Instance & Per-Model Prompts (Managed by t3-dispatch)\n"]
+    fields = (
+        "id", "target", "status", "ttl_days", "created_at",
+        "edit_prompt", "review_prompt", "preferred_domains",
+        "avoid_domains", "default_effort", "banned_efforts", "notes"
+    )
+    for p in prompts:
+        lines.append("[[prompts]]")
+        for k in fields:
+            v = p.get(k)
+            if v is None or v == "" or v == []:
+                if k in ("id", "target", "status"):
+                    v = ""
+                else:
+                    continue
+            lines.append(f"{k} = {toml_quote(v)}")
+        lines.append("")
+    atomic_write_text(path, "\n".join(lines))
+
+
+def upsert_channel(entry, state_dir=None, runtime_dir=None):
+    sdir = state_dir or get_state_dir()
+    cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
+    ch_doc = cfgs["channels_doc"]
+    watch_pat = str(ch_doc.get("watch_pattern") or "(gemini-[345]|gpt-[567]|codex|claude-[345]|neon|carbon|hydrogen|astra|sol|terra)")
+    channels = list(ch_doc.get("channels", []))
+
+    cid = str(entry.get("id") or "").strip()
+    if not cid:
+        raise ValueError("Channel 'id' is required.")
+
+    replaced = False
+    for i, c in enumerate(channels):
+        if c.get("id") == cid:
+            merged = dict(c)
+            for k in ("provider_family", "status", "cost_multiplier", "priority", "expires_at", "cooldown_until", "catalog_url", "auth_env", "notes"):
+                if k in entry and entry[k] is not None:
+                    merged[k] = entry[k]
+            merged["cost_multiplier"] = float(merged.get("cost_multiplier", 1.0))
+            merged["priority"] = int(merged.get("priority", 10))
+            channels[i] = merged
+            replaced = True
+            break
+
+    if not replaced:
+        channels.append({
+            "id": cid,
+            "provider_family": str(entry.get("provider_family") or "mixed"),
+            "status": str(entry.get("status") or "healthy"),
+            "cost_multiplier": float(entry.get("cost_multiplier", 1.0)),
+            "priority": int(entry.get("priority", len(channels) + 1)),
+            "expires_at": str(entry.get("expires_at") or ""),
+            "cooldown_until": str(entry.get("cooldown_until") or ""),
+            "catalog_url": str(entry.get("catalog_url") or ""),
+            "auth_env": str(entry.get("auth_env") or ""),
+            "notes": str(entry.get("notes") or ""),
+        })
+
+    lines = [
+        "# T3 Code Dynamic Provider & Relay Channel Registry (Managed by t3-dispatch)",
+        f"watch_pattern = {toml_quote(watch_pat)}",
+        "",
+    ]
+    ch_fields = ("id", "provider_family", "catalog_url", "auth_env", "status", "cost_multiplier", "priority", "expires_at", "cooldown_until", "allowed_roles", "notes")
+    for c in channels:
+        lines.append("[[channels]]")
+        for k in ch_fields:
+            if k in c and c[k] is not None and (c[k] != "" or k in ("id", "status")):
+                lines.append(f"{k} = {toml_quote(c[k])}")
+        lines.append("")
+    atomic_write_text(os.path.join(sdir, "channels.toml"), "\n".join(lines))
+    return next(c for c in channels if c["id"] == cid)
