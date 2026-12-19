@@ -5,7 +5,7 @@ description: On-demand & weekly model capability research, first-time local-mode
 
 # T3 Dispatch Audit & Model Evolution Skill (2-Phase HITL)
 
-> **Hard Boundaries**: Never load inside a delegated subagent. Never touch `~/.t3/userdata/settings.json`. Never modify `~/.config/t3-dispatch/*.toml` or `role-policy.json` in Phase 1 before receiving explicit user confirmation.
+> **Hard Boundaries**: Never load inside a delegated subagent. Never touch `~/.t3/userdata/settings.json`. Never modify `~/.config/t3-dispatch/*.toml` or `role-policy.json` in Phase 1 before receiving explicit user confirmation. Never mutate the source repo's `references/model-baseline.md` unless the user explicitly asks to update the shared open-source baseline.
 
 ## Trigger Modes (Auto-Detect)
 - **Mode 0 — First-Time Bootstrap / Local Inventory Alignment** (e.g. `"用 t3-dispatch-audit 按我本机可用模型初始化路由配置"`): Inspect the user's real enabled models from T3 `settings.json` & `orchestrator_capabilities`, reuse matching objective profiles from `references/model-baseline.md` as dated starting hints, research any uncataloged local models, ask whether the user prefers performance-first vs. cost-conserving routing, and generate a tailored `~/.config/t3-dispatch/` proposal (using `--allow-same-family` if the user only has one model family).
@@ -54,8 +54,10 @@ Route validated recommendations to **0-token levers first**:
 - Pin the thread via `t3_thread_organize` if available (especially in Mode C).
 - **Reply concisely in chat and STOP waiting for user confirmation** with 4 clear sections:
   - **A. 核心调研结论与本机状态**：新模型/近期榜单与社区实测要点（标明已验证事实 vs 早期信息）+ 本机当前是否已接入该模型 + 近 7 天相关遥测摘要。
-  - **B. 综合建议（给出明确观点）**：明确结论（建议直接替换 / 灰度试跑 / 仅作备选 / 暂不引入）、拟调整的具体角色槽位与 `T1/T2/T3` 主控/终验权限、配套护栏迁移或退役清单。
-  - **C. 与现有规则的冲突分析**：逐条列出外部能力建议与当前个人成本覆写、订阅水位、跨家族终验配对之间的冲突与权衡。
+  - **B. 综合建议与分层改动清单（给出明确观点）**：明确结论（建议直接替换 / 灰度试跑 / 仅作备选 / 暂不引入），并把拟修改项拆成两栏展示：
+    - **① 客观模型能力更新**（写入 `routing.toml` `[[models]]` 与 `quirks.toml`）：新模型入库、上下文上限、客观档位禁区、实测避坑护栏及旧规则退役。
+    - **② 个人偏好 / 成本覆写变更**（写入 `channels.toml` / `model-prompts.toml` / `t3-dispatch sub|role` / `routing.toml` 带 `# [USER-OVERRIDE]` 的 `[[roles]]`）：槽位主备调整、主控/终验权限、渠道定价与订阅水位。
+  - **C. 与现有规则的冲突分析**：逐条列出外部能力建议与当前个人成本覆写（特别是现有 `# [USER-OVERRIDE]` 块）、订阅水位、跨家族终验配对之间的冲突与权衡。
   - **D. 请你确认的 3 个问题（口头回复即可）**：
     1. **私有价格与额度**：该模型/相关渠道在你本机的实际订阅余量、中转价格或限流情况如何？（用户实际成本严格优先于公开定价）
     2. **个人偏好与体感补充**：是否有主观偏好、额外避坑经验或想保留/调整的规则？
@@ -68,8 +70,10 @@ Route validated recommendations to **0-token levers first**:
 1. **On `skip` / `暂不改动`**: Leave all config files untouched, unpin thread if pinned, and confirm skipped.
 2. **On approval**:
    - Back up every `~/.config/t3-dispatch/*.toml` file being modified into `~/.config/t3-dispatch/backups/<file>.bak.<YYYYMMDD-HHMMSS>`.
-   - Apply approved edits to `channels.toml`, `routing.toml`, `quirks.toml`, and/or `model-prompts.toml` (user's stated private costs, quotas, and preferences **strictly override** public benchmarks).
-   - If model capability tier, orchestrator/worker eligibility, or subscription tier changed, apply via `~/.local/bin/t3-dispatch role ...` or `~/.local/bin/t3-dispatch sub ...`.
+   - **Strict Write-Destination Split (Objective Findings vs. Personal Overrides)**:
+     - **Objective model capability findings** (context caps, domain strengths, objective effort bans, verified model quirks) → write ONLY to `~/.config/t3-dispatch/routing.toml` (`[[models]]`) and `~/.config/t3-dispatch/quirks.toml` (with factual `evidence`), archiving full notes in `~/.config/t3-dispatch/proposals/`. **Never edit the repo's `references/model-baseline.md`** unless the user explicitly asks to update the shared baseline.
+     - **User personal costs & preferences** → write relay/channel pricing to `channels.toml`, subscription tiers via `~/.local/bin/t3-dispatch sub ...` (`quota-state.json`), orchestrator/worker eligibility via `~/.local/bin/t3-dispatch role ...` (`role-policy.json`), and personalized instructions to `model-prompts.toml`.
+     - **`# [USER-OVERRIDE]` protection**: Tag any cost/preference-driven `[[roles]]` override in `routing.toml` with `# [USER-OVERRIDE: <reason>]`. Never silently overwrite or remove an existing `# [USER-OVERRIDE]` block unless the user explicitly instructs to lift or change it.
    - **Mandatory Deterministic Gate**: Run `~/.local/share/t3-dispatch/scripts/compile.sh` to validate schemas, cross-family reviewer rules, banned efforts, and `<=4` rules / `<=120w` budgets, and regenerate thin `SKILL.md`. Fix any validation failure before reporting done.
    - If Mode C (weekly), move digested `~/.config/t3-dispatch/inbox/*.md` notes into `inbox/processed/` and run `~/.local/share/t3-dispatch/scripts/collect-diff.sh --ack-snapshot`.
    - Append the applied change summary to the proposal file, unpin/archive if Mode C, and report a concise Diff summary (modified files + key changes + `compile.sh` PASS output).
