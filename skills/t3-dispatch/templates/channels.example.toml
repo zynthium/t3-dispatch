@@ -2,7 +2,7 @@
 # Lives in ~/.config/t3-dispatch/channels.toml — never overwritten by install.sh.
 # Recompile after edits: ~/.local/share/t3-dispatch/scripts/compile.sh (or ./scripts/install.sh --sync)
 
-watch_pattern = "(gemini-[345]|gpt-[567]|codex|claude-[345]|neon|carbon|hydrogen|astra|sol|terra)"
+watch_pattern = "(gemini-[345]|gpt-[567]|o[345]|codex|claude-[345]|deepseek|qwen|glm|kimi|minimax|grok|neon|carbon|hydrogen|astra|sol|terra)"
 
 [[channels]]
 id = "t3-subscriptions"

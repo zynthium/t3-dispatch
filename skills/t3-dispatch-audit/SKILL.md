@@ -1,6 +1,6 @@
 ---
 name: t3-dispatch-audit
-description: On-demand & weekly model capability research, comprehensive routing recommendations, conflict analysis against personal cost/quota overrides, and 2-Phase HITL config updates for t3-dispatch. Use when evaluating a newly released model (e.g. "调研刚发布的 Gemini 4 Helium"), overhauling model role assignments/reviewers, or running weekly routing audits. NOT for routine coding delegation; never load inside a delegated worker thread.
+description: On-demand & weekly model capability research, first-time local-model bootstrap, comprehensive routing recommendations, conflict analysis against personal cost/quota overrides, and 2-Phase HITL config updates for t3-dispatch. Use when initializing routing for a user's local T3 models, evaluating a newly released model, overhauling role assignments/reviewers, or running weekly routing audits. NOT for routine coding delegation; never load inside a delegated worker thread.
 ---
 
 # T3 Dispatch Audit & Model Evolution Skill (2-Phase HITL)
@@ -8,7 +8,8 @@ description: On-demand & weekly model capability research, comprehensive routing
 > **Hard Boundaries**: Never load inside a delegated subagent. Never touch `~/.t3/userdata/settings.json`. Never modify `~/.config/t3-dispatch/*.toml` or `role-policy.json` in Phase 1 before receiving explicit user confirmation.
 
 ## Trigger Modes (Auto-Detect)
-- **Mode A — New Model Evaluation & Comprehensive Recommendation** (e.g. `"用 t3-dispatch-audit 调研一下刚发布的 Gemini 4 Helium"`): Deeply research the target model vs. incumbent models in the same/adjacent role slots, analyze conflicts with current user overrides, and **proactively deliver a clear, opinionated Comprehensive Recommendation** (Adopt & Replace / Parallel Trial / Fallback Only / Defer) plus exact config Diff preview.
+- **Mode 0 — First-Time Bootstrap / Local Inventory Alignment** (e.g. `"用 t3-dispatch-audit 按我本机可用模型初始化路由配置"`): Inspect the user's real enabled models from T3 `settings.json` & `orchestrator_capabilities`, reuse matching objective profiles from `references/model-baseline.md` as dated starting hints, research any uncataloged local models, ask whether the user prefers performance-first vs. cost-conserving routing, and generate a tailored `~/.config/t3-dispatch/` proposal (using `--allow-same-family` if the user only has one model family).
+- **Mode A — New Model Evaluation & Comprehensive Recommendation** (e.g. `"用 t3-dispatch-audit 调研一下刚发布的 <新模型>"`): Deeply research the target model vs. incumbent models in the same/adjacent role slots, analyze conflicts with current user overrides, and **proactively deliver a clear, opinionated Comprehensive Recommendation** (Adopt & Replace / Parallel Trial / Fallback Only / Defer) plus exact config Diff preview.
 - **Mode B — Routing & Guardrail Overhaul** (e.g. reshuffling primary/fallback builders, reviewers, or capability tiers): Audit ripple effects across `routing.toml`, cross-family `[reviewers]`, anti-uphill tiers (`T1/T2/T3`), and `<=4 rules / <=120w` budgets.
 - **Mode C — Weekly Empirical Audit** (`schedule_task` `weekly-routing-audit`, Monday `0 10 * * 1`): Run 7-day telemetry digest + baseline external radar + `inbox/` triage.
 
@@ -17,19 +18,21 @@ description: On-demand & weekly model capability research, comprehensive routing
 ## Phase 1: Telemetry, External Research, Conflict Analysis & Recommendation (Read-Only)
 
 ### 1. Inspect Local Baseline & Real Availability
-- Run `~/.local/share/t3-dispatch/scripts/collect-diff.sh --weekly --out ~/.config/t3-dispatch/proposals/$(date +%F)-weekly-digest.md` (for Mode A/B when a quick check suffices, still read it for 7-day win-rate & catalog context).
+- Run `~/.local/share/t3-dispatch/scripts/collect-diff.sh --weekly --out ~/.config/t3-dispatch/proposals/$(date +%F)-weekly-digest.md` (for Mode 0/A/B when a quick check suffices, still read it for 7-day win-rate & catalog context).
 - Read current mutable state in `~/.config/t3-dispatch/`:
   - `routing.toml`, `channels.toml`, `quirks.toml`, `model-prompts.toml`
   - `quota-state.json` and `role-policy.json` (if present)
   - Unprocessed notes in `inbox/*.md` (ignore `README.md` and `processed/`)
-- Call `orchestrator_capabilities` once (if available in session) to check whether the target/new model is already exposed on any local T3 provider instance.
+- Call `orchestrator_capabilities` once (if available in session) and check `~/.local/bin/t3-dispatch models` to inspect the user's real enabled providers and models.
+- Optionally consult this skill's `references/model-baseline.md` as a dated empirical reference for any matching models in the user's inventory (never treat it as mandatory or up-to-date without live verification).
 
 ### 2. Noise-Filtered External Capability Research
 - **Target / Baseline Survey**:
   - Check public catalog metadata (e.g. `https://openrouter.ai/api/v1/models`) for pricing, context window, and release slugs.
   - Search official release notes + the last 14 days of **Artificial Analysis Coding/Agent**, **Terminal-Bench**, **FrontierCode**, and **HN/Reddit** engineering threads:
+    - **Mode 0**: Research any local models not covered by `references/model-baseline.md` and verify whether baseline notes for matched models are still current.
     - **Mode A**: Focus deeply on the target model's coding accuracy, agentic tool-use stability, TTFT/latency, context-window sweet spot & decay, pricing, and direct head-to-head comparisons against the incumbent slot model(s).
-    - **Mode C**: Run all Section 5 targeted queries from the weekly digest **plus** a baseline 14-day scan across active model families (Gemini 4, OpenAI/Codex/GPT-6, Claude).
+    - **Mode C**: Run all Section 5 targeted queries from the weekly digest **plus** a baseline 14-day scan across **the model families actually enabled in the user's `routing.toml` / `orchestrator_capabilities`** (plus notable new coding-model competitors—never limit scans to a hardcoded vendor subset).
 - **3-Gate Noise Filter**: Drop anecdotes lacking **(1) exact snapshot/effort condition**, **(2) observable mechanism**, and **(3) channel-vs-model isolation**.
 - **Fresh-Launch Honesty**: If a model was just released and independent benchmarks/community traces are still sparse, state what is verified vs. unverified explicitly and prefer a **low-risk staged rollout** (e.g. `fallback` / 14-day `trial` prompt) over aggressive full replacement.
 
