@@ -39,6 +39,17 @@ evidence = "39% community trace line-reread rate and opportunistic scope creep"
 rule = "Touch only listed anchors; never re-read viewed line ranges, and abort after 2 consecutive turns with zero new failing evidence."
 
 [[quirks]]
+id = "helium-scoped-no-cache-loop"
+model = "gemini-helium"
+domain = "all"
+lever = "brief"
+status = "trial"
+created_at = "2026-12-19"
+ttl_days = 14
+evidence = "Dec 2026 launch + AA v5.1: 18% AA-Omniscience hallucination at xhigh and no explicit context caching"
+rule = "Execute scoped edits with batched reads and exact path:line evidence; never fabricate claims or spin long uncached multi-turn loops."
+
+[[quirks]]
 id = "hydrogen-atomic-only"
 model = "gemini-4-hydrogen"
 domain = "all"
@@ -84,7 +95,7 @@ rule = "Limit changes to designated UI check or data script paths; report determ
 
 [[quirks]]
 id = "claude-concise-diff"
-model = "claude-4.5-sonnet"
+model = "claude-sonnet-4-5"
 domain = "all"
 lever = "brief"
 status = "active"

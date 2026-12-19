@@ -340,7 +340,7 @@ if ACK_SNAPSHOT:
 # ---------------------------------------------------------------------------
 # 3. Load Channels & Quirks Configuration
 # ---------------------------------------------------------------------------
-DEFAULT_WATCH_REGEX = r"(gemini-[345]|gpt-[567]|codex|claude-[345]|neon|carbon|hydrogen|astra|sol|terra)"
+DEFAULT_WATCH_REGEX = r"(gemini-(?:[345]|helium)|gpt-[567]|o[345]|codex|claude-(?:sonnet|opus|haiku|fable|[345])|deepseek|qwen|glm|kimi|minimax|grok|neon|carbon|helium|hydrogen|astra|sol|terra)"
 watch_pattern = DEFAULT_WATCH_REGEX
 channels_cfg = []
 

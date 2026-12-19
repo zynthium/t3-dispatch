@@ -455,7 +455,7 @@ def infer_default_role_policy(model_id, t3_provider="", base_cfg=None, hidden_in
     elif (
         disq
         or effs == ["low"]
-        or re.search(r"(?:^|[-_./])(hydrogen|terra|mini|nano|lite|haiku|small|7b|8b)(?:$|[-_./])", mid_l)
+        or re.search(r"(?:^|[-_./])(helium|hydrogen|terra|mini|nano|lite|haiku|small|7b|8b)(?:$|[-_./])", mid_l)
     ):
         tier = 1
     elif (
@@ -701,7 +701,7 @@ def normalize_driver(raw_driver):
 
 def infer_family(model_id, t3_provider=""):
     m = str(model_id or "").lower()
-    if any(k in m for k in ("gemini", "neon", "carbon", "hydrogen", "argon")):
+    if any(k in m for k in ("gemini", "neon", "carbon", "helium", "hydrogen", "argon")):
         return "gemini"
     if any(k in m for k in ("gpt-", "codex", "astra", "sol", "terra", "o3", "o4")):
         return "openai"
@@ -2093,7 +2093,7 @@ def upsert_channel(entry, state_dir=None, runtime_dir=None):
     sdir = state_dir or get_state_dir()
     cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
     ch_doc = cfgs["channels_doc"]
-    watch_pat = str(ch_doc.get("watch_pattern") or "(gemini-[345]|gpt-[567]|codex|claude-[345]|neon|carbon|hydrogen|astra|sol|terra)")
+    watch_pat = str(ch_doc.get("watch_pattern") or "(gemini-(?:[345]|helium)|gpt-[567]|o[345]|codex|claude-(?:sonnet|opus|haiku|fable|[345])|deepseek|qwen|glm|kimi|minimax|grok|neon|carbon|helium|hydrogen|astra|sol|terra)")
     channels = list(ch_doc.get("channels", []))
 
     cid = str(entry.get("id") or "").strip()
