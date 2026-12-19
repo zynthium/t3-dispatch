@@ -10,8 +10,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SRC_SKILL="$REPO_ROOT/skills/t3-dispatch"
+SRC_AUDIT_SKILL="$REPO_ROOT/skills/t3-dispatch-audit"
 
 RUNTIME_DIR="${T3_DISPATCH_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/t3-dispatch}"
+AUDIT_RUNTIME_DIR="${RUNTIME_DIR}-audit"
 STATE_DIR="${T3_DISPATCH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/t3-dispatch}"
 BIN_DIR="${T3_DISPATCH_BIN_DIR:-$HOME/.local/bin}"
 TS="$(date +%Y%m%d-%H%M%S)"
@@ -235,6 +237,19 @@ else
   done
 fi
 
+if [[ -d "$SRC_AUDIT_SKILL" ]]; then
+  if [[ "$LINK_MODE" -eq 1 ]]; then
+    safe_link_outside_scan_root "audit-runtime-root" "$SRC_AUDIT_SKILL" "$AUDIT_RUNTIME_DIR"
+  else
+    if [[ -L "$AUDIT_RUNTIME_DIR" ]]; then
+      run rm -f "$AUDIT_RUNTIME_DIR"
+    elif [[ -d "$AUDIT_RUNTIME_DIR" ]]; then
+      run rm -rf "$AUDIT_RUNTIME_DIR"
+    fi
+    run cp -R "$SRC_AUDIT_SKILL" "$AUDIT_RUNTIME_DIR"
+  fi
+fi
+
 # 4. Link CLI & MCP executables into $BIN_DIR (~/.local/bin)
 run mkdir -p "$BIN_DIR"
 run ln -sfn "$RUNTIME_DIR/bin/t3-dispatch" "$BIN_DIR/t3-dispatch"
@@ -252,22 +267,28 @@ run "$RUNTIME_DIR/scripts/compile.sh" --skill-dir "$RUNTIME_DIR" --state-dir "$S
 # 5. Selective Orchestrator-Provider Symlinking
 if [[ "$ENABLE_AGENTS" -eq 1 ]]; then
   safe_link_outside_scan_root "agents-skill" "$RUNTIME_DIR" "$HOME/.agents/skills/t3-dispatch"
+  [[ -d "$SRC_AUDIT_SKILL" ]] && safe_link_outside_scan_root "agents-audit-skill" "$AUDIT_RUNTIME_DIR" "$HOME/.agents/skills/t3-dispatch-audit"
 else
   remove_provider_exposure "agents-skill" "$HOME/.agents/skills/t3-dispatch"
+  remove_provider_exposure "agents-audit-skill" "$HOME/.agents/skills/t3-dispatch-audit"
 fi
 
 if [[ "$ENABLE_GEMINI" -eq 1 ]]; then
   safe_link_outside_scan_root "gemini-skill" "$RUNTIME_DIR" "$HOME/.gemini/config/skills/t3-dispatch"
+  [[ -d "$SRC_AUDIT_SKILL" ]] && safe_link_outside_scan_root "gemini-audit-skill" "$AUDIT_RUNTIME_DIR" "$HOME/.gemini/config/skills/t3-dispatch-audit"
 else
   remove_provider_exposure "gemini-skill" "$HOME/.gemini/config/skills/t3-dispatch"
+  remove_provider_exposure "gemini-audit-skill" "$HOME/.gemini/config/skills/t3-dispatch-audit"
 fi
 
 CLAUDE_LINKED=0
 if [[ "$ENABLE_CLAUDE" -eq 1 ]] && [[ "$CLAUDE_EXPLICIT" -eq 1 || -d "$HOME/.claude" ]]; then
   safe_link_outside_scan_root "claude-skill" "$RUNTIME_DIR" "$HOME/.claude/skills/t3-dispatch"
+  [[ -d "$SRC_AUDIT_SKILL" ]] && safe_link_outside_scan_root "claude-audit-skill" "$AUDIT_RUNTIME_DIR" "$HOME/.claude/skills/t3-dispatch-audit"
   CLAUDE_LINKED=1
 elif [[ "$ENABLE_CLAUDE" -eq 0 ]]; then
   remove_provider_exposure "claude-skill" "$HOME/.claude/skills/t3-dispatch"
+  remove_provider_exposure "claude-audit-skill" "$HOME/.claude/skills/t3-dispatch-audit"
 fi
 
 if [[ "$DRY_RUN" -eq 0 ]]; then

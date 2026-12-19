@@ -575,31 +575,43 @@ def sync_provider_skill_symlinks(state_dir=None, runtime_dir=None, t3_settings_p
     }
 
     home_dir = os.path.expanduser("~")
+    audit_rdir = rdir + "-audit"
+    has_audit = os.path.isdir(audit_rdir)
     targets = [
-        ("antigravity" in orch_provs, os.path.join(home_dir, ".gemini", "config", "skills", "t3-dispatch"), "gemini"),
-        (bool(orch_provs & {"codex", "opencode"}), os.path.join(home_dir, ".agents", "skills", "t3-dispatch"), "agents"),
-        ("claude" in orch_provs, os.path.join(home_dir, ".claude", "skills", "t3-dispatch"), "claude"),
+        ("antigravity" in orch_provs, os.path.join(home_dir, ".gemini", "config", "skills"), "gemini"),
+        (bool(orch_provs & {"codex", "opencode"}), os.path.join(home_dir, ".agents", "skills"), "agents"),
+        ("claude" in orch_provs, os.path.join(home_dir, ".claude", "skills"), "claude"),
     ]
+
+    def _sync_one_link(src_dir, dst_path, enable_flag):
+        if enable_flag:
+            if os.path.exists(dst_path) and not os.path.islink(dst_path):
+                return False
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            if os.path.islink(dst_path):
+                cur = os.readlink(dst_path)
+                if os.path.abspath(cur) == os.path.abspath(src_dir):
+                    return True
+                os.unlink(dst_path)
+            os.symlink(src_dir, dst_path)
+            return True
+        if os.path.islink(dst_path):
+            os.unlink(dst_path)
+            return True
+        return False
 
     linked = []
     unlinked = []
-    for should_enable, link_path, label in targets:
-        if should_enable:
-            if os.path.exists(link_path) and not os.path.islink(link_path):
-                continue
-            os.makedirs(os.path.dirname(link_path), exist_ok=True)
-            if os.path.islink(link_path):
-                cur = os.readlink(link_path)
-                if os.path.abspath(cur) == os.path.abspath(rdir):
-                    linked.append(label)
-                    continue
-                os.unlink(link_path)
-            os.symlink(rdir, link_path)
+    for should_enable, skills_root, label in targets:
+        main_link = os.path.join(skills_root, "t3-dispatch")
+        audit_link = os.path.join(skills_root, "t3-dispatch-audit")
+        changed_or_present = _sync_one_link(rdir, main_link, should_enable)
+        if has_audit or not should_enable:
+            _sync_one_link(audit_rdir, audit_link, should_enable and has_audit)
+        if should_enable and changed_or_present:
             linked.append(label)
-        else:
-            if os.path.islink(link_path):
-                os.unlink(link_path)
-                unlinked.append(label)
+        elif (not should_enable) and changed_or_present:
+            unlinked.append(label)
 
     return {
         "synced": True,
