@@ -489,21 +489,29 @@ done < "$UNTRACKED_TOUCHED"
 SHORTCUT_FINDINGS="$TMP_WORK/shortcuts.txt"
 : > "$SHORTCUT_FINDINGS"
 
-ERE_TEST_SKIP='(\.(skip|only|todo)[[:space:]]*\(|@(pytest\.mark\.(skip|skipif|xfail)|unittest\.skip)|#\[ignore\b|(^|[^[:alnum:]_])(xit|xdescribe|fit|fdescribe)[[:space:]]*\(|t\.Skip(Now|f)?[[:space:]]*\()'
+ERE_TEST_SKIP='(\.(skip|only|todo)[[:space:]]*\(|@(pytest\.mark\.(skip|skipif|xfail)|unittest\.skip)|#\[ignore([^[:alnum:]_]|$)|(^|[^[:alnum:]_])(xit|xdescribe|fit|fdescribe)[[:space:]]*\(|t\.Skip(Now|f)?[[:space:]]*\()'
 ERE_TYPE_SUPPRESS='(@ts-ignore|@ts-nocheck|@ts-expect-error|#[[:space:]]*type:[[:space:]]*ignore|(^|[^[:alnum:]_])as[[:space:]]+any([^[:alnum:]_]|$))'
-ERE_LINT_SUPPRESS='(eslint-disable|biome-ignore|#[[:space:]]*noqa\b|#[[:space:]]*pragma:[[:space:]]*no[[:space:]]*cover|//[[:space:]]*nolint|#!?\[allow\((dead_code|unused|warnings|clippy::)|@SuppressWarnings)'
+ERE_LINT_SUPPRESS='(eslint-disable|biome-ignore|#[[:space:]]*noqa([^[:alnum:]_]|$)|#[[:space:]]*pragma:[[:space:]]*no[[:space:]]*cover|//[[:space:]]*nolint|#!?\[allow\((dead_code|unused|warnings|clippy::)|@SuppressWarnings)'
 ERE_TEST_BACKDOOR='(NODE_ENV[[:space:]]*[!=]==?[[:space:]]*['\''"]test['\''"]|PYTEST_CURRENT_TEST|JEST_WORKER_ID|VITEST_WORKER_ID|sys\.modules\[['\''"]pytest['\''"]\])'
 ERE_ASSERTION='(^|[^[:alnum:]_])(expect|assert|assert_[[:alnum:]_]+|assertEquals|assertEqual|assertTrue|assertFalse|assertThat|assertThrows|require\.(NoError|Equal|True))([^[:alnum:]_]|$)'
 
+VD_EXTRA_BAN="$EXTRA_BAN_REGEX" \
+VD_RE_SKIP="$ERE_TEST_SKIP" \
+VD_RE_TYPE="$ERE_TYPE_SUPPRESS" \
+VD_RE_LINT="$ERE_LINT_SUPPRESS" \
+VD_RE_BACKDOOR="$ERE_TEST_BACKDOOR" \
+VD_RE_ASSERT="$ERE_ASSERTION" \
 awk \
   -v allow_shortcuts="$ALLOWED_SHORTCUTS" \
-  -v allow_assert_drop="$ALLOW_ASSERTION_DROP" \
-  -v extra_ban="$EXTRA_BAN_REGEX" \
-  -v re_skip="$ERE_TEST_SKIP" \
-  -v re_type="$ERE_TYPE_SUPPRESS" \
-  -v re_lint="$ERE_LINT_SUPPRESS" \
-  -v re_backdoor="$ERE_TEST_BACKDOOR" \
-  -v re_assert="$ERE_ASSERTION" '
+  -v allow_assert_drop="$ALLOW_ASSERTION_DROP" '
+  BEGIN {
+    extra_ban = ENVIRON["VD_EXTRA_BAN"]
+    re_skip = ENVIRON["VD_RE_SKIP"]
+    re_type = ENVIRON["VD_RE_TYPE"]
+    re_lint = ENVIRON["VD_RE_LINT"]
+    re_backdoor = ENVIRON["VD_RE_BACKDOOR"]
+    re_assert = ENVIRON["VD_RE_ASSERT"]
+  }
   function is_doc(p) {
     return (p ~ /\.(md|mdx|rst|txt)$/ || p ~ /^docs\// || p ~ /^(CHANGELOG|LICENSE)/)
   }
