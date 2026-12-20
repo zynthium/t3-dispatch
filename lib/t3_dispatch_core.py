@@ -1424,6 +1424,13 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
     prompts_list = cfgs["prompts_doc"].get("prompts", [])
     quirks_list = cfgs["quirks"]
 
+    cap_models_by_inst = defaultdict(set)
+    for cap_m in cfgs["cap_cache"].get("models", []):
+        cap_iid = str(cap_m.get("instance_id") or cap_m.get("t3_provider") or "default")
+        cap_mid = str(cap_m.get("id") or "").strip()
+        if cap_mid:
+            cap_models_by_inst[cap_iid].add(cap_mid)
+
     catalog = {}
     inst_by_provider = defaultdict(list)
     for inst_id, iobj in t3_info["instances"].items():
@@ -1435,6 +1442,8 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
         cand_instances = inst_by_provider.get(t3p) or [{"instance_id": t3p, "t3_provider": t3p, "display_name": t3p, "enabled": True, "base_url": ""}]
         for iobj in cand_instances:
             iid = iobj["instance_id"]
+            if iid in cap_models_by_inst and mid not in cap_models_by_inst[iid]:
+                continue
             key = f"{iid}:{mid}"
             hidden = mid in t3_info["hidden_models"].get(iid, set())
             catalog[key] = {

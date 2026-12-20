@@ -710,7 +710,8 @@ w("NOTES.md", "orchestrator scratch\n")
 caps = {"providers": [
     {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True, "constraints": [],
      "models": [{"id": "gemini-4-carbon", "options": [{"id": "thought_level", "values": ["low", "medium", "high"]}]},
-                {"id": "gemini-4-neon", "options": [{"id": "thought_level", "values": ["low", "medium", "high", "xhigh"]}]}]},
+                {"id": "gemini-4-neon", "options": [{"id": "thought_level", "values": ["low", "medium", "high", "xhigh"]}]},
+                {"id": "gemini-4-hydrogen", "options": [{"id": "thought_level", "values": ["low", "medium", "high", "xhigh"]}]}]},
     {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True, "constraints": [],
      "models": [{"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh"]}]},
                 {"id": "gpt-6.1-sol", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh"]}]}]},
@@ -1128,6 +1129,41 @@ disabled_cfg = os.path.join(tmp, "settings-mcp-off.json")
 json.dump({"mcpServers": {"t3-dispatch": {"enabled": False, "transport": {"type": "stdio", "command": "/x"}}}}, open(disabled_cfg, "w"))
 assert core.mcp_registration_status(disabled_cfg) == {"registered": False, "source": "settings.json (disabled)"}
 os.environ["T3_DISPATCH_NO_SELF_SYNC"] = "1"
+
+# 11. Per-instance capabilities pruning: routing.toml models are filtered out for instances
+#     present in t3_capabilities.json when absent from that instance's snapshot, while instances
+#     absent from the snapshot keep their routing.toml expansion intact.
+s11 = os.path.join(tmp, "settings11.json")
+json.dump({
+    "providerInstances": {
+        "antigravity": {"driver": "antigravity", "enabled": True},
+        "antigravity_slim": {"driver": "antigravity", "displayName": "AG Slim", "enabled": True},
+        "antigravity_unsynced": {"driver": "antigravity", "displayName": "AG Unsynced", "enabled": True},
+    }
+}, open(s11, "w"))
+core.save_capabilities_snapshot({"providers": [
+    {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+     "models": [{"id": "gemini-helium"}, {"id": "gemini-4-neon"}]},
+    {"providerInstanceId": "antigravity_slim", "driverKind": "antigravity", "canRunChildTask": True,
+     "models": [{"id": "gemini-helium"}]},
+]}, state_dir=s10, t3_settings_path=s11)
+reg11 = core.build_registered_models_catalog(state_dir=s10, t3_settings_path=s11)
+by_inst11 = {}
+for m in reg11["models"]:
+    by_inst11.setdefault(m["instance_id"], set()).add(m["model_id"])
+assert by_inst11["antigravity"] == {"gemini-helium", "gemini-4-neon"}, by_inst11["antigravity"]
+assert by_inst11["antigravity_slim"] == {"gemini-helium"}, by_inst11["antigravity_slim"]
+assert {"gemini-helium", "gemini-4-neon", "gemini-4-carbon"} <= by_inst11["antigravity_unsynced"], by_inst11["antigravity_unsynced"]
+inst_map11 = {i["instance_id"]: i for i in reg11["instances"]}
+assert inst_map11["antigravity_slim"]["model_count"] == 1, inst_map11["antigravity_slim"]
+blocked_slim = call("dispatch_plan", {"caller_model": "antigravity:gemini-4-neon", "goal": "x",
+                                      "user_directive": {"model": "antigravity_slim:gemini-4-neon"}},
+                    extra_env={"T3_SETTINGS_PATH": s11})
+assert blocked_slim["selected"]["key"] != "antigravity_slim:gemini-4-neon", blocked_slim
+ok_slim = call("dispatch_plan", {"caller_model": "antigravity:gemini-4-neon", "goal": "x",
+                                 "user_directive": {"model": "antigravity_slim:gemini-helium"}},
+               extra_env={"T3_SETTINGS_PATH": s11})
+assert ok_slim["delegation_blocked"] is False and ok_slim["selected"]["key"] == "antigravity_slim:gemini-helium", ok_slim
 PYEOF
 pass "user_directive precedence (uphill/caller/allowlist/snooze bypass, pinned retries, quota ask_user), batch plan, advisory staleness & ACP self-sync verified"
 PASS_SUITES=$((PASS_SUITES + 1))
