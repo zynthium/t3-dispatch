@@ -1816,13 +1816,19 @@ def _evaluate_channels(channels_list, ch_telemetry, now_dt):
 # ---------------------------------------------------------------------------
 def infer_role_slot(goal, mode="edit", domain="", anchors=None):
     txt = f"{goal} {domain}".lower()
+    is_visual_cu = (
+        any(k in txt for k in ("screenshot", "ui check", "visual", "computer use", "computer-use", "desktop"))
+        or bool(re.search(r"\bgui\b", txt))
+    )
     if mode == "read_only":
         if any(k in txt for k in ("rca", "root cause", "race", "deadlock", "security", "audit", "architecture")):
             return "DEEP_RCA"
-        if any(k in txt for k in ("map", "250k", "entire repo", "pdf", "spec", "overview")):
+        if any(k in txt for k in ("map", "250k", "entire repo", "pdf", "overview")) or re.search(r"\bspecs?\b", txt):
             return "MAPPER"
+        if is_visual_cu:
+            return "VISUAL_DATA"
         return "SCANNER"
-    if any(k in txt for k in ("screenshot", "ui check", "visual", "csv", "dataset", "plot")):
+    if is_visual_cu or any(k in txt for k in ("csv", "dataset", "plot")):
         return "VISUAL_DATA"
     if any(k in txt for k in ("format", "typo", "rename", "boilerplate")) and len(anchors or []) <= 2:
         return "SCANNER"

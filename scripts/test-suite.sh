@@ -1486,6 +1486,18 @@ adv_t2 = call("dispatch_plan", {
     "anchors": ["src/mod_a/a.ts:1"], "allow_globs": ["src/mod_a/a.ts"], "repo_path": repo,
 })
 assert "direct_edit_recommended" not in adv_t2, adv_t2
+
+# 6. infer_role_slot: read-only screenshot/computer-use/GUI checks route to VISUAL_DATA without false-matching "guide"
+sys.path.insert(0, f"{h1}/.local/share/t3-dispatch/lib")
+import t3_dispatch_core as core
+assert core.infer_role_slot("Inspect login UI screenshot", mode="read_only") == "VISUAL_DATA"
+assert core.infer_role_slot("Run computer use smoke check on settings", mode="read_only") == "VISUAL_DATA"
+assert core.infer_role_slot("Check desktop GUI layout", mode="read_only") == "VISUAL_DATA"
+assert core.infer_role_slot("Automate desktop login flow", mode="edit") == "VISUAL_DATA"
+assert core.infer_role_slot("Scan user guide docs for typos", mode="read_only") == "SCANNER"
+assert core.infer_role_slot("Security audit of desktop IPC", mode="read_only") == "DEEP_RCA"
+assert core.infer_role_slot("Map entire desktop repo architecture", mode="read_only") == "DEEP_RCA"
+assert core.infer_role_slot("Map entire desktop repo", mode="read_only") == "MAPPER"
 PYEOF
 pass "P0+P1 upgrades (contract review, batch freeze/collisions, fail-log/doom-loop, RCA artifacts, Bayesian domain & subtraction) verified"
 PASS_SUITES=$((PASS_SUITES + 1))
