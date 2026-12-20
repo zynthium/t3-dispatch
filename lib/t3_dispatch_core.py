@@ -635,7 +635,7 @@ def set_model_role_policy(
     sdir = state_dir or get_state_dir()
     tgt = str(target or "").strip()
     if not tgt:
-        raise ValueError("'target' (e.g. 'codex:gpt-6.3-astra', 'antigravity:gemini-4-hydrogen', or 'all') is required.")
+        raise ValueError("'target' (e.g. 'codex:gpt-6.3-astra', 'antigravity:gemini-helium', or 'all') is required.")
 
     rp = load_role_policy(sdir)
     if reset_default:
