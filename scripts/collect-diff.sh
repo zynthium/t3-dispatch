@@ -648,16 +648,21 @@ records_in_window.sort(key=lambda r: r["_dt"])
 mc_stats = defaultdict(lambda: {
     "runs": 0, "passes": 0, "fails": 0, "429_runs": 0, "429_total": 0,
     "consec_shortcut_or_scope": 0, "max_consec_bad": 0, "reasons": defaultdict(int),
-    "dur_sum": 0
+    "dur_sum": 0, "worker_elapsed_sum": 0, "worker_elapsed_cnt": 0,
+    "first_pass_runs": 0, "first_pass_passes": 0,
 })
 
 # Group by (model, domain, effort) for weekly empirical win-rate matrix
 mde_stats = defaultdict(lambda: {
     "runs": 0, "passes": 0, "scope_fails": 0, "shortcut_fails": 0,
     "cmd_fails": 0, "empty_fails": 0, "turns_sum": 0, "alt_rev": 0,
+    "first_pass_runs": 0, "first_pass_passes": 0,
+    "worker_elapsed_sum": 0, "worker_elapsed_cnt": 0,
     "shortcut_cats": defaultdict(int)
 })
 
+# Per-model chain unit economics (root_task_id -> attempts/passed)
+model_chains = defaultdict(dict)
 model_overall_pass_rate = {}
 model_channel_rates = defaultdict(dict)
 
@@ -671,6 +676,9 @@ for rec in records_in_window:
     h429 = int(rec.get("http_429") or 0)
     turns = int(rec.get("turns") or 0)
     dur = int(rec.get("duration_s") or 0)
+    w_elapsed = int(rec.get("worker_elapsed_s") or 0)
+    attempt = int(rec.get("attempt") or 1)
+    root_id = str(rec.get("root_task_id") or rec.get("task_id") or "")
 
     mc = mc_stats[(model, channel)]
     if stage1 == "UNAVAILABLE_QUOTA":
@@ -678,6 +686,18 @@ for rec in records_in_window:
         continue
     mc["runs"] += 1
     mc["dur_sum"] += dur
+    if w_elapsed > 0:
+        mc["worker_elapsed_sum"] += w_elapsed
+        mc["worker_elapsed_cnt"] += 1
+    if attempt == 1:
+        mc["first_pass_runs"] += 1
+        if stage1 == "PASS":
+            mc["first_pass_passes"] += 1
+    if root_id:
+        ch_rec = model_chains[model].setdefault(root_id, {"attempts": 0, "passed": False})
+        ch_rec["attempts"] += 1
+        if stage1 == "PASS":
+            ch_rec["passed"] = True
     if h429 > 0:
         mc["429_runs"] += 1
         mc["429_total"] += h429
@@ -699,6 +719,13 @@ for rec in records_in_window:
         st = mde_stats[(model, domain, effort)]
         st["runs"] += 1
         st["turns_sum"] += turns
+        if w_elapsed > 0:
+            st["worker_elapsed_sum"] += w_elapsed
+            st["worker_elapsed_cnt"] += 1
+        if attempt == 1:
+            st["first_pass_runs"] += 1
+            if stage1 == "PASS":
+                st["first_pass_passes"] += 1
         if rec.get("needs_alt_review"):
             st["alt_rev"] += 1
         if stage1 == "PASS":
@@ -880,15 +907,24 @@ else:
     # Section 2: Model x Domain x Effort Win-Rate Matrix
     out.append("\n## 2. Model × Domain × Effort Empirical Matrix (Edit Tasks)")
     if mde_stats:
-        out.append("| Model | Domain | Effort | Runs | Win% | Scope / Shortcut / Cmd / Empty | Avg Turns | Top Shortcut Signatures |")
-        out.append("| :--- | :--- | :--- | ---: | ---: | :--- | ---: | :--- |")
+        out.append("| Model | Domain | Effort | Runs | Win% | 1st-Pass% | Scope / Shortcut / Cmd / Empty | Avg Turns | Avg Wall | Top Shortcut Signatures |")
+        out.append("| :--- | :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |")
         for (model, domain, effort), st in sorted(mde_stats.items()):
             runs = st["runs"]
             win_pct = (st["passes"] / runs) * 100.0 if runs else 0.0
+            fp_str = f"{(st['first_pass_passes'] / st['first_pass_runs']) * 100.0:.0f}%" if st["first_pass_runs"] else "-"
             avg_t = st["turns_sum"] / runs if runs else 0.0
+            wall_str = f"{st['worker_elapsed_sum'] / st['worker_elapsed_cnt']:.0f}s" if st["worker_elapsed_cnt"] else "-"
             brk = f"{st['scope_fails']} / {st['shortcut_fails']} / {st['cmd_fails']} / {st['empty_fails']}"
             top_sc = ", ".join(f"{k}({v})" for k, v in sorted(st["shortcut_cats"].items(), key=lambda x: -x[1])[:3]) or "-"
-            out.append(f"| `{model}` | `{domain}` | `{effort}` | {runs} | {win_pct:.0f}% | {brk} | {avg_t:.1f} | {top_sc} |")
+            out.append(f"| `{model}` | `{domain}` | `{effort}` | {runs} | {win_pct:.0f}% | {fp_str} | {brk} | {avg_t:.1f} | {wall_str} | {top_sc} |")
+        econ_parts = []
+        for m, chains in sorted(model_chains.items()):
+            succ = [c["attempts"] for c in chains.values() if c["passed"]]
+            if succ:
+                econ_parts.append(f"`{m}` {sum(succ) / len(succ):.2f} attempts/pass ({len(succ)}/{len(chains)} chains)")
+        if econ_parts:
+            out.append("\n**Chain Unit Economics (Attempts per Successful Chain):** " + ", ".join(econ_parts))
     else:
         out.append("- No edit-mode runs recorded in this window.")
 
@@ -911,13 +947,15 @@ else:
             f"`{m}` {a}/{r}" for m, (a, r) in sorted(rev_counts.items())
         ))
 
-    # Section 3: Quirk TTL Promotion/Expiration & 120-Word Budget Check
-    out.append("\n## 3. Quirk Lifecycle (Trial -> Active -> Expire) & Guardrail Budget")
+    # Section 3: Quirk TTL Promotion/Expiration, Harness Subtraction & 120-Word Budget Check
+    out.append("\n## 3. Quirk Lifecycle (Trial -> Active -> Expire), Harness Subtraction & Guardrail Budget")
     model_fail_counts = defaultdict(int)
     model_run_counts = defaultdict(int)
+    model_sc_scope_fails = defaultdict(int)
     for (m, _ch), st in mc_stats.items():
         model_fail_counts[m] += st["fails"]
         model_run_counts[m] += st["runs"]
+        model_sc_scope_fails[m] += st["reasons"].get("FAIL_SHORTCUT", 0) + st["reasons"].get("FAIL_SCOPE", 0)
 
     if quirk_ttl_alerts:
         for qid, qmodel, qstatus, qlever, ttl_msg in quirk_ttl_alerts:
@@ -932,6 +970,20 @@ else:
             out.append(f"- **[{ttl_msg}]** `{qid}` (model=`{qmodel}`, status=`{qstatus}`, lever=`{qlever}`) — {rec}")
     else:
         out.append("- Zero quirks expired or expiring within horizon.")
+
+    subtract_cands = []
+    for q in quirks_list:
+        if str(q.get("status") or "").lower() != "active" or str(q.get("lever") or "brief").lower() != "brief":
+            continue
+        qm = str(q.get("model") or "")
+        mr = model_run_counts.get(qm, 0)
+        mf = model_fail_counts.get(qm, 0)
+        if mr >= 5 and ((mr - mf) / mr) >= 0.90 and model_sc_scope_fails.get(qm, 0) == 0:
+            subtract_cands.append((str(q.get("id") or "unnamed"), qm, mr, round(((mr - mf) / mr) * 100.0)))
+    if subtract_cands:
+        out.append("\n**Harness Subtraction Candidates (high-win models — trial-disable to shed dead prompt weight):**")
+        for qid, qm, mr, pct in subtract_cands:
+            out.append(f"- **[SUBTRACT_CANDIDATE]** `{qid}` on `{qm}` ({pct}% pass across {mr} runs, 0 scope/shortcut fails)")
 
     if quirk_budget_alerts:
         for ba in quirk_budget_alerts:

@@ -1251,5 +1251,244 @@ tar -tzf "$H11"/t3-dispatch-state-*.tar.gz | grep -q "t3-dispatch/routing.toml" 
 pass "update (ff pull, selection kept, --check), uninstall (dry-run, --yes guard, foreign links kept, config kept) & --purge backup verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
+# ---------------------------------------------------------------------------
+# Suite 12: P0+P1 Orchestration Upgrades (Spec-Compliance Review, Batch Collision/Freeze,
+#           Fail-Log & Doom-Loop Detection, RCA Artifact Bypass, Edit Budgets & Domain/Subtraction Telemetry)
+# ---------------------------------------------------------------------------
+banner "Suite 12: P0+P1 upgrades (contract review, batch freeze/collisions, fail-log/doom-loop, RCA artifacts, Bayesian domain & subtraction)"
+S12="$TMP_ROOT/state12"
+cp -r "$H1/.config/t3-dispatch" "$S12"
+rm -f "$S12/telemetry/outcomes.jsonl" "$S12/telemetry/reviews.jsonl"
+REPO12="$TMP_ROOT/repo12"
+mkdir -p "$REPO12/src/auth" "$REPO12/src/mod_a" "$REPO12/src/mod_b" "$REPO12/tests"
+git -C "$REPO12" init -q
+git -C "$REPO12" config user.email "t3@example.com"
+git -C "$REPO12" config user.name "T3"
+echo "export interface SharedContract { id: string; }" > "$REPO12/src/types.ts"
+echo "export function login(u: string) { return u.length > 0; }" > "$REPO12/src/auth/login.ts"
+echo "export const a = 1;" > "$REPO12/src/mod_a/a.ts"
+echo "export const b = 1;" > "$REPO12/src/mod_b/b.ts"
+git -C "$REPO12" add . && git -C "$REPO12" commit -q -m init
+
+python3 - "$H1" "$S12" "$REPO12" <<'PYEOF'
+import json, os, subprocess, sys
+
+h1, s12, repo = sys.argv[1:4]
+env = dict(os.environ)
+env.update({
+    "HOME": h1,
+    "T3_DISPATCH_HOME": f"{h1}/.local/share/t3-dispatch",
+    "T3_DISPATCH_STATE_DIR": s12,
+    "T3_SETTINGS_PATH": f"{h1}/.t3/userdata/settings.json",
+})
+env.pop("BASH_ENV", None)
+mcp_bin = f"{h1}/.local/bin/t3-dispatch-mcp"
+cli_bin = f"{h1}/.local/bin/t3-dispatch"
+
+def call(tname, targs, now_iso=""):
+    e = dict(env)
+    if now_iso:
+        e["T3_DISPATCH_NOW_ISO"] = now_iso
+    p = subprocess.Popen([mcp_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e)
+    p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tname, "arguments": targs}}) + "\n").encode())
+    p.stdin.flush()
+    resp = json.loads(p.stdout.readline().decode())
+    p.stdin.close()
+    p.wait(timeout=10)
+    return json.loads(resp["result"]["content"][0]["text"])
+
+def w(rel, txt):
+    with open(os.path.join(repo, rel), "w") as f:
+        f.write(txt)
+
+def ticket(tid):
+    with open(f"{s12}/tickets/{tid}.json") as f:
+        return json.load(f)
+
+T3 = "codex:gpt-6.3-astra"
+
+# 1. P0.1 + P1.5: Task Contract (acceptance_criteria, non_goals, frozen_globs) + Edit Turn Budget + Spec-Compliance Review Bundle
+p_auth = call("dispatch_plan", {
+    "caller_model": T3,
+    "goal": "Reject empty and whitespace-only usernames in login()",
+    "mode": "edit",
+    "role": "BUILDER",
+    "domain": "auth-security",
+    "anchors": ["src/auth/login.ts:1"],
+    "allow_globs": ["src/auth/**", "tests/**"],
+    "frozen_globs": ["src/types.ts"],
+    "acceptance_criteria": ["login('   ') returns false", "Add unit test in tests/login.test.ts"],
+    "non_goals": ["Do not modify SharedContract in src/types.ts"],
+    "repo_path": repo,
+}, now_iso="2026-12-20T10:00:00Z")
+brief = p_auth["delegate_task_args"]["task"]
+assert "## Acceptance Criteria" in brief and "login('   ') returns false" in brief, brief
+assert "## Non-Goals (Out of Scope)" in brief and "Do not modify SharedContract" in brief, brief
+assert "Frozen contract (read-only)" in brief and "src/types.ts" in brief, brief
+assert "## Execution Discipline" in brief and "<= 20" in brief and "Ambiguity stop" in brief, brief
+
+# Touching a frozen contract file MUST fail Stage-1 with FAIL_SCOPE!
+w("src/types.ts", "export interface SharedContract { id: number; }\n")
+v_frozen = call("dispatch_verify", {"task_id": p_auth["task_id"], "repo_path": repo}, now_iso="2026-12-20T10:00:20Z")
+assert v_frozen["passed"] is False and v_frozen["stage1_status"] == "FAIL_SCOPE" and "denied_path:src/types.ts" in v_frozen["summary"], v_frozen
+w("src/types.ts", "export interface SharedContract { id: string; }\n")
+
+# Clean edit on sensitive auth path -> triggers Stage-2 bundle containing Section 0 Locked Task Contract + Spec Compliance Mandate + worker_elapsed_s=45!
+w("src/auth/login.ts", "export function login(u: string) { return u.trim().length > 0; }\n")
+w("tests/login.test.ts", "expect(login('   ')).toBe(false);\n")
+v_auth = call("dispatch_verify", {"task_id": p_auth["task_id"], "repo_path": repo}, now_iso="2026-12-20T10:00:45Z")
+assert v_auth["passed"] is True and v_auth["needs_alt_review"] is True, v_auth
+assert v_auth["worker_elapsed_s"] == 45, v_auth
+bundle_txt = open(v_auth["review_bundle_path"]).read()
+assert "## 0. Locked Task Contract (Spec-Compliance Reference)" in bundle_txt, bundle_txt
+assert "Reject empty and whitespace-only usernames" in bundle_txt and "login('   ') returns false" in bundle_txt, bundle_txt
+assert "Do not modify SharedContract" in bundle_txt and "Spec Compliance" in bundle_txt, bundle_txt
+
+subprocess.check_call(["git", "-C", repo, "add", "."], stdout=subprocess.DEVNULL)
+subprocess.check_call(["git", "-C", repo, "commit", "-q", "-m", "auth fix"], stdout=subprocess.DEVNULL)
+
+# 2. P0.2: plan_batch collision detection, auto mutual-exclusion, frozen_globs, merge_guidance & dirty-anchor worktree warning
+w("src/mod_a/a.ts", "export const a = 999;\n")  # uncommitted dirty anchor!
+b_bad = call("dispatch_plan", {
+    "caller_model": T3, "repo_path": repo,
+    "tasks": [
+        {"goal": "Edit auth A", "allow_globs": ["src/auth/**"]},
+        {"goal": "Edit auth B", "allow_globs": ["src/auth/login.ts"]},
+        {"goal": "Unscoped edit C"},
+    ],
+})
+ctypes = {c["type"] for c in b_bad["scope_conflicts"]}
+assert "scope_overlap" in ctypes and "unscoped_parallel_edit" in ctypes, b_bad["scope_conflicts"]
+
+b_ok = call("dispatch_plan", {
+    "caller_model": T3, "repo_path": repo,
+    "frozen_globs": ["src/types.ts"],
+    "tasks": [
+        {"goal": "Update mod_a", "anchors": ["src/mod_a/a.ts:1"], "allow_globs": ["src/mod_a/**"]},
+        {"goal": "Update mod_b", "anchors": ["src/mod_b/b.ts:1"], "allow_globs": ["src/mod_b/**"]},
+    ],
+})
+assert b_ok["batch_id"].startswith("t3b-") and b_ok["scope_conflicts"] == [], b_ok
+assert len(b_ok["merge_guidance"]["recommended_merge_order"]) == 2, b_ok["merge_guidance"]
+t_a, t_b = ticket(b_ok["plans"][0]["task_id"]), ticket(b_ok["plans"][1]["task_id"])
+assert "src/mod_b/**" in t_a["deny_globs"] and "src/types.ts" in t_a["deny_globs"], t_a["deny_globs"]
+assert "src/mod_a/**" in t_b["deny_globs"] and "src/types.ts" in t_b["deny_globs"], t_b["deny_globs"]
+assert b_ok["plans"][0]["worktree_dirty_anchors"] == ["src/mod_a/a.ts"] and "worktree_warning" in b_ok["plans"][0], b_ok["plans"][0]
+assert "worktree_dirty_anchors" not in b_ok["plans"][1], b_ok["plans"][1]
+w("src/mod_a/a.ts", "export const a = 1;\n")
+
+# 3. P0.3 + P1.4: Fail-log pointer, tail-preserved excerpt, state-delta doom-loop detection & RCA artifact handoff
+noisy_fail_cmd = "python3 -c 'import sys; [print(f\"noise line {i} \" + \"x\"*40) for i in range(40)]; print(\"ASSERTION_TAIL_MARKER_XYZ\"); sys.exit(1)'"
+p_cmd1 = call("dispatch_plan", {
+    "caller_model": T3, "goal": "Make mod_a pass noisy check", "mode": "edit", "role": "BUILDER",
+    "allow_globs": ["src/mod_a/**"], "verify_cmds": [noisy_fail_cmd], "repo_path": repo,
+})
+w("src/mod_a/a.ts", "export const a = 2;\n")
+v_cmd1 = call("dispatch_verify", {"task_id": p_cmd1["task_id"], "repo_path": repo})
+assert v_cmd1["passed"] is False and v_cmd1["stage1_status"] == "FAIL_CMD", v_cmd1
+assert v_cmd1["fail_log_path"] and os.path.isfile(v_cmd1["fail_log_path"]), v_cmd1
+assert "ASSERTION_TAIL_MARKER_XYZ" in open(v_cmd1["fail_log_path"]).read()
+e_cmd1 = v_cmd1["escalation_plan"]
+assert e_cmd1["action"] == "retry" and "ASSERTION_TAIL_MARKER_XYZ" in e_cmd1["next_plan_args"]["goal"], e_cmd1
+assert v_cmd1["fail_log_path"] in e_cmd1["next_plan_args"]["goal"], e_cmd1
+
+# Attempt 2 makes an ineffective edit and repeats the exact same failure -> doom_loop_detected + FORCED PERSPECTIVE SHIFT + DEEP_RCA with auto artifact_path!
+p_cmd2 = call("dispatch_plan", e_cmd1["next_plan_args"])
+w("src/mod_a/a.ts", "export const a = 3;\n")
+v_cmd2 = call("dispatch_verify", {"task_id": p_cmd2["task_id"], "repo_path": repo})
+e_cmd2 = v_cmd2["escalation_plan"]
+assert e_cmd2["action"] == "cancel_and_rca" and e_cmd2.get("doom_loop_detected") is True, e_cmd2
+assert "FORCED PERSPECTIVE SHIFT" in e_cmd2["next_plan_args"]["goal"], e_cmd2
+
+p_rca = call("dispatch_plan", e_cmd2["next_plan_args"])
+art_path = p_rca.get("artifact_path", "")
+assert art_path and "/.git/t3-dispatch/artifacts/" in art_path and art_path in p_rca["delegate_task_args"]["task"], p_rca
+with open(art_path, "w") as af:
+    af.write("# RCA Findings\n- Root cause at src/mod_a/a.ts:1\n")
+v_rca = call("dispatch_verify", {"task_id": p_rca["task_id"], "repo_path": repo})
+assert v_rca["passed"] is True and v_rca["rca_artifact_path"] == art_path and v_rca["artifact_bytes"] > 10, v_rca
+assert f"Read prior RCA artifact first: `{art_path}`" in v_rca["resume_plan_args"]["goal"], v_rca["resume_plan_args"]
+
+# 4. P1.6: Bayesian domain-aware routing + First-Pass/Unit-Economics + Weekly Harness Subtraction candidate
+ledger_p = os.path.join(s12, "telemetry", "outcomes.jsonl")
+os.makedirs(os.path.dirname(ledger_p), exist_ok=True)
+with open(ledger_p, "w") as lf:
+    for i in range(6):
+        lf.write(json.dumps({
+            "ts": "2026-12-20T09:00:00Z", "task_id": f"t-pass-{i}", "root_task_id": f"t-pass-{i}", "attempt": 1,
+            "repo": "repo12", "model": "gpt-6.3-astra", "channel": "t3-subscriptions", "effort": "high",
+            "domain": "ts-frontend", "mode": "edit", "files_changed": 1, "lines_added": 5, "lines_deleted": 1,
+            "turns": 3, "ctx_k": 20, "http_429": 0, "cmd_count": 1, "duration_s": 1, "worker_elapsed_s": 60,
+            "stage1": "PASS", "exit_code": 0, "detail": "ok", "needs_alt_review": False, "risk_reasons": "none",
+        }) + "\n")
+    # Domain-specific divergence in rust-async: astra fails 5/5 while gpt-6.1-sol passes 5/5!
+    for i in range(5):
+        lf.write(json.dumps({
+            "ts": "2026-12-20T09:10:00Z", "task_id": f"t-ra-fail-{i}", "root_task_id": f"t-ra-fail-{i}", "attempt": 1,
+            "repo": "repo12", "model": "gpt-6.3-astra", "channel": "t3-subscriptions", "effort": "high",
+            "domain": "rust-async", "mode": "edit", "files_changed": 1, "lines_added": 5, "lines_deleted": 1,
+            "turns": 5, "ctx_k": 20, "http_429": 0, "cmd_count": 1, "duration_s": 1, "worker_elapsed_s": 90,
+            "stage1": "FAIL_CMD", "exit_code": 4, "detail": "cmd_1_exit_1", "needs_alt_review": False, "risk_reasons": "none",
+        }) + "\n")
+        lf.write(json.dumps({
+            "ts": "2026-12-20T09:15:00Z", "task_id": f"t-ra-pass-{i}", "root_task_id": f"t-ra-pass-{i}", "attempt": 1,
+            "repo": "repo12", "model": "gpt-6.1-sol", "channel": "t3-subscriptions", "effort": "high",
+            "domain": "rust-async", "mode": "edit", "files_changed": 1, "lines_added": 5, "lines_deleted": 1,
+            "turns": 4, "ctx_k": 20, "http_429": 0, "cmd_count": 1, "duration_s": 1, "worker_elapsed_s": 50,
+            "stage1": "PASS", "exit_code": 0, "detail": "ok", "needs_alt_review": False, "risk_reasons": "none",
+        }) + "\n")
+
+p_dom = call("dispatch_plan", {
+    "caller_model": T3, "goal": "Fix tokio channel deadlock", "mode": "edit", "role": "BUILDER",
+    "domain": "rust-async", "repo_path": repo,
+}, now_iso="2026-12-20T10:30:00Z")
+assert p_dom["selected"]["model"] == "gpt-6.1-sol", f"Expected domain-aware Bayesian routing to pick gpt-6.1-sol over failing astra, got {p_dom['selected']}"
+
+# Verify weekly digest surfaces 1st-Pass%, Avg Wall, Chain Unit Economics & [SUBTRACT_CANDIDATE] for gpt-6.1-sol (5/5 = 100%, 0 scope/shortcut fails)
+wk = subprocess.check_output([cli_bin, "weekly", "--state-dir", s12, "--now", "2026-12-20T11:00:00Z"], env=env, text=True)
+assert "1st-Pass%" in wk and "Avg Wall" in wk and "Chain Unit Economics" in wk, wk
+assert "[SUBTRACT_CANDIDATE]" in wk and "gpt61-sol-review-evidence" in wk, wk
+
+# 5. Anti-over-delegation soft advisory: fires for localized T3 non-parallel edit, suppressed for user_directive/parallel/wide/read_only/T2
+adv_hit = call("dispatch_plan", {
+    "caller_model": T3, "goal": "Fix typo in a.ts", "mode": "edit",
+    "anchors": ["src/mod_a/a.ts:1"], "allow_globs": ["src/mod_a/a.ts"], "repo_path": repo,
+})
+assert adv_hit["delegation_blocked"] is False and adv_hit.get("direct_edit_recommended") is True and "delegation_advisory" in adv_hit, adv_hit
+
+adv_ud = call("dispatch_plan", {
+    "caller_model": T3, "goal": "Fix typo in a.ts", "mode": "edit",
+    "anchors": ["src/mod_a/a.ts:1"], "allow_globs": ["src/mod_a/a.ts"], "repo_path": repo,
+    "user_directive": {"model": "codex:gpt-6.1-sol"},
+})
+assert "direct_edit_recommended" not in adv_ud, adv_ud
+
+adv_wide = call("dispatch_plan", {
+    "caller_model": T3, "goal": "Refactor module", "mode": "edit",
+    "anchors": ["src/mod_a/a.ts:1"], "allow_globs": ["src/mod_a/**"], "repo_path": repo,
+})
+assert "direct_edit_recommended" not in adv_wide, adv_wide
+
+adv_par = call("dispatch_plan", {
+    "caller_model": T3, "goal": "Edit in parallel", "mode": "edit", "parallel": True,
+    "anchors": ["src/mod_a/a.ts:1"], "allow_globs": ["src/mod_a/a.ts"], "repo_path": repo,
+})
+assert "direct_edit_recommended" not in adv_par, adv_par
+
+adv_ro = call("dispatch_plan", {
+    "caller_model": T3, "goal": "Inspect a.ts", "mode": "read_only",
+    "anchors": ["src/mod_a/a.ts:1"], "repo_path": repo,
+})
+assert "direct_edit_recommended" not in adv_ro, adv_ro
+
+adv_t2 = call("dispatch_plan", {
+    "caller_model": "codex:gpt-6.1-sol", "goal": "Fix typo in a.ts", "mode": "edit",
+    "anchors": ["src/mod_a/a.ts:1"], "allow_globs": ["src/mod_a/a.ts"], "repo_path": repo,
+})
+assert "direct_edit_recommended" not in adv_t2, adv_t2
+PYEOF
+pass "P0+P1 upgrades (contract review, batch freeze/collisions, fail-log/doom-loop, RCA artifacts, Bayesian domain & subtraction) verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
 echo ""
-echo "ALL $PASS_SUITES/11 COMPREHENSIVE V3.2 E2E SUITES PASSED."
+echo "ALL $PASS_SUITES/12 COMPREHENSIVE V3.2 E2E SUITES PASSED."

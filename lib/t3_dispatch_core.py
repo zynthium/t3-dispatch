@@ -845,24 +845,84 @@ def resolve_verify_baseline(ticket, repo_path, base_ref=""):
 REVIEW_BUNDLE_KEEP_DAYS = 14
 
 
-def publish_review_bundle(repo_path, task_id, bundle_md):
-    """Write the review bundle inside the repo's git dir so a sandboxed reviewer in the same checkout
-    can read it. Returns the absolute path, or '' when the repo has no git dir (caller inlines)."""
+def _git_dispatch_dir(repo_path, subdir="", prune_glob=""):
+    """Ensure <git-common-dir>/t3-dispatch[/subdir] exists and prune stale files."""
     git_dir = (_git(repo_path or ".", "rev-parse", "--path-format=absolute", "--git-common-dir") or "").strip()
     if not git_dir or not os.path.isdir(git_dir):
         return ""
-    out_dir = os.path.join(git_dir, "t3-dispatch")
+    out_dir = os.path.join(git_dir, "t3-dispatch", subdir) if subdir else os.path.join(git_dir, "t3-dispatch")
     try:
         os.makedirs(out_dir, exist_ok=True)
-        cutoff = utc_now().timestamp() - REVIEW_BUNDLE_KEEP_DAYS * 86400
-        for old in glob.glob(os.path.join(out_dir, "review-*.md")):
-            if os.path.getmtime(old) < cutoff:
-                os.unlink(old)
+        if prune_glob:
+            cutoff = utc_now().timestamp() - REVIEW_BUNDLE_KEEP_DAYS * 86400
+            for old in glob.glob(os.path.join(out_dir, prune_glob)):
+                if os.path.getmtime(old) < cutoff:
+                    os.unlink(old)
+    except OSError:
+        return ""
+    return out_dir
+
+
+def publish_review_bundle(repo_path, task_id, bundle_md):
+    """Write the review bundle inside the repo's git dir so a sandboxed reviewer in the same checkout
+    can read it. Returns the absolute path, or '' when the repo has no git dir (caller inlines)."""
+    out_dir = _git_dispatch_dir(repo_path, prune_glob="review-*.md")
+    if not out_dir:
+        return ""
+    try:
         path = os.path.join(out_dir, f"review-{task_id}.md")
         atomic_write_text(path, bundle_md)
     except OSError:
         return ""
     return path
+
+
+def publish_failure_log(repo_path, task_id, log_text):
+    """Write a failing verification command log inside .git/t3-dispatch/ so retries read it directly."""
+    if not str(log_text or "").strip():
+        return ""
+    out_dir = _git_dispatch_dir(repo_path, prune_glob="fail-*.log")
+    if not out_dir:
+        return ""
+    try:
+        path = os.path.join(out_dir, f"fail-{task_id}.log")
+        atomic_write_text(path, log_text)
+    except OSError:
+        return ""
+    return path
+
+
+def allocate_artifact_path(repo_path, task_id):
+    """Allocate a clean git-ignored output artifact path inside .git/t3-dispatch/artifacts/."""
+    out_dir = _git_dispatch_dir(repo_path, subdir="artifacts", prune_glob="*.md")
+    if not out_dir:
+        return ""
+    return os.path.join(out_dir, f"{task_id}.md")
+
+
+def format_review_contract_section(ticket):
+    """Render the locked task contract so Stage-2 cross-family reviewers check Spec Compliance first."""
+    goal_txt = str(ticket.get("goal") or "").strip()
+    if len(goal_txt) > 1200:
+        goal_txt = goal_txt[:1200].rstrip() + "\n...(truncated)"
+    lines = [
+        "## 0. Locked Task Contract (Spec-Compliance Reference)",
+        f"- **Goal**: {goal_txt or '(unspecified)'}",
+    ]
+    acc = [str(x).strip() for x in (ticket.get("acceptance_criteria") or []) if str(x).strip()]
+    if acc:
+        lines.append("- **Acceptance Criteria**:")
+        for item in acc:
+            lines.append(f"  - {item}")
+    ng = [str(x).strip() for x in (ticket.get("non_goals") or []) if str(x).strip()]
+    if ng:
+        lines.append("- **Non-Goals (Out of Scope)**:")
+        for item in ng:
+            lines.append(f"  - {item}")
+    fg = [str(x).strip() for x in (ticket.get("frozen_globs") or []) if str(x).strip()]
+    if fg:
+        lines.append(f"- **Frozen Contracts (Read-Only)**: `{', '.join(fg)}`")
+    return "\n".join(lines) + "\n\n"
 
 
 def build_review_pointer_task(bundle_path):
@@ -871,9 +931,9 @@ def build_review_pointer_task(bundle_path):
         "[Role: T3 Delegated Subagent — Cross-Family Read-Only Semantic Reviewer | Complete in ONE turn. "
         "Do NOT load t3-dispatch. Do NOT modify files or call delegate_task.]\n\n"
         f"Read the review bundle first: `{bundle_path}`\n"
-        "It contains the Stage-1 gate certificate (already verified, do not re-run), the semantic audit mandate, "
-        "any personalized reviewer guardrails, the touched-files manifest and the U15 diff. "
-        "Follow its mandate; open other repo files only to confirm a suspected defect.\n\n"
+        "It contains the locked task contract (spec compliance), the Stage-1 gate certificate (already verified, "
+        "do not re-run), the semantic audit mandate, any personalized reviewer guardrails, the touched-files "
+        "manifest and the U15 diff. Follow its mandate; open other repo files only to confirm a suspected defect.\n\n"
         "Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence."
     )
 
@@ -1190,6 +1250,9 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
     by_model = defaultdict(lambda: {
         "runs": 0, "passes": 0, "shortcut_fails": 0, "scope_fails": 0,
         "cmd_fails": 0, "quota_events": 0, "429_total": 0, "turns_sum": 0,
+        "first_pass_runs": 0, "first_pass_passes": 0,
+        "worker_elapsed_sum": 0, "worker_elapsed_cnt": 0,
+        "chains": {},
         "domains": defaultdict(lambda: [0, 0])
     })
     by_channel = defaultdict(lambda: {"runs": 0, "passes": 0, "429_total": 0, "quota_events": 0})
@@ -1215,6 +1278,9 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
                 st = str(rec.get("stage1") or "")
                 h429 = int(rec.get("http_429") or 0)
                 turns = int(rec.get("turns") or 0)
+                attempt = int(rec.get("attempt") or 1)
+                root_id = str(rec.get("root_task_id") or rec.get("task_id") or "")
+                w_elapsed = int(rec.get("worker_elapsed_s") or 0)
 
                 bm = by_model[mid]
                 bc = by_channel[cid]
@@ -1230,6 +1296,18 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
                 bm["runs"] += 1
                 bm["429_total"] += h429
                 bm["turns_sum"] += turns
+                if w_elapsed > 0:
+                    bm["worker_elapsed_sum"] += w_elapsed
+                    bm["worker_elapsed_cnt"] += 1
+                if attempt == 1:
+                    bm["first_pass_runs"] += 1
+                    if st == "PASS":
+                        bm["first_pass_passes"] += 1
+                if root_id:
+                    ch_st = bm["chains"].setdefault(root_id, {"attempts": 0, "passed": False})
+                    ch_st["attempts"] += 1
+                    if st == "PASS":
+                        ch_st["passed"] = True
                 bm["domains"][dom][1] += 1
                 if st == "PASS":
                     bm["passes"] += 1
@@ -1249,10 +1327,16 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
     model_summary = {}
     for mid, st in by_model.items():
         r = st["runs"]
+        fpr = st["first_pass_runs"]
+        succ_chains = [c["attempts"] for c in st["chains"].values() if c["passed"]]
         model_summary[mid] = {
             "runs": r,
             "passes": st["passes"],
             "win_rate_pct": round((st["passes"] / r) * 100.0, 1) if r else None,
+            "first_pass_runs": fpr,
+            "first_pass_rate_pct": round((st["first_pass_passes"] / fpr) * 100.0, 1) if fpr else None,
+            "attempts_per_success": round(sum(succ_chains) / len(succ_chains), 2) if succ_chains else None,
+            "avg_worker_elapsed_s": round(st["worker_elapsed_sum"] / st["worker_elapsed_cnt"], 1) if st["worker_elapsed_cnt"] else None,
             "shortcut_fails": st["shortcut_fails"],
             "scope_fails": st["scope_fails"],
             "cmd_fails": st["cmd_fails"],
@@ -1275,8 +1359,10 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
                 if not dt or dt < cutoff:
                     continue
                 ms = model_summary.setdefault(str(rec.get("model") or "unknown"), {
-                    "runs": 0, "passes": 0, "win_rate_pct": None, "shortcut_fails": 0, "scope_fails": 0,
-                    "cmd_fails": 0, "quota_events": 0, "http_429": 0, "avg_turns": 0.0, "domain_win": {},
+                    "runs": 0, "passes": 0, "win_rate_pct": None, "first_pass_runs": 0,
+                    "first_pass_rate_pct": None, "attempts_per_success": None, "avg_worker_elapsed_s": None,
+                    "shortcut_fails": 0, "scope_fails": 0, "cmd_fails": 0,
+                    "quota_events": 0, "http_429": 0, "avg_turns": 0.0, "domain_win": {},
                 })
                 key = "review_rejects" if rec.get("verdict") == "reject" else "review_approves"
                 ms[key] = ms.get(key, 0) + 1
@@ -1578,8 +1664,9 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
             base_cfg_obj, prompts_list, quirks_list, now_dt=now_dt,
         )
         t_stats = telemetry["models"].get(entry["model_id"], {
-            "runs": 0, "passes": 0, "win_rate_pct": None, "shortcut_fails": 0,
-            "scope_fails": 0, "cmd_fails": 0, "quota_events": 0, "http_429": 0,
+            "runs": 0, "passes": 0, "win_rate_pct": None, "first_pass_runs": 0,
+            "first_pass_rate_pct": None, "attempts_per_success": None, "avg_worker_elapsed_s": None,
+            "shortcut_fails": 0, "scope_fails": 0, "cmd_fails": 0, "quota_events": 0, "http_429": 0,
             "avg_turns": 0.0, "domain_win": {}, "review_approves": 0, "review_rejects": 0,
         })
         entry["capability_tier"] = eff_role["capability_tier"]
@@ -1708,7 +1795,19 @@ def _resolve_caller_entry(caller_raw, models_list):
 # Retry chains, failure escalation & review verdicts (removes LLM bookkeeping)
 # ---------------------------------------------------------------------------
 MAX_EDIT_ATTEMPTS = 4
-REPLAN_KEYS = ("goal", "caller_model", "mode", "domain", "anchors", "allow_globs", "deny_globs", "verify_cmds", "parallel", "user_directive")
+REPLAN_KEYS = (
+    "goal", "caller_model", "mode", "domain", "anchors", "allow_globs", "deny_globs",
+    "frozen_globs", "acceptance_criteria", "non_goals", "verify_cmds", "parallel", "user_directive",
+)
+EDIT_TURN_BUDGET_BY_ROLE = {"SCANNER": 8, "BUILDER": 20, "VISUAL_DATA": 15, "MAPPER": 12, "DEEP_RCA": 12}
+
+FAILURE_GUIDANCE = {
+    "FAIL_SCOPE": "Scope violation — revert out-of-scope files and confine all edits strictly to allowlisted globs.",
+    "FAIL_SHORTCUT": "Anti-shortcut violation — remove skipped tests, type/lint suppressions, or test-env backdoors and fix the root cause.",
+    "FAIL_EMPTY_DIFF": "Previous attempt produced zero file changes — apply the required bounded edit directly or stop immediately as Blocked with path:line.",
+    "FAIL_CMD": "Verification command failed — inspect the error tail/log and fix the underlying defect.",
+    "REVIEW_REJECT": "Cross-family reviewer rejected the diff — address every cited path:line defect and re-verify.",
+}
 
 
 def load_ticket(sdir, task_id):
@@ -1729,8 +1828,11 @@ def ticket_failed(ticket):
 
 
 def resolve_retry_chain(sdir, retry_of, new_mode="edit"):
-    """Attempt number, root id and failed models inherited from a parent ticket (retry_of)."""
-    chain = {"attempt": 1, "root_task_id": "", "parent_task_id": "", "failed_models": [], "resume_edit": None}
+    """Attempt number, root id, failed models & failure fingerprints inherited from a parent ticket (retry_of)."""
+    chain = {
+        "attempt": 1, "root_task_id": "", "parent_task_id": "",
+        "failed_models": [], "failure_fingerprints": [], "resume_edit": None,
+    }
     parent = load_ticket(sdir, str(retry_of or "").strip())
     if not parent:
         return chain
@@ -1738,6 +1840,10 @@ def resolve_retry_chain(sdir, retry_of, new_mode="edit"):
     pkey = f"{parent.get('instance_id')}:{parent.get('model_id')}"
     if ticket_failed(parent) and pkey not in failed:
         failed.append(pkey)
+    fps = list(parent.get("failure_fingerprints") or [])
+    pfp = str(parent.get("failure_fingerprint") or "").strip()
+    if pfp and pfp not in fps:
+        fps.append(pfp)
     resume = parent.get("resume_edit")
     if parent.get("mode") == "edit" and new_mode == "read_only":
         resume = {k: parent.get(k) for k in REPLAN_KEYS}
@@ -1748,9 +1854,36 @@ def resolve_retry_chain(sdir, retry_of, new_mode="edit"):
         root_task_id=parent.get("root_task_id") or parent["task_id"],
         parent_task_id=parent["task_id"],
         failed_models=failed,
+        failure_fingerprints=fps,
         resume_edit=resume,
     )
     return chain
+
+
+def _extract_failure_excerpt(summary, max_chars=480):
+    """Preserve the [VERIFY-DIFF: ...] verdict line AND the tail of stderr/stdout where the real assertion lives."""
+    txt = str(summary or "").strip()
+    if not txt:
+        return ""
+    if len(txt) <= max_chars:
+        return txt
+    lines = txt.splitlines()
+    verdict_lines = [ln for ln in lines if ln.startswith("[VERIFY-DIFF:")]
+    body_lines = [ln for ln in lines if not ln.startswith("[VERIFY-DIFF:")]
+    verdict = verdict_lines[-1] if verdict_lines else ""
+    body = "\n".join(body_lines).strip()
+    budget = max(120, max_chars - len(verdict) - 4)
+    tail = ("..." + body[-(budget - 3):]) if len(body) > budget else body
+    return f"{verdict}\n{tail}".strip() if verdict and tail else (verdict or tail)
+
+
+def _compute_failure_fingerprint(failure, summary, repo_path="", base_used="", ignore_paths=None):
+    """Error-signature fingerprint of (failure class, normalized error tail) to detect doom loops."""
+    tail = _extract_failure_excerpt(summary, max_chars=360)
+    norm_tail = re.sub(r"\b\d+s\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}Z?\b|t3d-[0-9a-f-]+", "<t>", tail)
+    h = hashlib.sha256()
+    h.update(f"{failure}\n{norm_tail}\n".encode("utf-8", errors="replace"))
+    return h.hexdigest()[:12]
 
 
 def _replan_args(ticket, **overrides):
@@ -1767,39 +1900,78 @@ def _replan_args(ticket, **overrides):
     return args
 
 
-def build_escalation_plan(ticket, failure, summary=""):
+def build_escalation_plan(ticket, failure, summary="", fail_log_path="", prev_fingerprints=None, cur_fingerprint=""):
     """Deterministic next step after a failed attempt (Stage-1 failure or reviewer REJECT)."""
     attempt = int(ticket.get("attempt") or 1)
     slot = str(ticket.get("role") or "").upper()
-    why = f"{failure}: {str(summary or '').strip()[:300]}".strip()
+    excerpt = _extract_failure_excerpt(summary, max_chars=480)
+    why = f"{failure}: {excerpt}".strip() if excerpt else str(failure)
+    guidance = FAILURE_GUIDANCE.get(str(failure), "Fix the root cause and re-verify.")
+    log_hint = f"\nFull failure log: `{fail_log_path}`" if fail_log_path else ""
+    prev_fps = list(prev_fingerprints or ticket.get("failure_fingerprints") or [])
+    doom_loop = bool(cur_fingerprint and cur_fingerprint in prev_fps)
+
     if attempt >= MAX_EDIT_ATTEMPTS - 1 or (attempt >= 2 and slot == "DEEP_RCA"):
-        return {
+        out = {
             "attempt": attempt, "action": "ask_user",
             "message": f"{attempt} attempts in this chain failed ({why}). Stop delegating; report to the user with the evidence.",
         }
+        if fail_log_path:
+            out["fail_log_path"] = fail_log_path
+        if doom_loop:
+            out["doom_loop_detected"] = True
+        return out
     if attempt == 1 and slot == "SCANNER":
-        return {
+        out = {
             "attempt": attempt, "action": "replan_role",
-            "message": "SCANNER missed once: re-plan as BUILDER with the gate feedback.",
-            "next_plan_args": _replan_args(ticket, role="BUILDER", goal=f"{ticket['goal']}\n\nPrevious attempt failed ({why}). Fix the root cause."),
+            "message": f"SCANNER missed once ({failure}): re-plan as BUILDER with the gate feedback.",
+            "next_plan_args": _replan_args(
+                ticket, role="BUILDER",
+                goal=f"{ticket['goal']}\n\nPrevious attempt failed ({why}). {guidance}{log_hint}",
+            ),
         }
+        if fail_log_path:
+            out["fail_log_path"] = fail_log_path
+        return out
     if attempt == 1:
-        return {
+        out = {
             "attempt": attempt, "action": "retry",
-            "message": "First failure: retry the same slot once with the gate feedback in the goal.",
-            "next_plan_args": _replan_args(ticket, goal=f"{ticket['goal']}\n\nPrevious attempt failed ({why}). Fix the root cause."),
+            "message": f"First failure ({failure}): retry once with targeted gate feedback.",
+            "next_plan_args": _replan_args(
+                ticket,
+                goal=f"{ticket['goal']}\n\nPrevious attempt failed ({why}). {guidance}{log_hint}",
+            ),
         }
-    return {
+        if failure == "FAIL_EMPTY_DIFF":
+            out["stalled_empty_diff"] = True
+        if fail_log_path:
+            out["fail_log_path"] = fail_log_path
+        return out
+    shift_note = (
+        "\nFORCED PERSPECTIVE SHIFT (doom loop detected — identical failure fingerprint repeated): "
+        "discard the prior hypothesis completely and diagnose from first principles."
+        if doom_loop else ""
+    )
+    out = {
         "attempt": attempt, "action": "cancel_and_rca",
         "message": (
-            "Two stalls in this chain: task_cancel any still-running child, run a read-only DEEP_RCA first, then re-plan "
+            ("Doom loop detected (identical failure signature repeated): " if doom_loop else "Two stalls in this chain: ")
+            + "task_cancel any still-running child, run a read-only DEEP_RCA first, then re-plan "
             "the edit from the RCA result (dispatch_verify on the RCA returns resume_plan_args; failed models are deprioritized)."
         ),
         "next_plan_args": _replan_args(
             ticket, mode="read_only", role="DEEP_RCA", allow_globs=None, verify_cmds=None, parallel=None,
-            goal=f"Root-cause why {attempt} attempts failed ({why}). Do not edit files; report the root cause with path:line evidence.\n\nOriginal goal: {ticket['goal']}",
+            goal=(
+                f"Root-cause why {attempt} attempts failed ({why}).{shift_note}{log_hint}\n"
+                f"Do not edit files; report the root cause with path:line evidence.\n\nOriginal goal: {ticket['goal']}"
+            ),
         ),
     }
+    if doom_loop:
+        out["doom_loop_detected"] = True
+    if fail_log_path:
+        out["fail_log_path"] = fail_log_path
+    return out
 
 
 def append_review_verdict(sdir, ticket, verdict, notes="", now_dt=None):
@@ -1991,24 +2163,180 @@ def plan_and_lock_task(*args, **kwargs):
 MAX_BATCH_TASKS = 20
 
 
+def _normalize_rel_path(pat):
+    s = str(pat or "").strip().replace("\\", "/")
+    s = re.sub(r":\d+(?:-\d+)?$", "", s)
+    while s.startswith("./"):
+        s = s[2:]
+    return s.rstrip("/")
+
+
+def _glob_to_regex(pat):
+    s = _normalize_rel_path(pat)
+    out = ["^"]
+    i, n = 0, len(s)
+    while i < n:
+        if s[i:i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif s[i:i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif s[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif s[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(s[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _path_matches_glob(path, pat):
+    p = _normalize_rel_path(path)
+    g = _normalize_rel_path(pat)
+    if not p or not g:
+        return False
+    return bool(_glob_to_regex(g).match(p))
+
+
+def _has_wildcard(pat):
+    return any(ch in pat for ch in ("*", "?", "["))
+
+
+def _globs_may_overlap(pat_a, pat_b):
+    """Conservative static overlap check between two repo-relative file/glob patterns."""
+    a = _normalize_rel_path(pat_a)
+    b = _normalize_rel_path(pat_b)
+    if not a or not b:
+        return True
+    if a == b:
+        return True
+    wa, wb = _has_wildcard(a), _has_wildcard(b)
+    if not wa and not wb:
+        return a.startswith(b + "/") or b.startswith(a + "/")
+    if not wa and wb:
+        return _path_matches_glob(a, b)
+    if wa and not wb:
+        return _path_matches_glob(b, a)
+    sa = [seg for seg in a.split("/") if seg]
+    sb = [seg for seg in b.split("/") if seg]
+    for pa, pb in zip(sa, sb):
+        if _has_wildcard(pa) or _has_wildcard(pb):
+            return True
+        if pa != pb:
+            return False
+    return True
+
+
+def _find_dirty_anchors(pre_dirty, anchors, allow_globs):
+    """Detect parent uncommitted dirty files that overlap a worktree task's anchors or allow_globs."""
+    if not pre_dirty:
+        return []
+    dirty_paths = sorted(pre_dirty.keys())
+    norm_anchors = [_normalize_rel_path(a) for a in (anchors or []) if _normalize_rel_path(a)]
+    norm_allows = [_normalize_rel_path(g) for g in (allow_globs or []) if _normalize_rel_path(g)]
+    hits = []
+    for dp in dirty_paths:
+        if any(_globs_may_overlap(dp, a) for a in norm_anchors) or any(_path_matches_glob(dp, g) for g in norm_allows):
+            hits.append(dp)
+    return hits[:10]
+
+
 def plan_batch(task_kwargs_list, sync_capabilities=None, state_dir=None, t3_settings_path=None, now_dt=None, **_ignored):
-    """Plan a parallel fan-out in one call: one capabilities refresh, one locked ticket per task."""
+    """Plan a parallel fan-out in one call: one capabilities refresh, pre-flight scope collision check,
+    automatic mutual exclusion between disjoint edit tasks, and one locked ticket per task."""
     if not isinstance(task_kwargs_list, list) or not task_kwargs_list:
         raise ValueError("tasks must be a non-empty list")
     if len(task_kwargs_list) > MAX_BATCH_TASKS:
         raise ValueError(f"at most {MAX_BATCH_TASKS} tasks per batch")
     sdir = state_dir or get_state_dir()
+    now_dt = now_dt or utc_now()
     cap = ensure_fresh_capabilities(sync_capabilities, state_dir=sdir, t3_settings_path=t3_settings_path, now_dt=now_dt)
+    batch_id = f"t3b-{now_dt.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+    # Pre-flight scope collision analysis across parallel edit tasks + auto mutual-exclusion on disjoint globs.
+    edit_indices = [i for i, kw in enumerate(task_kwargs_list) if str(kw.get("mode") or "edit") == "edit"]
+    scope_conflicts = []
+    auto_deny_by_idx = defaultdict(list)
+
+    if len(edit_indices) > 1:
+        for i in edit_indices:
+            ag = [str(g).strip() for g in (task_kwargs_list[i].get("allow_globs") or []) if str(g).strip()]
+            if not ag:
+                scope_conflicts.append({
+                    "type": "unscoped_parallel_edit",
+                    "tasks": [i],
+                    "message": f"Parallel edit task[{i}] omits allow_globs (repo-wide write risk). Pin disjoint allow_globs before spawning.",
+                })
+        for pos, i in enumerate(edit_indices):
+            ag_i = [str(g).strip() for g in (task_kwargs_list[i].get("allow_globs") or []) if str(g).strip()]
+            an_i = [str(a).strip() for a in (task_kwargs_list[i].get("anchors") or []) if str(a).strip()]
+            for j in edit_indices[pos + 1:]:
+                ag_j = [str(g).strip() for g in (task_kwargs_list[j].get("allow_globs") or []) if str(g).strip()]
+                an_j = [str(a).strip() for a in (task_kwargs_list[j].get("anchors") or []) if str(a).strip()]
+                overlaps = []
+                if ag_i and ag_j:
+                    for pa in ag_i:
+                        for pb in ag_j:
+                            if _globs_may_overlap(pa, pb):
+                                overlaps.append([pa, pb])
+                elif an_i and an_j:
+                    for pa in an_i:
+                        for pb in an_j:
+                            if _globs_may_overlap(pa, pb):
+                                overlaps.append([pa, pb])
+                if overlaps:
+                    scope_conflicts.append({
+                        "type": "scope_overlap",
+                        "tasks": [i, j],
+                        "patterns": overlaps[:6],
+                        "message": f"Parallel edit tasks [{i}, {j}] have overlapping scope ({overlaps[0][0]} <-> {overlaps[0][1]}). Freeze shared interfaces via frozen_globs or serialize.",
+                    })
+                elif ag_i and ag_j:
+                    # Disjoint concrete scopes: auto-inject sibling allow_globs into deny_globs for deterministic mutual exclusion.
+                    auto_deny_by_idx[i].extend(ag_j)
+                    auto_deny_by_idx[j].extend(ag_i)
+
+    # Capture repo baseline once per unique repo_path in the batch.
+    baselines_by_repo = {}
     plans = []
-    for kw in task_kwargs_list:
-        kw = {k: v for k, v in kw.items() if k not in ("sync_capabilities", "supersedes")}
-        plans.append(_plan_and_lock_task_impl(state_dir=sdir, t3_settings_path=t3_settings_path, now_dt=now_dt, **kw))
+    for idx, raw_kw in enumerate(task_kwargs_list):
+        kw = {k: v for k, v in raw_kw.items() if k not in ("sync_capabilities", "supersedes")}
+        rpath = str(kw.get("repo_path") or "")
+        if rpath not in baselines_by_repo:
+            baselines_by_repo[rpath] = capture_repo_baseline(rpath or ".")
+        extra_deny = auto_deny_by_idx.get(idx) or []
+        if extra_deny:
+            merged_deny = list(kw.get("deny_globs") or [])
+            for g in extra_deny:
+                if g not in merged_deny:
+                    merged_deny.append(g)
+            kw["deny_globs"] = merged_deny
+        plans.append(_plan_and_lock_task_impl(
+            state_dir=sdir, t3_settings_path=t3_settings_path, now_dt=now_dt,
+            baseline=baselines_by_repo[rpath], batch_id=batch_id, batch_index=idx, **kw,
+        ))
     out = {
         "batch": True,
+        "batch_id": batch_id,
         "count": len(plans),
         "blocked": sum(1 for p in plans if p.get("delegation_blocked")),
+        "scope_conflicts": scope_conflicts,
         "plans": plans,
     }
+    if len(edit_indices) > 1:
+        merge_order = sorted(
+            edit_indices,
+            key=lambda i: (len(task_kwargs_list[i].get("allow_globs") or []) or 99, i),
+        )
+        out["merge_guidance"] = {
+            "recommended_merge_order": [plans[i].get("task_id") for i in merge_order if plans[i].get("task_id")],
+            "note": "Merge worktrees sequentially (narrowest scope first), rebasing and re-running verify_cmds after each merge.",
+        }
     return annotate_capabilities(out, cap)
 
 
@@ -2078,6 +2406,9 @@ def _plan_and_lock_task_impl(
     anchors=None,
     allow_globs=None,
     deny_globs=None,
+    frozen_globs=None,
+    acceptance_criteria=None,
+    non_goals=None,
     verify_cmds=None,
     parallel=False,
     preferred_model="",
@@ -2086,6 +2417,9 @@ def _plan_and_lock_task_impl(
     baseline=None,
     retry_of="",
     user_directive=None,
+    artifact_out=None,
+    batch_id="",
+    batch_index=0,
     state_dir=None,
     runtime_dir=None,
     t3_settings_path=None,
@@ -2291,8 +2625,22 @@ def _plan_and_lock_task_impl(
                 sc -= float(ch["cost_multiplier"]) * 12.0
 
             t7 = m["telemetry_7d"]
-            if t7["runs"] >= 2 and t7["win_rate_pct"] is not None:
-                sc += ((t7["win_rate_pct"] - 70.0) / 30.0) * 20.0
+            if t7["runs"] >= 1:
+                # Bayesian shrinkage (prior 75% win rate, pseudo-count 6) prevents small-sample whiplash.
+                bayes_global = (float(t7["passes"]) + 4.5) / (float(t7["runs"]) + 6.0)
+                sc += ((bayes_global - 0.75) / 0.25) * 20.0
+            if dom_l and dom_l != "general" and t7.get("domain_win"):
+                d_passes, d_runs = 0, 0
+                for d_key, d_val in t7["domain_win"].items():
+                    dk_l = str(d_key or "").lower()
+                    if dk_l == "general":
+                        continue
+                    if dk_l == dom_l or dom_l in dk_l or dk_l in dom_l:
+                        d_passes += int(d_val.get("passes") or 0)
+                        d_runs += int(d_val.get("runs") or 0)
+                if d_runs >= 1:
+                    bayes_dom = (float(d_passes) + 2.25) / (float(d_runs) + 3.0)
+                    sc += ((bayes_dom - 0.75) / 0.25) * 16.0
             if t7["http_429"] >= 3:
                 sc -= 20.0
             sc -= 80.0 * avoid_counts.get(m["key"], 0)
@@ -2368,10 +2716,27 @@ def _plan_and_lock_task_impl(
             ch_id = healthy_ch["id"]
             ch_obj = healthy_ch
 
-    anchors = anchors or []
-    allow_globs = allow_globs or []
-    deny_globs = deny_globs or []
-    verify_cmds = verify_cmds or []
+    anchors = list(anchors or [])
+    allow_globs = list(allow_globs or [])
+    deny_globs = list(deny_globs or [])
+    frozen_globs = [str(g).strip() for g in (frozen_globs or []) if str(g).strip()]
+    acceptance_criteria = [str(x).strip() for x in (acceptance_criteria or []) if str(x).strip()]
+    non_goals = [str(x).strip() for x in (non_goals or []) if str(x).strip()]
+    verify_cmds = list(verify_cmds or [])
+
+    # Contract-First / Interface Freeze: frozen_globs are readable reference contracts and strictly forbidden to edit.
+    for fg in frozen_globs:
+        if fg not in deny_globs:
+            deny_globs.append(fg)
+        if fg not in anchors:
+            anchors.append(fg)
+
+    task_id = f"t3d-{now_dt.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    want_artifact = (
+        mode == "read_only"
+        and (artifact_out is True or (artifact_out is None and slot in ("DEEP_RCA", "MAPPER")))
+    )
+    artifact_path = allocate_artifact_path(repo_path or ".", task_id) if want_artifact else ""
 
     if mode == "read_only":
         header = "[Role: T3 Delegated Subagent — Read-Only Analysis | Modify ZERO files. Single thread. Do NOT load t3-dispatch or call delegate_task.]"
@@ -2381,6 +2746,14 @@ def _plan_and_lock_task_impl(
         custom_rules = prof["edit_rules"]
 
     brief_lines = [header, "", f"## Goal (Domain: `{domain}`)", goal.strip()]
+    if acceptance_criteria:
+        brief_lines.append("\n## Acceptance Criteria")
+        for ac in acceptance_criteria:
+            brief_lines.append(f"- {ac}")
+    if non_goals:
+        brief_lines.append("\n## Non-Goals (Out of Scope)")
+        for ng in non_goals:
+            brief_lines.append(f"- {ng}")
     if anchors:
         brief_lines.append("\n## Target Anchors (No Blind Full-Repo Scans)")
         for a in anchors:
@@ -2390,13 +2763,21 @@ def _plan_and_lock_task_impl(
         brief_lines.append(f"- **Allowlisted globs**: `{', '.join(allow_globs) if allow_globs else '(repo-wide except protected configs)'}`")
         if deny_globs:
             brief_lines.append(f"- **Forbidden globs**: `{', '.join(deny_globs)}`")
+        if frozen_globs:
+            brief_lines.append(f"- **Frozen contract (read-only)**: `{', '.join(frozen_globs)}` — treat as fixed interface; do NOT edit.")
         if verify_cmds:
             brief_lines.append("\n## Required Verification Commands (Run & Report Real Exit Codes)")
             for c in verify_cmds:
                 brief_lines.append(f"- `{c}`")
+        turn_cap = EDIT_TURN_BUDGET_BY_ROLE.get(slot, 20)
+        brief_lines.append("\n## Execution Discipline")
+        brief_lines.append(f"- Budget: `<= {turn_cap}` tool rounds. If 2 consecutive verification runs hit the same failure with no new evidence, stop as `Blocked` instead of looping.")
+        brief_lines.append("- Ambiguity stop: never guess missing cross-module contracts or ambiguous requirements; stop immediately as `Blocked` with exact `path:line` questions.")
     else:
         brief_lines.append("\n## Read-Only Discipline")
-        brief_lines.append("- Modify ZERO files (`git status --porcelain` must stay empty). Cap exploration at `<= 10` tool rounds; abort if 2 consecutive rounds add no new `path:line` evidence.")
+        brief_lines.append("- Modify ZERO tracked/repo files (`git status --porcelain` must stay empty). Cap exploration at `<= 10` tool rounds; abort if 2 consecutive rounds add no new `path:line` evidence.")
+        if artifact_path:
+            brief_lines.append(f"- Artifact handoff: write full findings with exact `path:line` evidence to `{artifact_path}` (inside `.git/`, keeps worktree clean), and return ONLY a concise `<= 10`-line executive summary in chat.")
 
     if custom_rules:
         brief_lines.append(f"\n## Personalized Model Guardrails (`{chosen['key']}`)")
@@ -2412,7 +2793,6 @@ def _plan_and_lock_task_impl(
         user_override["isolation"] = ud["isolation"]
     else:
         use_worktree = bool(mode == "edit" and parallel)
-    task_id = f"t3d-{now_dt.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
     goal_head = (goal.strip().splitlines() or ["task"])[0]
     delegate_args = build_delegate_task_args(
         chosen,
@@ -2426,6 +2806,10 @@ def _plan_and_lock_task_impl(
 
     # Lock the diff baseline now: reroutes inherit the original one so partial edits stay attributable.
     repo_baseline = baseline if baseline is not None else capture_repo_baseline(repo_path or ".")
+    dirty_anchors = (
+        _find_dirty_anchors(repo_baseline.get("pre_dirty"), anchors, allow_globs)
+        if use_worktree else []
+    )
 
     ticket = {
         "task_id": task_id,
@@ -2445,7 +2829,13 @@ def _plan_and_lock_task_impl(
         "channel": ch_id,
         "allow_globs": allow_globs,
         "deny_globs": deny_globs,
+        "frozen_globs": frozen_globs,
+        "acceptance_criteria": acceptance_criteria,
+        "non_goals": non_goals,
         "verify_cmds": verify_cmds,
+        "artifact_path": artifact_path,
+        "batch_id": batch_id,
+        "batch_index": int(batch_index or 0),
         "repo_root": repo_baseline.get("repo_root", ""),
         "base_sha": repo_baseline.get("base_sha", ""),
         "pre_dirty": repo_baseline.get("pre_dirty", {}),
@@ -2454,6 +2844,7 @@ def _plan_and_lock_task_impl(
         "root_task_id": chain["root_task_id"] or task_id,
         "parent_task_id": chain["parent_task_id"],
         "failed_models": chain["failed_models"],
+        "failure_fingerprints": chain["failure_fingerprints"],
         "resume_edit": chain["resume_edit"],
     }
     if ud:
@@ -2462,7 +2853,7 @@ def _plan_and_lock_task_impl(
     tickets_dir = os.path.join(sdir, "tickets")
     atomic_write_text(os.path.join(tickets_dir, f"{task_id}.json"), json.dumps(ticket, indent=2) + "\n")
 
-    return {
+    res_out = {
         "delegation_blocked": False,
         "task_id": task_id,
         "attempt": chain["attempt"],
@@ -2493,8 +2884,45 @@ def _plan_and_lock_task_impl(
             "all_snoozed_warning": all_snoozed_warning,
         },
         **({"user_override": user_override} if user_override else {}),
+        **({"artifact_path": artifact_path} if artifact_path else {}),
+        **({"batch_id": batch_id} if batch_id else {}),
         "delegate_task_args": delegate_args,
     }
+    if dirty_anchors:
+        res_out["worktree_dirty_anchors"] = dirty_anchors
+        res_out["worktree_warning"] = (
+            "Worktree children branch from committed HEAD and will NOT see uncommitted parent edits in: "
+            + ", ".join(dirty_anchors)
+            + ". Commit/stash first or use shared isolation."
+        )
+
+    # Anti-over-delegation soft advisory (non-blocking): T3 orchestrator delegating a localized 1-2 file
+    # non-parallel edit without user_directive often pays ~75K-125K cold-cache spawn tax + handoff friction.
+    non_frozen_anchors = [a for a in anchors if a not in frozen_globs]
+    has_localized_anchors = (
+        1 <= len(non_frozen_anchors) <= 2
+        or (not non_frozen_anchors and 1 <= len(allow_globs) <= 2 and all(not _has_wildcard(g) for g in allow_globs))
+    )
+    has_localized_allows = (not allow_globs) or (len(allow_globs) <= 2 and all("**" not in g for g in allow_globs))
+    if (
+        mode == "edit"
+        and not parallel
+        and not batch_id
+        and not ud
+        and not retry_of
+        and caller_entry is not None
+        and caller_entry["capability_tier"] >= 3
+        and slot in ("SCANNER", "BUILDER")
+        and has_localized_anchors
+        and has_localized_allows
+    ):
+        res_out["direct_edit_recommended"] = True
+        res_out["delegation_advisory"] = (
+            "Advisory: localized 1-2 file non-parallel edit from a T3 orchestrator. "
+            "Spawning a child thread incurs ~75K-125K cold-cache overhead and sequential handoff risk; "
+            "edit directly in-thread unless you need context isolation or a distinct model family."
+        )
+    return res_out
 
 
 def verify_locked_task(
@@ -2595,6 +3023,9 @@ def verify_locked_task(
             anchors=ticket.get("anchors") or [],
             allow_globs=ticket.get("allow_globs") or [],
             deny_globs=ticket.get("deny_globs") or [],
+            frozen_globs=ticket.get("frozen_globs") or [],
+            acceptance_criteria=ticket.get("acceptance_criteria") or [],
+            non_goals=ticket.get("non_goals") or [],
             verify_cmds=ticket.get("verify_cmds") or [],
             parallel=bool(ticket.get("parallel", False)),
             baseline={
@@ -2611,7 +3042,7 @@ def verify_locked_task(
         # A quota stop is not a quality failure: the rerouted ticket keeps this attempt's chain position.
         new_t = load_ticket(sdir, rerouted.get("task_id", "")) if isinstance(rerouted, dict) else None
         if new_t:
-            for k in ("attempt", "root_task_id", "parent_task_id", "failed_models", "resume_edit"):
+            for k in ("attempt", "root_task_id", "parent_task_id", "failed_models", "failure_fingerprints", "resume_edit"):
                 new_t[k] = ticket.get(k, new_t.get(k))
             new_t["root_task_id"] = new_t.get("root_task_id") or task_id
             save_ticket(sdir, new_t)
@@ -2644,8 +3075,15 @@ def verify_locked_task(
     bundle_dir = os.path.join(sdir, "cache", "bundles")
     os.makedirs(bundle_dir, exist_ok=True)
     bundle_path = os.path.join(bundle_dir, f"review-{task_id}.md")
-    if os.path.exists(bundle_path):
-        os.unlink(bundle_path)
+    fail_log_tmp = os.path.join(bundle_dir, f"fail-{task_id}.log")
+    for p in (bundle_path, fail_log_tmp):
+        if os.path.exists(p):
+            os.unlink(p)
+
+    created_dt = parse_iso_utc(ticket.get("created_at", ""))
+    worker_elapsed_s = max(0, int((now_dt - created_dt).total_seconds())) if created_dt else 0
+    root_tid = str(ticket.get("root_task_id") or task_id)
+    attempt_num = int(ticket.get("attempt") or 1)
 
     base_used, ignore_paths = resolve_verify_baseline(ticket, repo_path, base_ref)
 
@@ -2655,6 +3093,10 @@ def verify_locked_task(
         "--base", base_used,
         "--state-dir", sdir,
         "--task-id", task_id,
+        "--root-task-id", root_tid,
+        "--attempt", str(attempt_num),
+        "--worker-elapsed", str(worker_elapsed_s),
+        "--fail-log", fail_log_tmp,
         "--model", ticket["model_id"],
         "--channel", ticket["channel"],
         "--effort", ticket["effort"],
@@ -2707,16 +3149,46 @@ def verify_locked_task(
         "daily_pulse_alert": daily_pulse_alert,
         "base_ref_used": base_used,
         "ignored_preexisting_files": len(ignore_paths),
+        "worker_elapsed_s": worker_elapsed_s,
     }
 
     ticket["outcome"] = resp["stage1_status"]
+    ticket["worker_elapsed_s"] = worker_elapsed_s
     if not passed:
-        resp["escalation_plan"] = build_escalation_plan(ticket, resp["stage1_status"], stdout_txt or stderr_txt)
-    elif ticket.get("mode") == "read_only" and ticket.get("resume_edit"):
-        resume = dict(ticket["resume_edit"])
-        resume["retry_of"] = task_id
-        resume["goal"] = f"{resume.get('goal', '')}\n\nRoot cause (from RCA task {task_id}): <paste the RCA findings here>"
-        resp["resume_plan_args"] = {k: v for k, v in resume.items() if v not in (None, "", [])}
+        fail_log_published = ""
+        if os.path.isfile(fail_log_tmp):
+            with open(fail_log_tmp, "r", encoding="utf-8", errors="replace") as flf:
+                fail_log_published = publish_failure_log(repo_path, task_id, flf.read())
+        if fail_log_published:
+            resp["fail_log_path"] = fail_log_published
+            ticket["fail_log_path"] = fail_log_published
+        fp = _compute_failure_fingerprint(resp["stage1_status"], stdout_txt or stderr_txt, repo_path, base_used, ignore_paths)
+        ticket["failure_fingerprint"] = fp
+        resp["failure_fingerprint"] = fp
+        resp["escalation_plan"] = build_escalation_plan(
+            ticket, resp["stage1_status"], stdout_txt or stderr_txt,
+            fail_log_path=fail_log_published,
+            prev_fingerprints=ticket.get("failure_fingerprints") or [],
+            cur_fingerprint=fp,
+        )
+    else:
+        art_p = str(ticket.get("artifact_path") or "").strip()
+        art_exists = bool(art_p and os.path.isfile(art_p))
+        if art_exists:
+            resp["artifact_path"] = art_p
+            resp["artifact_bytes"] = os.path.getsize(art_p)
+        if ticket.get("mode") == "read_only" and ticket.get("resume_edit"):
+            resume = dict(ticket["resume_edit"])
+            resume["retry_of"] = task_id
+            if art_exists:
+                resume["goal"] = (
+                    f"{resume.get('goal', '')}\n\n"
+                    f"Read prior RCA artifact first: `{art_p}` (from RCA task {task_id}) and apply the root-cause fix."
+                )
+                resp["rca_artifact_path"] = art_p
+            else:
+                resume["goal"] = f"{resume.get('goal', '')}\n\nRoot cause (from RCA task {task_id}): <paste the RCA findings here>"
+            resp["resume_plan_args"] = {k: v for k, v in resume.items() if v not in (None, "", [])}
     save_ticket(sdir, ticket)
 
     if passed and needs_alt:
@@ -2746,6 +3218,17 @@ def verify_locked_task(
 
         with open(bundle_path, "r", encoding="utf-8") as bf:
             bundle_md = bf.read()
+
+        # Inject Locked Task Contract (Goal / Acceptance Criteria / Non-Goals) for Spec-Compliance review!
+        contract_sec = format_review_contract_section(ticket)
+        if "## 1. Stage-1 Deterministic Gate Certificate" in bundle_md:
+            bundle_md = bundle_md.replace(
+                "## 1. Stage-1 Deterministic Gate Certificate",
+                contract_sec + "## 1. Stage-1 Deterministic Gate Certificate",
+                1,
+            )
+        else:
+            bundle_md = contract_sec + bundle_md
 
         if reviewer:
             rev_banned = set(reviewer["personalization"].get("banned_efforts") or [])

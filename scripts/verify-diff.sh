@@ -30,6 +30,7 @@ PULSE_INTERVAL_HOURS="${T3_DISPATCH_PULSE_INTERVAL_HOURS:-20}"
 STATE_DIR="${T3_DISPATCH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/t3-dispatch}"
 LEDGER_PATH="${T3_DISPATCH_LEDGER:-$STATE_DIR/telemetry/outcomes.jsonl}"
 BUNDLE_OUT=""
+FAIL_LOG_OUT=""
 MAX_BUNDLE_BYTES=72000
 CMD_TIMEOUT_SEC=300
 RISK_LOC_THRESHOLD=150
@@ -40,6 +41,9 @@ CHANNEL_ID="${T3_DISPATCH_CHANNEL:-default}"
 EFFORT_TIER="${T3_DISPATCH_EFFORT:-unspecified}"
 DOMAIN_TAG="${T3_DISPATCH_DOMAIN:-general}"
 TASK_ID="${T3_DISPATCH_TASK_ID:-}"
+ROOT_TASK_ID="${T3_DISPATCH_ROOT_TASK_ID:-}"
+ATTEMPT_NUM="${T3_DISPATCH_ATTEMPT:-1}"
+WORKER_ELAPSED_S="${T3_DISPATCH_WORKER_ELAPSED:-0}"
 TURNS_COUNT="${T3_DISPATCH_TURNS:-0}"
 CTX_EST_K="${T3_DISPATCH_CTX_K:-0}"
 HTTP_429_COUNT="${T3_DISPATCH_HTTP_429:-0}"
@@ -135,6 +139,7 @@ while [[ $# -gt 0 ]]; do
     --cmd) VERIFY_CMDS+=("${2:?Missing command}"); shift 2 ;;
     --timeout) CMD_TIMEOUT_SEC="${2:?Missing seconds}"; shift 2 ;;
     --emit-review-bundle) BUNDLE_OUT="${2:?Missing bundle path}"; shift 2 ;;
+    --fail-log) FAIL_LOG_OUT="${2:?Missing fail-log path}"; shift 2 ;;
     --bundle-on-risk-only) BUNDLE_ON_RISK_ONLY=1; shift ;;
     --max-bundle-bytes) MAX_BUNDLE_BYTES="${2:?Missing byte cap}"; shift 2 ;;
     --risk-loc) RISK_LOC_THRESHOLD="${2:?Missing LoC threshold}"; shift 2 ;;
@@ -145,6 +150,9 @@ while [[ $# -gt 0 ]]; do
     --effort) EFFORT_TIER="${2:?Missing effort}"; shift 2 ;;
     --domain) DOMAIN_TAG="${2:?Missing domain}"; shift 2 ;;
     --task-id) TASK_ID="${2:?Missing task-id}"; shift 2 ;;
+    --root-task-id) ROOT_TASK_ID="${2:?Missing root-task-id}"; shift 2 ;;
+    --attempt) ATTEMPT_NUM="${2:?Missing attempt}"; shift 2 ;;
+    --worker-elapsed) WORKER_ELAPSED_S="${2:?Missing worker-elapsed}"; shift 2 ;;
     --turns) TURNS_COUNT="${2:?Missing turns}"; shift 2 ;;
     --ctx-k) CTX_EST_K="${2:?Missing ctx-k}"; shift 2 ;;
     --http-429) HTTP_429_COUNT="${2:?Missing http-429}"; shift 2 ;;
@@ -162,7 +170,7 @@ if [[ "$CUSTOM_LEDGER_SET" -eq 0 ]]; then
   LEDGER_PATH="${T3_DISPATCH_LEDGER:-$STATE_DIR/telemetry/outcomes.jsonl}"
 fi
 
-for num_val in "$MAX_BUNDLE_BYTES" "$CMD_TIMEOUT_SEC" "$RISK_LOC_THRESHOLD" "$RISK_FILES_THRESHOLD" "$TURNS_COUNT" "$CTX_EST_K" "$HTTP_429_COUNT" "$PULSE_INTERVAL_HOURS"; do
+for num_val in "$MAX_BUNDLE_BYTES" "$CMD_TIMEOUT_SEC" "$RISK_LOC_THRESHOLD" "$RISK_FILES_THRESHOLD" "$TURNS_COUNT" "$CTX_EST_K" "$HTTP_429_COUNT" "$PULSE_INTERVAL_HOURS" "$ATTEMPT_NUM" "$WORKER_ELAPSED_S"; do
   if ! [[ "$num_val" =~ ^[0-9]+$ ]]; then
     echo "ERROR: Numeric option expected non-negative integer, got '$num_val'" >&2
     exit 1
@@ -297,10 +305,13 @@ write_ledger_and_exit() {
     local ledger_dir
     ledger_dir="$(dirname "$LEDGER_PATH")"
     mkdir -p "$ledger_dir"
+    local eff_root_id="${ROOT_TASK_ID:-$TASK_ID}"
     local json_line
-    json_line="$(printf '{"ts":"%s","task_id":"%s","repo":"%s","base_ref":"%s","base_sha":"%s","model":"%s","channel":"%s","effort":"%s","domain":"%s","mode":"%s","files_changed":%d,"lines_added":%d,"lines_deleted":%d,"turns":%d,"ctx_k":%d,"http_429":%d,"cmd_count":%d,"duration_s":%d,"stage1":"%s","exit_code":%d,"detail":"%s","needs_alt_review":%s,"risk_reasons":"%s"}' \
+    json_line="$(printf '{"ts":"%s","task_id":"%s","root_task_id":"%s","attempt":%d,"repo":"%s","base_ref":"%s","base_sha":"%s","model":"%s","channel":"%s","effort":"%s","domain":"%s","mode":"%s","files_changed":%d,"lines_added":%d,"lines_deleted":%d,"turns":%d,"ctx_k":%d,"http_429":%d,"cmd_count":%d,"duration_s":%d,"worker_elapsed_s":%d,"stage1":"%s","exit_code":%d,"detail":"%s","needs_alt_review":%s,"risk_reasons":"%s"}' \
       "$(json_escape "$TS_UTC")" \
       "$(json_escape "$TASK_ID")" \
+      "$(json_escape "$eff_root_id")" \
+      "$ATTEMPT_NUM" \
       "$(json_escape "$REPO_NAME")" \
       "$(json_escape "$BASE_REF")" \
       "$(json_escape "$HEAD_SHA")" \
@@ -317,6 +328,7 @@ write_ledger_and_exit() {
       "$HTTP_429_COUNT" \
       "$CMD_EXEC_COUNT" \
       "$elapsed_s" \
+      "$WORKER_ELAPSED_S" \
       "$(json_escape "$status")" \
       "$code" \
       "$(json_escape "$detail")" \
@@ -632,6 +644,13 @@ if [[ "${#VERIFY_CMDS[@]}" -gt 0 ]]; then
     c_dur=$(( c_end - c_start ))
 
     if [[ "$rc" -ne 0 ]]; then
+      if [[ -n "$FAIL_LOG_OUT" ]]; then
+        mkdir -p "$(dirname "$FAIL_LOG_OUT")"
+        {
+          echo "=== FAILED COMMAND [$idx] (exit=$rc, ${c_dur}s): $vcmd ==="
+          tail -n 200 "$cmd_log" 2>/dev/null | head -c 32768 || true
+        } > "$FAIL_LOG_OUT"
+      fi
       echo "=== FAILED COMMAND [$idx] (exit=$rc, ${c_dur}s): $vcmd ===" >&2
       tail -n 35 "$cmd_log" >&2 || true
       if [[ "$rc" -eq 124 ]]; then
@@ -737,11 +756,12 @@ if [[ "$SHOULD_EMIT_BUNDLE" -eq 1 ]]; then
       printf -- '- **Executed Verification Commands**: *(none supplied to verify-diff.sh)*\n'
     fi
 
-    printf '\n## 2. Semantic Audit Mandate\n'
-    printf 'Focus 100%% of your review budget on semantic correctness that deterministic linters miss:\n'
-    printf '1. State-machine, concurrency, lock/ordering, error-propagation, or transaction rollback flaws.\n'
-    printf '2. Silent contract breaks, unhandled boundary inputs, or security/authorization bypasses.\n'
-    printf '3. Missing behavioral test invariants for newly introduced branches.\n'
+    printf '\n## 2. Spec-Compliance & Semantic Audit Mandate\n'
+    printf 'Audit in two strict passes (100%% focus on what deterministic linters miss):\n'
+    printf '1. **Spec Compliance**: Verify the diff satisfies every requirement in Section 0 (Goal & Acceptance Criteria) and violates zero Non-Goals or frozen contracts.\n'
+    printf '2. **Semantic Correctness**: Catch state-machine, concurrency, lock/ordering, error-propagation, or transaction rollback flaws.\n'
+    printf '3. **Contract & Security**: Catch silent API/type breaks, unhandled boundary inputs, or authorization bypasses.\n'
+    printf '4. **Behavioral Invariants**: Flag missing regression tests for newly introduced branches.\n'
     printf 'Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence.\n\n'
 
     printf '## 3. Touched Files Manifest\n```text\n'

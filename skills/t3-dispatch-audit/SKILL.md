@@ -38,7 +38,7 @@ description: Routing audit for t3-dispatch. Bootstrap config for local models, e
 Before recommending changes, cross-check external findings against the user's current setup and **explicitly list every conflict or trade-off**:
 - **Personal Cost & Quota Overrides**: Does the recommendation conflict with existing cost-saving primary/fallback choices in `routing.toml` (e.g. cheaper workhorse preferred over flagship) or `quota-state.json` subscription tiers (`premium | standard | minimal | metered`)?
 - **Cross-Family Symmetry & Anti-Uphill Tiers**: Does promoting/replacing a model break `[reviewers]` cross-family pairing, or introduce an unrecognized model name that `infer_default_role_policy` would misclassify as `T2` instead of `T1`/`T3` (requiring explicit `capability_tier`, `disqualified_from_review`, or `t3-dispatch role`)?
-- **Guardrail Hygiene**: Which existing `quirks.toml` / `model-prompts.toml` rules should be retired, migrated to the new model, or newly added?
+- **Guardrail Hygiene & Harness Subtraction**: Which existing `quirks.toml` / `model-prompts.toml` rules should be retired, migrated to the new model, or newly added? Proactively review weekly `[SUBTRACT_CANDIDATE]` entries (active `brief` rules on models sustaining `>=90%` pass rates with zero scope/shortcut fails) and trial-disable dead prompt weight as models improve, plus check `1st-Pass%` / `attempts/pass` unit economics before preferring cheaper models that fail-loop.
 
 Route validated recommendations to **0-token levers first**:
 1. **Lever 1 (`channels.toml`)**: Relay discounts, `cost_multiplier`, `expires_at`, 429 `cooldown_until`.
