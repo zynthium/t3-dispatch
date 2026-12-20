@@ -15,6 +15,7 @@ Responsibilities:
 import datetime
 import fnmatch
 import glob
+import hashlib
 import json
 import os
 import re
@@ -1009,8 +1010,30 @@ def _extract_custom_models(inst_obj):
     return out
 
 
-def save_capabilities_snapshot(capabilities_payload, state_dir=None):
+def unwrap_capabilities_payload(payload):
+    """Accept the raw tool output, an MCP envelope ({structuredContent|content[].text}) or a JSON string."""
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return {}
+    if isinstance(payload, dict) and "providers" not in payload:
+        if isinstance(payload.get("structuredContent"), dict):
+            return payload["structuredContent"]
+        for part in payload.get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "text":
+                try:
+                    inner = json.loads(part.get("text") or "")
+                except ValueError:
+                    continue
+                if isinstance(inner, dict):
+                    return inner
+    return payload
+
+
+def save_capabilities_snapshot(capabilities_payload, state_dir=None, t3_settings_path=None):
     sdir = state_dir or get_state_dir()
+    capabilities_payload = unwrap_capabilities_payload(capabilities_payload)
     cache_path = os.path.join(sdir, "cache", "t3_capabilities.json")
     entries = []
 
@@ -1097,6 +1120,7 @@ def save_capabilities_snapshot(capabilities_payload, state_dir=None):
 
     doc = {
         "synced_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "settings_fingerprint": t3_settings_fingerprint(t3_settings_path),
         "models": entries,
     }
     atomic_write_text(cache_path, json.dumps(doc, indent=2) + "\n")
@@ -1546,6 +1570,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
         entry["capability_tier"] = eff_role["capability_tier"]
         entry["capability_tier_label"] = eff_role["capability_tier_label"]
         entry["can_orchestrate"] = bool(entry["enabled"] and eff_role["can_orchestrate"])
+        entry["cap_can_run_child"] = cap_can_del
         entry["can_delegate"] = bool(entry["enabled"] and cap_can_del and eff_role["can_delegate"])
         entry["role_customized"] = eff_role["role_customized"]
         entry["subscription_tier"] = sub_tier
@@ -1667,7 +1692,7 @@ def _resolve_caller_entry(caller_raw, models_list):
 # Retry chains, failure escalation & review verdicts (removes LLM bookkeeping)
 # ---------------------------------------------------------------------------
 MAX_EDIT_ATTEMPTS = 4
-REPLAN_KEYS = ("goal", "caller_model", "mode", "domain", "anchors", "allow_globs", "deny_globs", "verify_cmds", "parallel")
+REPLAN_KEYS = ("goal", "caller_model", "mode", "domain", "anchors", "allow_globs", "deny_globs", "verify_cmds", "parallel", "user_directive")
 
 
 def load_ticket(sdir, task_id):
@@ -1684,7 +1709,7 @@ def save_ticket(sdir, ticket):
 
 def ticket_failed(ticket):
     outcome = str(ticket.get("outcome") or "")
-    return (outcome not in ("", "PASS", "UNAVAILABLE_QUOTA")) or ticket.get("review_verdict") == "reject"
+    return (outcome not in ("", "PASS", "UNAVAILABLE_QUOTA", "SUPERSEDED")) or ticket.get("review_verdict") == "reject"
 
 
 def resolve_retry_chain(sdir, retry_of, new_mode="edit"):
@@ -1781,7 +1806,104 @@ def append_review_verdict(sdir, ticket, verdict, notes="", now_dt=None):
     return rec
 
 
-CAPABILITIES_MAX_AGE_HOURS = 24
+CAPABILITIES_MAX_AGE_HOURS = 168  # provider/model edits are caught earlier by the settings fingerprint
+CAPABILITIES_FINGERPRINT_KEYS = ("providerInstances", "providerModelPreferences")
+
+
+def t3_settings_fingerprint(settings_path=None):
+    """Short hash of the settings.json sections that shape the model catalog ("" when unreadable)."""
+    try:
+        with open(settings_path or get_t3_settings_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    sub = {k: data.get(k) for k in CAPABILITIES_FINGERPRINT_KEYS}
+    return hashlib.sha256(json.dumps(sub, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
+def capabilities_status(state_dir=None, t3_settings_path=None, now_dt=None):
+    """{'age_h', 'stale', 'reason'}: reason is missing | settings_changed | expired | ''."""
+    path = os.path.join(state_dir or get_state_dir(), "cache", "t3_capabilities.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return {"age_h": None, "stale": True, "reason": "missing"}
+    synced = parse_iso_utc(str(doc.get("synced_at") or ""))
+    if synced is None:
+        return {"age_h": None, "stale": True, "reason": "missing"}
+    age = round(((now_dt or utc_now()) - synced).total_seconds() / 3600.0, 1)
+    snap_fp = str(doc.get("settings_fingerprint") or "")
+    if snap_fp and snap_fp != t3_settings_fingerprint(t3_settings_path):
+        return {"age_h": age, "stale": True, "reason": "settings_changed"}
+    if age > CAPABILITIES_MAX_AGE_HOURS:
+        return {"age_h": age, "stale": True, "reason": "expired"}
+    return {"age_h": age, "stale": False, "reason": ""}
+
+
+ACP_SELF_SYNC_ENV = ("T3_ACP_MCP_NODE", "T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_AUTHORIZATION")
+
+
+def fetch_capabilities_via_acp(timeout=8):
+    """Fetch orchestrator_capabilities through T3's documented `acp-mcp-call` fast path.
+
+    Only works when T3 injected its per-session ACP MCP env into this process (ACP drivers such as
+    antigravity); Codex/Claude/OpenCode children do not get it. Returns (payload|None, reason).
+    Never logs env values (the authorization token is a per-session secret).
+    """
+    if os.environ.get("T3_DISPATCH_NO_SELF_SYNC"):
+        return None, "disabled"
+    call_bin = os.environ.get("T3_ACP_MCP_CALL", "")
+    if call_bin:  # Windows launcher: reads the JSON args from stdin
+        cmd, stdin_txt = [call_bin, "orchestrator_capabilities", "-"], "{}"
+    else:
+        if any(not os.environ.get(k) for k in ACP_SELF_SYNC_ENV):
+            return None, "no_acp_env"
+        node = os.environ["T3_ACP_MCP_NODE"]
+        if not os.path.isfile(node):
+            return None, "acp_node_missing"
+        entry = os.environ.get("T3_ACP_MCP_ENTRYPOINT", "")
+        cmd, stdin_txt = [node] + ([entry] if entry else []) + ["acp-mcp-call", "orchestrator_capabilities", "{}"], None
+    env = dict(os.environ)
+    env["ELECTRON_RUN_AS_NODE"] = "1"
+    try:
+        proc = subprocess.run(cmd, input=stdin_txt, env=env, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    except OSError as exc:
+        return None, f"spawn_failed:{exc.__class__.__name__}"
+    if proc.returncode != 0:
+        return None, f"exit_{proc.returncode}"
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None, "bad_json"
+    if isinstance(data, dict) and data.get("isError"):
+        return None, "tool_error"
+    payload = unwrap_capabilities_payload(data)
+    if not isinstance(payload, dict) or not isinstance(payload.get("providers"), list):
+        return None, "unexpected_shape"
+    return payload, "ok"
+
+
+def ensure_fresh_capabilities(sync_capabilities=None, state_dir=None, t3_settings_path=None, now_dt=None):
+    """Refresh the machine-wide snapshot before planning. Order: caller-supplied payload, then ACP self-sync
+    (only when stale). Returns the status dict plus `source` (caller | acp_self_sync | cache) and `self_sync`."""
+    sdir = state_dir or get_state_dir()
+    if sync_capabilities:
+        save_capabilities_snapshot(sync_capabilities, state_dir=sdir, t3_settings_path=t3_settings_path)
+        st = capabilities_status(sdir, t3_settings_path, now_dt)
+        return {**st, "source": "caller"}
+    st = capabilities_status(sdir, t3_settings_path, now_dt)
+    if not st["stale"]:
+        return {**st, "source": "cache"}
+    payload, why = fetch_capabilities_via_acp()
+    if payload is not None:
+        save_capabilities_snapshot(payload, state_dir=sdir, t3_settings_path=t3_settings_path)
+        return {**capabilities_status(sdir, t3_settings_path, now_dt), "source": "acp_self_sync", "self_sync": "ok"}
+    return {**st, "source": "cache", "self_sync": why}
 
 
 def capabilities_snapshot_age_hours(state_dir=None, now_dt=None):
@@ -1798,13 +1920,99 @@ def capabilities_snapshot_age_hours(state_dir=None, now_dt=None):
 
 
 def plan_and_lock_task(*args, **kwargs):
-    """Plan + lock a ticket; flags `capabilities_stale` so callers re-sync at most once per day
-    instead of pasting the full orchestrator_capabilities payload in every thread."""
+    """Plan + lock one ticket. The capabilities snapshot is refreshed *before* planning (caller payload or
+    ACP self-sync); a stale snapshot is advisory only, so callers never re-plan just to sync."""
+    sync = kwargs.pop("sync_capabilities", None)
+    supersedes = str(kwargs.pop("supersedes", "") or "")
+    sdir = kwargs.get("state_dir") or get_state_dir()
+    cap = ensure_fresh_capabilities(sync, state_dir=sdir, t3_settings_path=kwargs.get("t3_settings_path"), now_dt=kwargs.get("now_dt"))
     res = _plan_and_lock_task_impl(*args, **kwargs)
     if isinstance(res, dict):
-        age = capabilities_snapshot_age_hours(kwargs.get("state_dir"), kwargs.get("now_dt"))
-        res["capabilities_stale"] = age is None or age > CAPABILITIES_MAX_AGE_HOURS
+        annotate_capabilities(res, cap)
+        if supersedes and not res.get("delegation_blocked"):
+            res["superseded"] = mark_ticket_superseded(sdir, supersedes, res["task_id"])
     return res
+
+
+MAX_BATCH_TASKS = 20
+
+
+def plan_batch(task_kwargs_list, sync_capabilities=None, state_dir=None, t3_settings_path=None, now_dt=None, **_ignored):
+    """Plan a parallel fan-out in one call: one capabilities refresh, one locked ticket per task."""
+    if not isinstance(task_kwargs_list, list) or not task_kwargs_list:
+        raise ValueError("tasks must be a non-empty list")
+    if len(task_kwargs_list) > MAX_BATCH_TASKS:
+        raise ValueError(f"at most {MAX_BATCH_TASKS} tasks per batch")
+    sdir = state_dir or get_state_dir()
+    cap = ensure_fresh_capabilities(sync_capabilities, state_dir=sdir, t3_settings_path=t3_settings_path, now_dt=now_dt)
+    plans = []
+    for kw in task_kwargs_list:
+        kw = {k: v for k, v in kw.items() if k not in ("sync_capabilities", "supersedes")}
+        plans.append(_plan_and_lock_task_impl(state_dir=sdir, t3_settings_path=t3_settings_path, now_dt=now_dt, **kw))
+    out = {
+        "batch": True,
+        "count": len(plans),
+        "blocked": sum(1 for p in plans if p.get("delegation_blocked")),
+        "plans": plans,
+    }
+    return annotate_capabilities(out, cap)
+
+
+def annotate_capabilities(res, cap):
+    res["capabilities_stale"] = bool(cap.get("stale"))
+    if cap.get("source") == "acp_self_sync":
+        res["capabilities_source"] = "acp_self_sync"
+    if cap.get("stale"):
+        res["capabilities_stale_reason"] = cap.get("reason")
+        res["capabilities_hint"] = (
+            "Advisory only: this plan is valid, do NOT re-plan. If this thread already holds orchestrator_capabilities "
+            "output, pass it as sync_capabilities on your NEXT dispatch_plan; otherwise do not call it just for this."
+        )
+    return res
+
+
+def mark_ticket_superseded(sdir, old_task_id, new_task_id):
+    old = load_ticket(sdir, old_task_id)
+    if not old or old.get("outcome"):
+        return False
+    old["outcome"] = "SUPERSEDED"
+    old["superseded_by"] = new_task_id
+    save_ticket(sdir, old)
+    return True
+
+
+def normalize_user_directive(raw):
+    """Validate an explicit in-chat user instruction ({model, effort, isolation, reason}); {} when absent."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {k: str(raw.get(k) or "").strip() for k in ("model", "effort", "isolation", "reason")}
+    out = {k: v for k, v in out.items() if v}
+    if "effort" in out:
+        out["effort"] = out["effort"].lower()
+    if "isolation" in out:
+        out["isolation"] = out["isolation"].lower()
+        if out["isolation"] not in ("worktree", "shared"):
+            raise ValueError("user_directive.isolation must be 'worktree' or 'shared'")
+    return out if any(k in out for k in ("model", "effort", "isolation")) else {}
+
+
+def _resolve_user_pinned_model(raw, models_list):
+    """Match '<instance>:<model>' or a bare model id. Returns (entry, '') or (None, USER_MODEL_UNKNOWN|USER_MODEL_UNAVAILABLE).
+    Role policy (can_delegate, tiers, snoozes) is deliberately ignored: only hard T3 availability counts."""
+    want = str(raw or "").strip().lower()
+    matches = [m for m in models_list if m["key"].lower() == want]
+    if not matches:
+        matches = [m for m in models_list if m["model_id"].lower() == want]
+    if not matches and ":" in want:
+        matches = [m for m in models_list if m["model_id"].lower() == want.split(":", 1)[1]]
+    if not matches:
+        return None, "USER_MODEL_UNKNOWN"
+    runnable = [m for m in matches if m["enabled"] and m.get("cap_can_run_child", True)]
+    if not runnable:
+        return None, "USER_MODEL_UNAVAILABLE"
+    sub_rank = {"premium": 0, "standard": 1, "metered": 2, "minimal": 3}
+    runnable.sort(key=lambda m: (m["quota_snoozed"], sub_rank.get(m.get("subscription_tier"), 1), m["key"]))
+    return runnable[0], ""
 
 
 def _plan_and_lock_task_impl(
@@ -1823,6 +2031,7 @@ def _plan_and_lock_task_impl(
     repo_path="",
     baseline=None,
     retry_of="",
+    user_directive=None,
     state_dir=None,
     runtime_dir=None,
     t3_settings_path=None,
@@ -1832,8 +2041,8 @@ def _plan_and_lock_task_impl(
     rdir = runtime_dir or get_runtime_dir()
     now_dt = now_dt or utc_now()
 
-    if sync_capabilities:
-        save_capabilities_snapshot(sync_capabilities, state_dir=sdir)
+    if sync_capabilities:  # direct callers only; plan_and_lock_task/plan_batch refresh before planning
+        save_capabilities_snapshot(sync_capabilities, state_dir=sdir, t3_settings_path=t3_settings_path)
 
     chain = resolve_retry_chain(sdir, retry_of, mode)
     avoid_counts = defaultdict(int)
@@ -1866,182 +2075,236 @@ def _plan_and_lock_task_impl(
     caller_entry = _resolve_caller_entry(caller_raw, reg["models"])
     is_small_task = (len(anchors or []) <= 2 and slot in ("SCANNER", "BUILDER") and not parallel)
 
-    if caller_entry is None and pol_global.get("block_unknown_caller", True):
-        return {
-            "delegation_blocked": True,
-            "block_reason": "UNKNOWN_OR_MISSING_CALLER_MODEL",
-            "caller_model": caller_raw or "(missing)",
-            "recommended_action": "direct_in_thread" if is_small_task else "switch_top_level_orchestrator",
-            "recommended_orchestrators": top_orchestrators,
-            "message": (
-                f"Delegation blocked: caller_model '{caller_raw or '(missing)'}' is not registered in the approved orchestrator allowlist. "
-                "Do NOT call delegate_task—handle small edits directly in this thread, or ask the user to switch the top-level T3 chat to: "
-                + (", ".join(top_orchestrators) if top_orchestrators else "(enable an orchestrator in t3-dispatch ui)")
-                + "."
-            ),
-        }
-
-    if caller_entry is not None and (not caller_entry["can_orchestrate"] or not caller_entry["enabled"]):
-        return {
-            "delegation_blocked": True,
-            "block_reason": "CALLER_NOT_ORCHESTRATOR",
-            "caller_model": caller_entry["key"],
-            "caller_capability_tier": caller_entry["capability_tier"],
-            "caller_capability_tier_label": caller_entry["capability_tier_label"],
-            "recommended_action": "direct_in_thread" if is_small_task else "switch_top_level_orchestrator",
-            "recommended_orchestrators": top_orchestrators,
-            "message": (
-                f"Delegation blocked: active top-level model '{caller_entry['key']}' ({caller_entry['capability_tier_label']}) "
-                "is disabled as an orchestrator to prevent weak-orchestrator delegation distortion. "
-                + (
-                    "Complete this localized task directly in the current thread without calling delegate_task."
-                    if is_small_task
-                    else f"Do NOT call delegate_task; advise the user to switch the top-level T3 thread to: {', '.join(top_orchestrators) or '(none enabled)'}."
-                )
-            ),
-        }
-
     channels_by_id = {c["id"]: c for c in reg["channels"]}
 
-    # Gate 2: Strictly enforce UI-checked Worker Allowlist (can_delegate)
-    base_pool = [m for m in reg["models"] if m["enabled"] and m["can_delegate"]]
-    if not base_pool:
-        return {
-            "delegation_blocked": True,
-            "block_reason": "EMPTY_WORKER_POOL",
-            "caller_model": caller_entry["key"] if caller_entry else caller_raw,
-            "recommended_action": "direct_in_thread",
-            "recommended_orchestrators": top_orchestrators,
-            "message": "Delegation blocked: zero worker models currently have 'can_delegate' enabled in t3-dispatch ui.",
-        }
+    def _auto_select():
+        """Gates 1-3 + scoring. Returns a delegation_blocked dict or (chosen, snoozed_skipped, skipped_uphill, all_snoozed_warning)."""
+        if caller_entry is None and pol_global.get("block_unknown_caller", True):
+            return {
+                "delegation_blocked": True,
+                "block_reason": "UNKNOWN_OR_MISSING_CALLER_MODEL",
+                "caller_model": caller_raw or "(missing)",
+                "recommended_action": "direct_in_thread" if is_small_task else "switch_top_level_orchestrator",
+                "recommended_orchestrators": top_orchestrators,
+                "message": (
+                    f"Delegation blocked: caller_model '{caller_raw or '(missing)'}' is not registered in the approved orchestrator allowlist. "
+                    "Do NOT call delegate_task—handle small edits directly in this thread, or ask the user to switch the top-level T3 chat to: "
+                    + (", ".join(top_orchestrators) if top_orchestrators else "(enable an orchestrator in t3-dispatch ui)")
+                    + "."
+                ),
+            }
 
-    # Gate 3: Anti-Uphill Capability Tier Lock (worker_tier <= caller_tier for edit tasks,
-    # with optional read-only DEEP_RCA consultation exception for T2 -> T3)
-    skipped_uphill = []
-    if caller_entry is not None and pol_global.get("forbid_uphill_edit", True):
-        c_tier = caller_entry["capability_tier"]
-        readonly_t2_consult = (
-            mode == "read_only"
-            and slot == "DEEP_RCA"
-            and c_tier >= 2
-            and pol_global.get("allow_t2_readonly_t3", True)
-        )
-        max_worker_tier = 3 if readonly_t2_consult else c_tier
+        if caller_entry is not None and (not caller_entry["can_orchestrate"] or not caller_entry["enabled"]):
+            return {
+                "delegation_blocked": True,
+                "block_reason": "CALLER_NOT_ORCHESTRATOR",
+                "caller_model": caller_entry["key"],
+                "caller_capability_tier": caller_entry["capability_tier"],
+                "caller_capability_tier_label": caller_entry["capability_tier_label"],
+                "recommended_action": "direct_in_thread" if is_small_task else "switch_top_level_orchestrator",
+                "recommended_orchestrators": top_orchestrators,
+                "message": (
+                    f"Delegation blocked: active top-level model '{caller_entry['key']}' ({caller_entry['capability_tier_label']}) "
+                    "is disabled as an orchestrator to prevent weak-orchestrator delegation distortion. "
+                    + (
+                        "Complete this localized task directly in the current thread without calling delegate_task."
+                        if is_small_task
+                        else f"Do NOT call delegate_task; advise the user to switch the top-level T3 thread to: {', '.join(top_orchestrators) or '(none enabled)'}."
+                    )
+                ),
+            }
 
-        if preferred_model:
-            pm_l = preferred_model.strip().lower()
-            pref_hit = next(
-                (m for m in base_pool if m["key"].lower() == pm_l or m["model_id"].lower() == pm_l),
-                None,
+
+        # Gate 2: Strictly enforce UI-checked Worker Allowlist (can_delegate)
+        base_pool = [m for m in reg["models"] if m["enabled"] and m["can_delegate"]]
+        if not base_pool:
+            return {
+                "delegation_blocked": True,
+                "block_reason": "EMPTY_WORKER_POOL",
+                "caller_model": caller_entry["key"] if caller_entry else caller_raw,
+                "recommended_action": "direct_in_thread",
+                "recommended_orchestrators": top_orchestrators,
+                "message": "Delegation blocked: zero worker models currently have 'can_delegate' enabled in t3-dispatch ui.",
+            }
+
+        # Gate 3: Anti-Uphill Capability Tier Lock (worker_tier <= caller_tier for edit tasks,
+        # with optional read-only DEEP_RCA consultation exception for T2 -> T3)
+        skipped_uphill = []
+        if caller_entry is not None and pol_global.get("forbid_uphill_edit", True):
+            c_tier = caller_entry["capability_tier"]
+            readonly_t2_consult = (
+                mode == "read_only"
+                and slot == "DEEP_RCA"
+                and c_tier >= 2
+                and pol_global.get("allow_t2_readonly_t3", True)
             )
-            if pref_hit is not None and pref_hit["capability_tier"] > max_worker_tier:
+            max_worker_tier = 3 if readonly_t2_consult else c_tier
+
+            if preferred_model:
+                pm_l = preferred_model.strip().lower()
+                pref_hit = next(
+                    (m for m in base_pool if m["key"].lower() == pm_l or m["model_id"].lower() == pm_l),
+                    None,
+                )
+                if pref_hit is not None and pref_hit["capability_tier"] > max_worker_tier:
+                    return {
+                        "delegation_blocked": True,
+                        "block_reason": "UPHILL_ORCHESTRATION_FORBIDDEN",
+                        "caller_model": caller_entry["key"],
+                        "caller_capability_tier": c_tier,
+                        "requested_worker": pref_hit["key"],
+                        "requested_worker_tier": pref_hit["capability_tier"],
+                        "recommended_action": "switch_top_level_orchestrator",
+                        "recommended_orchestrators": [k for k in top_orchestrators if k != caller_entry["key"]] or top_orchestrators,
+                        "message": (
+                            f"Delegation blocked: {caller_entry['capability_tier_label']} orchestrator '{caller_entry['key']}' "
+                            f"cannot dispatch stronger {pref_hit['capability_tier_label']} worker '{pref_hit['key']}' in '{mode}' mode. "
+                            "Either dispatch a peer/downhill worker or ask the user to switch the top-level T3 chat to a T3 orchestrator."
+                        ),
+                    }
+
+            skipped_uphill = [m["key"] for m in base_pool if m["capability_tier"] > max_worker_tier]
+            tier_pool = [m for m in base_pool if m["capability_tier"] <= max_worker_tier]
+            if not tier_pool:
                 return {
                     "delegation_blocked": True,
                     "block_reason": "UPHILL_ORCHESTRATION_FORBIDDEN",
                     "caller_model": caller_entry["key"],
                     "caller_capability_tier": c_tier,
-                    "requested_worker": pref_hit["key"],
-                    "requested_worker_tier": pref_hit["capability_tier"],
+                    "skipped_uphill_models": skipped_uphill,
                     "recommended_action": "switch_top_level_orchestrator",
-                    "recommended_orchestrators": [k for k in top_orchestrators if k != caller_entry["key"]] or top_orchestrators,
+                    "recommended_orchestrators": top_orchestrators,
                     "message": (
-                        f"Delegation blocked: {caller_entry['capability_tier_label']} orchestrator '{caller_entry['key']}' "
-                        f"cannot dispatch stronger {pref_hit['capability_tier_label']} worker '{pref_hit['key']}' in '{mode}' mode. "
-                        "Either dispatch a peer/downhill worker or ask the user to switch the top-level T3 chat to a T3 orchestrator."
+                        f"Delegation blocked: all enabled worker models ({', '.join(skipped_uphill)}) exceed "
+                        f"caller '{caller_entry['key']}' ({caller_entry['capability_tier_label']}) capability tier."
                     ),
                 }
+            base_pool = tier_pool
 
-        skipped_uphill = [m["key"] for m in base_pool if m["capability_tier"] > max_worker_tier]
-        tier_pool = [m for m in base_pool if m["capability_tier"] <= max_worker_tier]
-        if not tier_pool:
+        non_snoozed_pool = [m for m in base_pool if not m["quota_snoozed"]]
+        snoozed_skipped = [
+            {"key": m["key"], "reset_at": m["quota_snooze_info"]["reset_at"]}
+            for m in base_pool if m["quota_snoozed"] and m["quota_snooze_info"]
+        ]
+
+        all_snoozed_warning = False
+        if non_snoozed_pool:
+            candidates = non_snoozed_pool
+        else:
+            # Every registered model on the machine is snoozed -> sort by earliest reset_at as graceful last resort
+            candidates = sorted(base_pool, key=lambda m: (m["quota_snooze_info"] or {}).get("reset_at", "9999"))
+            all_snoozed_warning = True
+
+        def _score_candidate(m):
+            if preferred_model:
+                pm_l = preferred_model.lower()
+                if (m["key"].lower() == pm_l or m["model_id"].lower() == pm_l) and not m["quota_snoozed"]:
+                    return 10_000.0
+            sc = 0.0
+            if role_cfg:
+                if m["model_id"] == role_cfg.get("primary"):
+                    sc += 55.0
+                elif m["model_id"] == role_cfg.get("fallback"):
+                    sc += 35.0
+
+            # Subscription Headroom Tier Weighting (prevents minimal plans burning out in 3 min!)
+            sub_tier = m.get("subscription_tier", "standard")
+            if sub_tier == "premium":
+                sc += 18.0
+            elif sub_tier == "standard":
+                sc += 6.0
+            elif sub_tier == "minimal":
+                # Conserve minimal subscription pools by penalizing routine high-volume tasks,
+                # so a healthy standard/premium peer instance handles bulk work while preserving
+                # minimal headroom at full weight for high-value DEEP_RCA & cross-family verification
+                if slot in ("SCANNER", "MAPPER", "BUILDER"):
+                    sc -= 45.0
+
+            prof = m["personalization"]
+            dom_l = str(domain or "").lower()
+            if dom_l:
+                if any(dom_l in d.lower() or d.lower() in dom_l for d in prof["preferred_domains"]):
+                    sc += 28.0
+                if any(dom_l in d.lower() or d.lower() in dom_l for d in prof["avoid_domains"]):
+                    sc -= 40.0
+
+            ch = channels_by_id.get(m["preferred_channel"])
+            if ch:
+                if ch["effective_status"] in ("cooldown", "down", "disabled"):
+                    sc -= 120.0
+                elif ch["effective_status"] == "throttled":
+                    sc -= 35.0
+                sc -= float(ch["cost_multiplier"]) * 12.0
+
+            t7 = m["telemetry_7d"]
+            if t7["runs"] >= 2 and t7["win_rate_pct"] is not None:
+                sc += ((t7["win_rate_pct"] - 70.0) / 30.0) * 20.0
+            if t7["http_429"] >= 3:
+                sc -= 20.0
+            sc -= 80.0 * avoid_counts.get(m["key"], 0)
+            sc -= min(30.0, 10.0 * t7.get("review_rejects", 0))  # Stage-2 reviewer REJECTs in the last 7 days
+            return sc
+
+        ranked = sorted(candidates, key=_score_candidate, reverse=True)
+        return ranked[0], snoozed_skipped, skipped_uphill, all_snoozed_warning
+
+    # Precedence: explicit user instruction > hard scope/verify locks > USER-OVERRIDE config > role policy > scoring.
+    ud = normalize_user_directive(user_directive)
+    user_override = None
+    if ud.get("model"):
+        pinned, pin_err = _resolve_user_pinned_model(ud["model"], reg["models"])
+        if pinned is None:
             return {
                 "delegation_blocked": True,
-                "block_reason": "UPHILL_ORCHESTRATION_FORBIDDEN",
-                "caller_model": caller_entry["key"],
-                "caller_capability_tier": c_tier,
-                "skipped_uphill_models": skipped_uphill,
-                "recommended_action": "switch_top_level_orchestrator",
-                "recommended_orchestrators": top_orchestrators,
+                "block_reason": pin_err,
+                "caller_model": caller_entry["key"] if caller_entry else caller_raw,
+                "requested_worker": ud["model"],
+                "recommended_action": "ask_user" if pin_err == "USER_MODEL_UNAVAILABLE" else "resync_capabilities",
                 "message": (
-                    f"Delegation blocked: all enabled worker models ({', '.join(skipped_uphill)}) exceed "
-                    f"caller '{caller_entry['key']}' ({caller_entry['capability_tier_label']}) capability tier."
+                    f"User-pinned model '{ud['model']}' is registered but its T3 instance is disabled or cannot run child tasks. "
+                    "Tell the user; do not silently pick another model."
+                    if pin_err == "USER_MODEL_UNAVAILABLE"
+                    else f"User-pinned model '{ud['model']}' is not in the model catalog. Call orchestrator_capabilities once, "
+                    "then re-run dispatch_plan with it in sync_capabilities; if still unknown, ask the user."
                 ),
             }
-        base_pool = tier_pool
-
-    non_snoozed_pool = [m for m in base_pool if not m["quota_snoozed"]]
-    snoozed_skipped = [
-        {"key": m["key"], "reset_at": m["quota_snooze_info"]["reset_at"]}
-        for m in base_pool if m["quota_snoozed"] and m["quota_snooze_info"]
-    ]
-
-    all_snoozed_warning = False
-    if non_snoozed_pool:
-        candidates = non_snoozed_pool
+        chosen = pinned
+        snoozed_skipped, skipped_uphill, all_snoozed_warning = [], [], False
+        bypassed, warnings = [], []
+        if caller_entry is None:
+            if pol_global.get("block_unknown_caller", True):
+                bypassed.append("unknown_caller_gate")
+        elif not caller_entry["can_orchestrate"] or not caller_entry["enabled"]:
+            bypassed.append("orchestrator_gate")
+        if not pinned["can_delegate"]:
+            bypassed.append("worker_allowlist")
+        if caller_entry is not None and pol_global.get("forbid_uphill_edit", True):
+            ro_consult = mode == "read_only" and slot == "DEEP_RCA" and caller_entry["capability_tier"] >= 2 and pol_global.get("allow_t2_readonly_t3", True)
+            if pinned["capability_tier"] > (3 if ro_consult else caller_entry["capability_tier"]):
+                bypassed.append("uphill_gate")
+        if pinned["quota_snoozed"]:
+            bypassed.append("quota_snooze")
+            warnings.append(f"'{pinned['key']}' is quota-snoozed until {(pinned['quota_snooze_info'] or {}).get('reset_at', '?')}; it may stop early.")
+        user_override = {"model": pinned["key"], "bypassed": bypassed, "warnings": warnings}
     else:
-        # Every registered model on the machine is snoozed -> sort by earliest reset_at as graceful last resort
-        candidates = sorted(base_pool, key=lambda m: (m["quota_snooze_info"] or {}).get("reset_at", "9999"))
-        all_snoozed_warning = True
-
-    def _score_candidate(m):
-        if preferred_model:
-            pm_l = preferred_model.lower()
-            if (m["key"].lower() == pm_l or m["model_id"].lower() == pm_l) and not m["quota_snoozed"]:
-                return 10_000.0
-        sc = 0.0
-        if role_cfg:
-            if m["model_id"] == role_cfg.get("primary"):
-                sc += 55.0
-            elif m["model_id"] == role_cfg.get("fallback"):
-                sc += 35.0
-
-        # Subscription Headroom Tier Weighting (prevents minimal plans burning out in 3 min!)
-        sub_tier = m.get("subscription_tier", "standard")
-        if sub_tier == "premium":
-            sc += 18.0
-        elif sub_tier == "standard":
-            sc += 6.0
-        elif sub_tier == "minimal":
-            # Conserve minimal subscription pools by penalizing routine high-volume tasks,
-            # so a healthy standard/premium peer instance handles bulk work while preserving
-            # minimal headroom at full weight for high-value DEEP_RCA & cross-family verification
-            if slot in ("SCANNER", "MAPPER", "BUILDER"):
-                sc -= 45.0
-
-        prof = m["personalization"]
-        dom_l = str(domain or "").lower()
-        if dom_l:
-            if any(dom_l in d.lower() or d.lower() in dom_l for d in prof["preferred_domains"]):
-                sc += 28.0
-            if any(dom_l in d.lower() or d.lower() in dom_l for d in prof["avoid_domains"]):
-                sc -= 40.0
-
-        ch = channels_by_id.get(m["preferred_channel"])
-        if ch:
-            if ch["effective_status"] in ("cooldown", "down", "disabled"):
-                sc -= 120.0
-            elif ch["effective_status"] == "throttled":
-                sc -= 35.0
-            sc -= float(ch["cost_multiplier"]) * 12.0
-
-        t7 = m["telemetry_7d"]
-        if t7["runs"] >= 2 and t7["win_rate_pct"] is not None:
-            sc += ((t7["win_rate_pct"] - 70.0) / 30.0) * 20.0
-        if t7["http_429"] >= 3:
-            sc -= 20.0
-        sc -= 80.0 * avoid_counts.get(m["key"], 0)
-        sc -= min(30.0, 10.0 * t7.get("review_rejects", 0))  # Stage-2 reviewer REJECTs in the last 7 days
-        return sc
-
-    ranked = sorted(candidates, key=_score_candidate, reverse=True)
-    chosen = ranked[0]
+        auto = _auto_select()
+        if isinstance(auto, dict):
+            return auto
+        chosen, snoozed_skipped, skipped_uphill, all_snoozed_warning = auto
     prof = chosen["personalization"]
 
-    want_eff = prof["default_effort_override"] or (role_cfg.get("default_effort") if role_cfg else "medium") or "medium"
     allowed_effs = [e.lower() for e in chosen["allowed_efforts"]]
-    banned_effs = set(prof["banned_efforts"])
-    legal_effs = [e for e in allowed_effs if e not in banned_effs] or allowed_effs or ["medium"]
-    effort = nearest_legal_effort(want_eff, legal_effs)
+    if ud.get("effort"):  # user-chosen effort ignores per-model banned_efforts; only T3-legal values are enforced
+        effort = nearest_legal_effort(ud["effort"], allowed_effs or ["medium"])
+        user_override = user_override or {"bypassed": [], "warnings": []}
+        user_override["effort"] = effort
+        if effort != ud["effort"]:
+            user_override["warnings"].append(f"effort '{ud['effort']}' is not offered by '{chosen['key']}'; using '{effort}'.")
+    else:
+        want_eff = prof["default_effort_override"] or (role_cfg.get("default_effort") if role_cfg else "medium") or "medium"
+        banned_effs = set(prof["banned_efforts"])
+        legal_effs = [e for e in allowed_effs if e not in banned_effs] or allowed_effs or ["medium"]
+        effort = nearest_legal_effort(want_eff, legal_effs)
 
     ch_id = chosen["preferred_channel"]
     ch_obj = channels_by_id.get(ch_id)
@@ -2089,7 +2352,12 @@ def _plan_and_lock_task_impl(
     brief_lines.append("\n## Output Format\nReport concisely in 3 sections (`Completed / Unverified / Blocked`) with exact `path:line` and real exit codes.")
     assembled_brief = "\n".join(brief_lines)
 
-    use_worktree = bool(mode == "edit" and parallel)
+    if ud.get("isolation"):
+        use_worktree = ud["isolation"] == "worktree"
+        user_override = user_override or {"bypassed": [], "warnings": []}
+        user_override["isolation"] = ud["isolation"]
+    else:
+        use_worktree = bool(mode == "edit" and parallel)
     task_id = f"t3d-{now_dt.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
     goal_head = (goal.strip().splitlines() or ["task"])[0]
     delegate_args = build_delegate_task_args(
@@ -2134,6 +2402,9 @@ def _plan_and_lock_task_impl(
         "failed_models": chain["failed_models"],
         "resume_edit": chain["resume_edit"],
     }
+    if ud:
+        ticket["user_directive"] = ud
+        ticket["user_override"] = user_override
     tickets_dir = os.path.join(sdir, "tickets")
     atomic_write_text(os.path.join(tickets_dir, f"{task_id}.json"), json.dumps(ticket, indent=2) + "\n")
 
@@ -2167,6 +2438,7 @@ def _plan_and_lock_task_impl(
             "skipped_uphill_models": skipped_uphill,
             "all_snoozed_warning": all_snoozed_warning,
         },
+        **({"user_override": user_override} if user_override else {}),
         "delegate_task_args": delegate_args,
     }
 
@@ -2240,12 +2512,32 @@ def verify_locked_task(
             state_dir=sdir,
             now_dt=now_dt,
         )
+        ud_prev = ticket.get("user_directive") or {}
+        if ud_prev.get("model"):  # never silently swap a model the user named
+            ticket["outcome"] = "UNAVAILABLE_QUOTA"
+            save_ticket(sdir, ticket)
+            return {
+                "task_id": task_id,
+                "passed": False,
+                "quota_exhausted": True,
+                "quota_snoozed": True,
+                "stage1_status": "UNAVAILABLE_QUOTA",
+                "win_rate_penalized": False,
+                "snooze": snooze_entry,
+                "rerouted_plan": None,
+                "action": "ask_user",
+                "message": (
+                    f"User-pinned model '{ticket['instance_id']}:{ticket['model_id']}' hit its quota (reset {snooze_entry['reset_at']}). "
+                    "Ask the user to wait or name another model, then dispatch_plan with user_directive.model."
+                ),
+            }
         rerouted = plan_and_lock_task(
             goal=ticket["goal"],
             caller_model=ticket.get("caller_model") or "",
             mode=ticket["mode"],
             role=ticket["role"],
             domain=ticket["domain"],
+            user_directive={k: v for k, v in ud_prev.items() if k != "model"} or None,
             anchors=ticket.get("anchors") or [],
             allow_globs=ticket.get("allow_globs") or [],
             deny_globs=ticket.get("deny_globs") or [],

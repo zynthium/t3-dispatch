@@ -7,6 +7,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# Hermetic: never let dispatch_plan self-sync against the live T3 session this suite may run inside.
+export T3_DISPATCH_NO_SELF_SYNC=1
+
 PASS_SUITES=0
 banner() { echo ""; echo "==> [T3-DISPATCH V3.2 TEST SUITE] $*"; }
 pass()   { echo "  [PASS] $*"; }
@@ -912,5 +915,161 @@ PYEOF
 pass "escalation_plan chain (replan_role -> cancel_and_rca -> resume -> ask_user), failed-model avoidance & review verdict ledger verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
+# ---------------------------------------------------------------------------
+# Suite 10: User directive overrides, batch fan-out, advisory staleness & ACP self-sync
+# ---------------------------------------------------------------------------
+banner "Suite 10: user_directive precedence, batch dispatch_plan, settings-fingerprint staleness & ACP self-sync"
+S10="$TMP_ROOT/state10"
+cp -r "$H1/.config/t3-dispatch" "$S10"
+cp "$H1/.t3/userdata/settings.json" "$TMP_ROOT/settings10.json"
+REPO10="$TMP_ROOT/repo10"
+mkdir -p "$REPO10/src"
+git -C "$REPO10" init -q
+git -C "$REPO10" config user.email "t3@example.com"
+git -C "$REPO10" config user.name "T3"
+echo "export const a = 1;" > "$REPO10/src/a.ts"
+git -C "$REPO10" add . && git -C "$REPO10" commit -q -m init
+
+python3 - "$H1" "$S10" "$TMP_ROOT/settings10.json" "$REPO10" "$TMP_ROOT" <<'PYEOF'
+import json, os, subprocess, sys
+
+h1, s10, settings10, repo, tmp = sys.argv[1:6]
+env = dict(os.environ)
+env.update({
+    "HOME": h1,
+    "T3_DISPATCH_HOME": f"{h1}/.local/share/t3-dispatch",
+    "T3_DISPATCH_STATE_DIR": s10,
+    "T3_SETTINGS_PATH": settings10,
+})
+for k in ("BASH_ENV", "T3_ACP_MCP_NODE", "T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_AUTHORIZATION", "T3_ACP_MCP_ENTRYPOINT", "T3_ACP_MCP_CALL"):
+    env.pop(k, None)
+mcp_bin = f"{h1}/.local/bin/t3-dispatch-mcp"
+cli_bin = f"{h1}/.local/bin/t3-dispatch"
+
+def call(tname, targs, extra_env=None):
+    p = subprocess.Popen([mcp_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**env, **(extra_env or {})})
+    p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tname, "arguments": targs}}) + "\n").encode())
+    p.stdin.flush()
+    resp = json.loads(p.stdout.readline().decode())
+    p.stdin.close()
+    p.wait(timeout=10)
+    return json.loads(resp["result"]["content"][0]["text"])
+
+def ticket(tid):
+    with open(f"{s10}/tickets/{tid}.json") as f:
+        return json.load(f)
+
+T2, T3W, WEAK = "codex:gpt-6.1-sol", "codex:gpt-6.3-astra", "antigravity:gemini-4-hydrogen"
+
+# 1. User pins a stronger worker from a T2 orchestrator -> allowed, uphill gate bypass reported; effort honoured.
+up = call("dispatch_plan", {"caller_model": T2, "goal": "Rewrite compiler backend", "mode": "edit", "repo_path": repo,
+                            "user_directive": {"model": T3W, "effort": "xhigh", "reason": "user: use astra xhigh"}})
+assert up["delegation_blocked"] is False and up["selected"]["key"] == T3W, up
+assert "uphill_gate" in up["user_override"]["bypassed"], up["user_override"]
+assert up["selected"]["reasoning_effort"] == "xhigh" and up["delegate_task_args"]["target"]["options"] == {"reasoningEffort": "xhigh"}, up
+assert ticket(up["task_id"])["user_directive"]["model"] == T3W
+# Same request as a soft preferred_model is still blocked (orchestrator autonomy stays gated).
+soft = call("dispatch_plan", {"caller_model": T2, "goal": "Rewrite compiler backend", "mode": "edit", "preferred_model": T3W})
+assert soft["block_reason"] == "UPHILL_ORCHESTRATION_FORBIDDEN", soft
+
+# 2. Weak / unknown caller + unchecked worker + illegal effort -> all bypassed by an explicit pin.
+subprocess.check_call([cli_bin, "role", T3W, "--worker", "off"], env=env, stdout=subprocess.DEVNULL)
+weak = call("dispatch_plan", {"caller_model": WEAK, "goal": "Fix typo", "user_directive": {"model": T3W, "effort": "ultra-max"}})
+assert weak["delegation_blocked"] is False and weak["selected"]["key"] == T3W, weak
+assert {"orchestrator_gate", "worker_allowlist", "uphill_gate"} <= set(weak["user_override"]["bypassed"]), weak["user_override"]
+assert weak["user_override"]["warnings"], weak["user_override"]
+unk = call("dispatch_plan", {"caller_model": "", "goal": "Fix typo", "user_directive": {"model": T3W}})
+assert unk["delegation_blocked"] is False and "unknown_caller_gate" in unk["user_override"]["bypassed"], unk
+subprocess.check_call([cli_bin, "role", T3W, "--reset"], env=env, stdout=subprocess.DEVNULL)
+
+# 3. Unknown pinned model -> explicit block (no silent substitution).
+nope = call("dispatch_plan", {"caller_model": T3W, "goal": "x", "user_directive": {"model": "codex:does-not-exist"}})
+assert nope["delegation_blocked"] is True and nope["block_reason"] == "USER_MODEL_UNKNOWN", nope
+
+# 4. Isolation override on a single edit task.
+iso = call("dispatch_plan", {"caller_model": T3W, "goal": "Bump a", "allow_globs": ["src/a.ts"], "repo_path": repo,
+                             "user_directive": {"isolation": "worktree"}})
+assert iso["delegate_task_args"].get("isolation") == "worktree" and iso["user_override"]["isolation"] == "worktree", iso
+
+# 5. Retry chain keeps the pinned model.
+p1 = call("dispatch_plan", {"caller_model": T2, "goal": "Bump a", "role": "SCANNER", "allow_globs": ["src/a.ts"],
+                            "repo_path": repo, "user_directive": {"model": T3W}})
+with open(os.path.join(repo, "src/z.ts"), "w") as f:
+    f.write("export const z = 1;\n")
+v1 = call("dispatch_verify", {"task_id": p1["task_id"], "repo_path": repo})
+nxt = v1["escalation_plan"]["next_plan_args"]
+assert nxt["user_directive"]["model"] == T3W, nxt
+p2 = call("dispatch_plan", nxt)
+assert p2["selected"]["key"] == T3W and p2["attempt"] == 2, p2
+os.remove(os.path.join(repo, "src/z.ts"))
+
+# 6. Quota stop on a pinned model -> ask_user, never a silent reroute; snoozed pin still dispatchable with warning.
+q = call("dispatch_verify", {"task_id": p2["task_id"], "quota_exhausted": True, "reset_in": "5h", "snooze_scope": "model"})
+assert q["action"] == "ask_user" and q["rerouted_plan"] is None, q
+snz = call("dispatch_plan", {"caller_model": T3W, "goal": "Again", "user_directive": {"model": T3W}})
+assert snz["selected"]["key"] == T3W and "quota_snooze" in snz["user_override"]["bypassed"], snz
+call("dispatch_customize", {"action": "clear_snooze", "target": "all"})
+
+# 7. Batch fan-out: one call, N tickets, edit tasks default to worktrees, shared defaults + per-task overrides.
+b = call("dispatch_plan", {"caller_model": T3W, "repo_path": repo, "tasks": [
+    {"goal": "Edit a", "allow_globs": ["src/a.ts"]},
+    {"goal": "Edit b", "allow_globs": ["src/b.ts"], "user_directive": {"model": "antigravity:gemini-4-neon"}},
+    {"goal": "Explain a", "mode": "read_only"},
+]})
+assert b["batch"] is True and b["count"] == 3 and b["blocked"] == 0, b
+ids = {p["task_id"] for p in b["plans"]}
+assert len(ids) == 3 and all(os.path.isfile(f"{s10}/tickets/{i}.json") for i in ids)
+assert [p["delegate_task_args"].get("isolation") for p in b["plans"]] == ["worktree", "worktree", None], b["plans"]
+assert b["plans"][1]["selected"]["key"] == "antigravity:gemini-4-neon"
+assert "capabilities_stale" in b and "capabilities_stale" not in b["plans"][0], b
+bad = call("dispatch_plan", {"caller_model": T3W, "tasks": [{"mode": "read_only"}]})
+assert "error" in bad and "goal" in bad["error"], bad
+
+# 8. Staleness = settings fingerprint, advisory only (plan still locked, no re-plan needed); supersedes.
+fresh = call("dispatch_plan", {"caller_model": T3W, "goal": "Explain a", "mode": "read_only"})
+assert fresh["capabilities_stale"] is False and "capabilities_hint" not in fresh, fresh
+s = json.load(open(settings10))
+s["providerInstances"]["newprov"] = {"driver": "codex", "enabled": True}
+json.dump(s, open(settings10, "w"))
+st = call("dispatch_plan", {"caller_model": T3W, "goal": "Explain a", "mode": "read_only", "supersedes": fresh["task_id"]})
+assert st["capabilities_stale"] is True and st["capabilities_stale_reason"] == "settings_changed", st
+assert st["task_id"] and "do NOT re-plan" in st["capabilities_hint"], st
+assert st["superseded"] is True and ticket(fresh["task_id"])["outcome"] == "SUPERSEDED"
+
+sys.path.insert(0, f"{h1}/.local/share/t3-dispatch/lib")
+os.environ.update({k: env[k] for k in ("T3_DISPATCH_HOME", "T3_DISPATCH_STATE_DIR", "T3_SETTINGS_PATH")})
+import datetime
+import t3_dispatch_core as core
+later = core.utc_now() + datetime.timedelta(hours=core.CAPABILITIES_MAX_AGE_HOURS + 1)
+json.dump({**s, "providerInstances": {k: v for k, v in s["providerInstances"].items() if k != "newprov"}}, open(settings10, "w"))
+assert core.capabilities_status(s10, settings10)["stale"] is False
+assert core.capabilities_status(s10, settings10, now_dt=later)["reason"] == "expired"
+
+# 9. ACP self-sync: fake T3 `acp-mcp-call` returning an MCP envelope -> snapshot refreshed, no agent paste.
+os.remove(f"{s10}/cache/t3_capabilities.json")
+fake = os.path.join(tmp, "fake-t3")
+with open(fake, "w") as f:
+    f.write("#!/usr/bin/env python3\nimport json, sys\n"
+            "assert sys.argv[1:] == ['acp-mcp-call', 'orchestrator_capabilities', '{}'], sys.argv\n"
+            "print(json.dumps({'content': [], 'isError': False, 'structuredContent': {'providers': [\n"
+            " {'providerInstanceId': 'codex', 'driverKind': 'codex', 'canRunChildTask': True, 'constraints': [],\n"
+            "  'models': [{'id': 'gpt-6.3-astra', 'options': [{'id': 'reasoningEffort', 'values': ['low', 'medium', 'high', 'xhigh']}]}]}]}}))\n")
+os.chmod(fake, 0o755)
+acp = {"T3_DISPATCH_NO_SELF_SYNC": "", "T3_ACP_MCP_NODE": fake, "T3_ACP_MCP_ENDPOINT": "http://127.0.0.1:1/mcp", "T3_ACP_MCP_AUTHORIZATION": "Bearer test"}
+ss = call("dispatch_plan", {"caller_model": T3W, "goal": "Explain a", "mode": "read_only"}, extra_env=acp)
+assert ss["capabilities_source"] == "acp_self_sync" and ss["capabilities_stale"] is False, ss
+snap = json.load(open(f"{s10}/cache/t3_capabilities.json"))
+assert [m["id"] for m in snap["models"]] == ["gpt-6.3-astra"] and snap["settings_fingerprint"], snap
+os.remove(f"{s10}/cache/t3_capabilities.json")
+with open(fake, "w") as f:
+    f.write("#!/bin/sh\nexit 2\n")
+broken = call("dispatch_plan", {"caller_model": T3W, "goal": "Explain a", "mode": "read_only"}, extra_env=acp)
+assert broken["delegation_blocked"] is False and broken["capabilities_stale"] is True and broken["task_id"], broken
+noenv = call("dispatch_customize", {"action": "sync_capabilities"})
+assert noenv["synced"] == 0 and noenv["self_sync"] in ("disabled", "no_acp_env"), noenv
+PYEOF
+pass "user_directive precedence (uphill/caller/allowlist/snooze bypass, pinned retries, quota ask_user), batch plan, advisory staleness & ACP self-sync verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
 echo ""
-echo "ALL $PASS_SUITES/9 COMPREHENSIVE V3.2 E2E SUITES PASSED."
+echo "ALL $PASS_SUITES/10 COMPREHENSIVE V3.2 E2E SUITES PASSED."

@@ -24,7 +24,7 @@ DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 TOOLS_MANIFEST = [
     {
         "name": "dispatch_plan",
-        "description": "Top-level T3 orchestrator ONLY. Verifies caller_model is an approved orchestrator, blocks uphill write-delegation to stronger models, picks best non-snoozed worker from the can_delegate pool, injects personalized prompts, locks scope ticket, and returns delegate_task args (or delegation_blocked=true).",
+        "description": "Top-level T3 orchestrator ONLY. Verifies caller_model is an approved orchestrator, blocks uphill write-delegation to stronger models, picks best non-snoozed worker from the can_delegate pool, injects personalized prompts, locks scope ticket, and returns delegate_task args (or delegation_blocked=true). An explicit user instruction (user_directive) overrides every routing gate. Pass `tasks` to plan a parallel fan-out in ONE call. capabilities_stale is advisory: never re-plan just to sync.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -32,7 +32,7 @@ TOOLS_MANIFEST = [
                     "type": "string",
                     "description": "Active top-level orchestrator model ID or <instance>:<model> (e.g. 'codex:gpt-6.3-astra' or 'gemini-4-carbon'). Required for orchestrator eligibility & anti-uphill tier verification.",
                 },
-                "goal": {"type": "string", "description": "Task goal and acceptance criteria."},
+                "goal": {"type": "string", "description": "Task goal and acceptance criteria (required unless `tasks` is given)."},
                 "mode": {"type": "string", "enum": ["edit", "read_only"], "default": "edit"},
                 "role": {"type": "string", "enum": ["AUTO", "SCANNER", "MAPPER", "BUILDER", "DEEP_RCA", "VISUAL_DATA"], "default": "AUTO"},
                 "domain": {"type": "string", "description": "Domain tag (e.g. ts-frontend, sql-migration, rust-async)."},
@@ -41,12 +41,28 @@ TOOLS_MANIFEST = [
                 "deny_globs": {"type": "array", "items": {"type": "string"}},
                 "verify_cmds": {"type": "array", "items": {"type": "string"}},
                 "parallel": {"type": "boolean", "default": False},
-                "preferred_model": {"type": "string"},
+                "preferred_model": {"type": "string", "description": "Orchestrator's own soft preference; still subject to every gate. For a model the USER named, use user_directive.model."},
+                "user_directive": {
+                    "type": "object",
+                    "description": "ONLY what the user explicitly asked for in chat. model: pins the worker and bypasses caller/allowlist/uphill/snooze gates (kept on retries; quota stop asks the user instead of rerouting). effort: used as-is (nearest T3-legal value). isolation: worktree|shared.",
+                    "properties": {
+                        "model": {"type": "string", "description": "<instance>:<model> or bare model id."},
+                        "effort": {"type": "string"},
+                        "isolation": {"type": "string", "enum": ["worktree", "shared"]},
+                        "reason": {"type": "string", "description": "Short quote of the user's instruction."},
+                    },
+                },
+                "tasks": {
+                    "type": "array",
+                    "description": "Batch fan-out (<=20): each item takes the per-task fields (goal, mode, role, domain, anchors, allow_globs, deny_globs, verify_cmds, preferred_model, user_directive, parallel, repo_path); top-level fields are shared defaults. Edit batches with >1 edit task default to parallel worktrees.",
+                    "items": {"type": "object"},
+                },
+                "supersedes": {"type": "string", "description": "task_id of an undispatched plan this one replaces (e.g. delegate_task rejected the model); marks it SUPERSEDED."},
                 "repo_path": {"type": "string", "description": "Absolute repo path; locks base commit + pre-existing dirty files for dispatch_verify (default: server cwd)."},
                 "retry_of": {"type": "string", "description": "task_id of the failed attempt this plan retries (set automatically in escalation_plan.next_plan_args)."},
-                "sync_capabilities": {"description": "Raw orchestrator_capabilities output; send only when a previous dispatch_plan returned capabilities_stale=true."},
+                "sync_capabilities": {"description": "orchestrator_capabilities output (raw or MCP envelope). Send only when it is already in this thread's context AND a previous dispatch_plan returned capabilities_stale=true, or after delegate_task rejected a model."},
             },
-            "required": ["caller_model", "goal"],
+            "required": ["caller_model"],
         },
     },
     {
@@ -123,8 +139,15 @@ TOOLS_MANIFEST = [
 def _handle_customize(args):
     act = str(args.get("action") or "list_models")
     if act == "sync_capabilities":
-        snap = core.save_capabilities_snapshot(args.get("capabilities") or {})
-        return {"synced": len(snap["models"]), "synced_at": snap["synced_at"]}
+        payload = args.get("capabilities")
+        source = "caller"
+        if not payload:  # no payload: try T3's ACP fast path instead of making the agent paste it
+            payload, why = core.fetch_capabilities_via_acp()
+            if payload is None:
+                return {"synced": 0, "self_sync": why, "hint": "Pass orchestrator_capabilities output in `capabilities`."}
+            source = "acp_self_sync"
+        snap = core.save_capabilities_snapshot(payload)
+        return {"synced": len(snap["models"]), "synced_at": snap["synced_at"], "source": source}
 
     if act == "set_role_policy":
         res = core.set_model_role_policy(
@@ -241,25 +264,54 @@ def _handle_customize(args):
     raise ValueError(f"Unsupported customize action: {act}")
 
 
+def _plan_kwargs(args):
+    return dict(
+        goal=str(args.get("goal") or ""),
+        caller_model=str(args.get("caller_model") or ""),
+        mode=str(args.get("mode") or "edit"),
+        role=str(args.get("role") or "AUTO"),
+        domain=str(args.get("domain") or "general"),
+        anchors=args.get("anchors") or [],
+        allow_globs=args.get("allow_globs") or [],
+        deny_globs=args.get("deny_globs") or [],
+        verify_cmds=args.get("verify_cmds") or [],
+        parallel=bool(args.get("parallel", False)),
+        preferred_model=str(args.get("preferred_model") or ""),
+        repo_path=str(args.get("repo_path") or ""),
+        retry_of=str(args.get("retry_of") or ""),
+        user_directive=args.get("user_directive") or None,
+    )
+
+
+def _handle_plan(args):
+    tasks = args.get("tasks")
+    if tasks:
+        if not isinstance(tasks, list) or not all(isinstance(t, dict) for t in tasks):
+            raise ValueError("tasks must be a list of objects")
+        shared = {k: v for k, v in args.items() if k not in ("tasks", "sync_capabilities", "supersedes", "retry_of")}
+        edit_n = sum(1 for t in tasks if str(t.get("mode") or shared.get("mode") or "edit") == "edit")
+        kw_list = []
+        for t in tasks:
+            merged = {**shared, **t}
+            if not str(merged.get("goal") or "").strip():
+                raise ValueError("every batch task needs a goal")
+            if "parallel" not in t and "parallel" not in shared:
+                merged["parallel"] = edit_n > 1
+            kw_list.append(_plan_kwargs(merged))
+        return core.plan_batch(kw_list, sync_capabilities=args.get("sync_capabilities"))
+    if not str(args.get("goal") or "").strip():
+        raise ValueError("dispatch_plan needs `goal` (or `tasks` for a batch)")
+    return core.plan_and_lock_task(
+        sync_capabilities=args.get("sync_capabilities"),
+        supersedes=str(args.get("supersedes") or ""),
+        **_plan_kwargs(args),
+    )
+
+
 def dispatch_tool_call(name, arguments):
     args = arguments if isinstance(arguments, dict) else {}
     if name == "dispatch_plan":
-        return core.plan_and_lock_task(
-            goal=str(args.get("goal") or ""),
-            caller_model=str(args.get("caller_model") or ""),
-            mode=str(args.get("mode") or "edit"),
-            role=str(args.get("role") or "AUTO"),
-            domain=str(args.get("domain") or "general"),
-            anchors=args.get("anchors") or [],
-            allow_globs=args.get("allow_globs") or [],
-            deny_globs=args.get("deny_globs") or [],
-            verify_cmds=args.get("verify_cmds") or [],
-            parallel=bool(args.get("parallel", False)),
-            preferred_model=str(args.get("preferred_model") or ""),
-            sync_capabilities=args.get("sync_capabilities"),
-            repo_path=str(args.get("repo_path") or ""),
-            retry_of=str(args.get("retry_of") or ""),
-        )
+        return _handle_plan(args)
     if name == "dispatch_verify":
         return core.verify_locked_task(
             task_id=str(args["task_id"]),

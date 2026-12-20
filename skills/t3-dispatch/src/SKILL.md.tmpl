@@ -5,15 +5,16 @@ description: Use before any delegate_task or subagent fan-out in T3 Code (delega
 
 # T3 Dispatch Thin Trigger Skill (`{{COMPILED_AT}}`)
 
-Routing, role guardrails, custom-model discovery, Quota Snooze, personalized prompts and Stage-1 verification run inside **`t3-dispatch-mcp`**. **Do NOT read `~/.config/t3-dispatch/*` in chat.**
+Routing, guardrails, Quota Snooze, prompts and Stage-1 verification run inside **`t3-dispatch-mcp`**. **Do NOT read `~/.config/t3-dispatch/*` in chat.**
 
-1. **Direct vs delegate**: a fresh child thread costs ~75K–125K uncached tokens. Finish localized 2–3 turn edits yourself; delegate multi-file TDD, parallel scans, `>250K` mapping, deep RCA and cross-family verification.
-2. **`dispatch_plan` before every `delegate_task`**:
-   - Call `dispatch_plan(caller_model, goal, mode, domain, anchors, allow_globs, verify_cmds, parallel, repo_path)` with your exact active model ID and the absolute repo root. If it returns `capabilities_stale: true`, re-run it once with `orchestrator_capabilities` output in `sync_capabilities`.
-   - On `delegation_blocked: true` (weak orchestrator or uphill write), **do NOT call `delegate_task`**: do small edits in-thread or suggest switching the top-level chat to `recommended_orchestrators`. Otherwise pass `delegate_task_args` to `delegate_task` unchanged.
-   - Planned tasks always use async `delegate_task`, never external CLIs (`codex exec`, `claude -p`); native subagents only for unplanned read-only lookups. Don't change model/effort mid-thread.
+**Precedence**: explicit user instruction > scope lock + verify > config > defaults. Put only what the user asked (model, effort, worktree) in `user_directive`; it bypasses every routing gate. Never edit `delegate_task_args` by hand; user asks for native subagents win.
+
+1. **Direct vs delegate**: a child thread costs ~75K–125K tokens. Do 2–3 turn edits yourself; delegate multi-file TDD, parallel scans, `>250K` mapping, deep RCA, cross-family checks.
+2. **`dispatch_plan` per dispatch** (`caller_model` = your exact model ID, `goal`, `mode`, `domain`, `anchors`, `allow_globs`, `verify_cmds`, `repo_path`); fan-out: one call with `tasks:[…]`.
+   - `orchestrator_capabilities`: at most once per thread, never re-plan for it. Pass it as `sync_capabilities` only if already in context and a plan said `capabilities_stale`, or `delegate_task` rejected the model (`supersedes=<task_id>`).
+   - `delegation_blocked`: no `delegate_task`; edit in-thread or suggest `recommended_orchestrators`. Else pass `delegate_task_args` unchanged; async only, no external CLIs.
 3. **Verify, review, escalate**:
-   - Quota/usage-limit stop: `dispatch_verify(task_id, quota_exhausted=true, reset_in="5h")` (0% win-rate penalty), then dispatch `rerouted_plan.delegate_task_args`.
-   - Otherwise `dispatch_verify(task_id, repo_path)` (CLI fallback: `"{{VERIFY_SCRIPT_PATH}}"`). On `passed: false` follow `escalation_plan`: pass `next_plan_args` to `dispatch_plan`; `ask_user` means stop. After an RCA, use `resume_plan_args`.
-   - On `needs_alt_review: true`, run `alt_review_delegate_task_args`, then record `dispatch_verify(task_id, review_verdict="approve"|"reject", review_notes)`; a reject also returns `escalation_plan`. Prune parallel worktrees post-merge.
-4. **Customization**: `dispatch_customize` (`list_models | set_role_policy | set_global_policy | snooze_quota | clear_snooze | set_subscription | set_prompt | set_channel | weekly_digest`) or `t3-dispatch ui`. Never mutate `~/.t3/userdata/settings.json`. Save pricing/community notes for the weekly audit to `~/.config/t3-dispatch/inbox/YYYY-MM-DD-<topic>.md` (`[URGENT]` on line 1 if urgent).
+   - Quota stop: `dispatch_verify(task_id, quota_exhausted=true, reset_in="5h")`, then `rerouted_plan.delegate_task_args`; `action: ask_user` means stop.
+   - Else `dispatch_verify(task_id, repo_path)` (CLI: `"{{VERIFY_SCRIPT_PATH}}"`). `passed: false`: `escalation_plan.next_plan_args` → `dispatch_plan`; `ask_user` = stop; after RCA use `resume_plan_args`.
+   - `needs_alt_review`: run `alt_review_delegate_task_args`, then `dispatch_verify(task_id, review_verdict, review_notes)`. Prune worktrees post-merge.
+4. **Customize**: `dispatch_customize` (`list_models | set_role_policy | set_global_policy | snooze_quota | clear_snooze | set_subscription | set_prompt | set_channel | sync_capabilities | weekly_digest`) or `t3-dispatch ui`. Never mutate `~/.t3/userdata/settings.json`. Audit notes: `~/.config/t3-dispatch/inbox/YYYY-MM-DD-<topic>.md` (`[URGENT]` line 1 if urgent).
