@@ -24,13 +24,22 @@ warn() { echo "[WARN] $*"; WARN=$((WARN + 1)); }
 fail() { echo "[FAIL] $*"; FAIL=$((FAIL + 1)); }
 
 ENABLE_AGENTS=1
+ENABLE_CODEX=1
+ENABLE_OPENCODE=1
 ENABLE_GEMINI=1
 ENABLE_CLAUDE=1
+CODEX_EXPLICIT=0
+OPENCODE_EXPLICIT=0
+GEMINI_EXPLICIT=0
 CLAUDE_EXPLICIT=0
+INJECT_GLOBAL_RULES=1
 if [[ -f "$STATE_DIR/.install-meta.env" ]]; then
   # shellcheck disable=SC1090
   source "$STATE_DIR/.install-meta.env"
 fi
+OPENCODE_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+CLAUDE_HOME_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 
 echo "==> t3-dispatch doctor (Thin Skill + stdio MCP + Local UI)"
 echo "    Runtime dir : $RUNTIME_DIR"
@@ -83,7 +92,7 @@ if [[ -f "$SKILL_MD" ]]; then
 fi
 
 # 4. Shadow duplicate & legacy 'agent-dispatch' collision check
-for scan_root in "$HOME/.agents/skills" "$HOME/.gemini/config/skills" "$HOME/.claude/skills"; do
+for scan_root in "$HOME/.agents/skills" "$HOME/.gemini/config/skills" "$CLAUDE_HOME_DIR/skills" "$OPENCODE_HOME/skills"; do
   [[ -d "$scan_root" ]] || continue
   dup_count=0
   for candidate in "$scan_root"/*/SKILL.md; do
@@ -148,7 +157,31 @@ verify_provider_exposure() {
   fi
 }
 
+verify_provider_rule_block() {
+  local label="$1"
+  local rule_path="$2"
+  local prov_home="$3"
+  local enabled="$4"
+  local explicit="${5:-0}"
+  [[ "$INJECT_GLOBAL_RULES" -eq 1 ]] || return 0
+  if [[ "$enabled" -eq 0 ]]; then
+    if [[ -f "$rule_path" ]] && grep -q '<!-- T3_DISPATCH_START -->' "$rule_path" 2>/dev/null; then
+      fail "$label excluded from orchestrators but rule block still present in: $rule_path"
+    elif [[ -d "$prov_home" || -f "$rule_path" ]]; then
+      ok "$label global rule isolated ($rule_path)"
+    fi
+    return 0
+  fi
+  if [[ -f "$rule_path" ]] && grep -q '<!-- T3_DISPATCH_START -->' "$rule_path" 2>/dev/null; then
+    ok "$label global routing rule active: $rule_path"
+  elif [[ -d "$prov_home" || "$explicit" -eq 1 ]]; then
+    warn "$label global routing rule missing in $rule_path (re-run install.sh or t3-dispatch policy --sync-links)"
+  fi
+}
+
 EFF_AGENTS="$ENABLE_AGENTS"
+EFF_CODEX="${ENABLE_CODEX:-$ENABLE_AGENTS}"
+EFF_OPENCODE="${ENABLE_OPENCODE:-$ENABLE_AGENTS}"
 EFF_GEMINI="$ENABLE_GEMINI"
 EFF_CLAUDE="$ENABLE_CLAUDE"
 if [[ -s "$STATE_DIR/role-policy.json" ]]; then
@@ -161,21 +194,27 @@ if not rp["global"].get("auto_sync_provider_symlinks", True):
     sys.exit(1)
 reg = core.build_registered_models_catalog(state_dir=sys.argv[2], runtime_dir=sys.argv[3], t3_settings_path=os.environ.get("T3_SETTINGS_PATH"))
 provs = {m["t3_provider"] for m in reg["models"] if m["enabled"] and m["can_orchestrate"]}
-print(f"{1 if (provs & {'codex', 'opencode'}) else 0}|{1 if 'antigravity' in provs else 0}|{1 if 'claude' in provs else 0}")
+print(f"{1 if (provs & {'codex', 'opencode'}) else 0}|{1 if 'antigravity' in provs else 0}|{1 if 'claude' in provs else 0}|{1 if 'codex' in provs else 0}|{1 if 'opencode' in provs else 0}")
 INNERPY
   2>/dev/null)"; then
-    EFF_AGENTS="${dyn_flags%%|*}"
-    rest_flags="${dyn_flags#*|}"
-    EFF_GEMINI="${rest_flags%%|*}"
-    EFF_CLAUDE="${rest_flags#*|}"
+    IFS='|' read -r EFF_AGENTS EFF_GEMINI EFF_CLAUDE EFF_CODEX EFF_OPENCODE <<< "$dyn_flags"
   fi
 fi
 
 verify_provider_exposure "T3 Codex/OpenCode (~/.agents)" "$HOME/.agents/skills/t3-dispatch" "$EFF_AGENTS" 0
 verify_provider_exposure "T3 Antigravity (~/.gemini)" "$HOME/.gemini/config/skills/t3-dispatch" "$EFF_GEMINI" 0
+opencode_opt=1
+[[ "$OPENCODE_EXPLICIT" -eq 1 || ( "$EFF_OPENCODE" -eq 1 && "${ENABLE_OPENCODE:-0}" -eq 0 && -d "$OPENCODE_HOME" ) ]] && opencode_opt=0
+[[ -d "$OPENCODE_HOME" || -L "$OPENCODE_HOME/skills/t3-dispatch" || "$OPENCODE_EXPLICIT" -eq 1 ]] && \
+  verify_provider_exposure "T3 OpenCode (~/.config/opencode)" "$OPENCODE_HOME/skills/t3-dispatch" "$EFF_OPENCODE" "$opencode_opt"
 claude_opt=1
 [[ "$CLAUDE_EXPLICIT" -eq 1 || ( "$EFF_CLAUDE" -eq 1 && "$ENABLE_CLAUDE" -eq 0 ) ]] && claude_opt=0
-verify_provider_exposure "T3 Claude (~/.claude)" "$HOME/.claude/skills/t3-dispatch" "$EFF_CLAUDE" "$claude_opt"
+verify_provider_exposure "T3 Claude (~/.claude)" "$CLAUDE_HOME_DIR/skills/t3-dispatch" "$EFF_CLAUDE" "$claude_opt"
+
+verify_provider_rule_block "T3 Antigravity" "$HOME/.gemini/GEMINI.md" "$HOME/.gemini" "$EFF_GEMINI" "$GEMINI_EXPLICIT"
+verify_provider_rule_block "T3 Codex" "$CODEX_HOME_DIR/AGENTS.md" "$CODEX_HOME_DIR" "$EFF_CODEX" "$CODEX_EXPLICIT"
+verify_provider_rule_block "T3 OpenCode" "$OPENCODE_HOME/AGENTS.md" "$OPENCODE_HOME" "$EFF_OPENCODE" "$OPENCODE_EXPLICIT"
+verify_provider_rule_block "T3 Claude" "$CLAUDE_HOME_DIR/CLAUDE.md" "$CLAUDE_HOME_DIR" "$EFF_CLAUDE" "$CLAUDE_EXPLICIT"
 
 # 7. T3 Code Read-Only Workbench Checks (~/.t3/userdata/settings.json, agy, orphan worktrees)
 T3_SETTINGS="${T3_SETTINGS_PATH:-$HOME/.t3/userdata/settings.json}"

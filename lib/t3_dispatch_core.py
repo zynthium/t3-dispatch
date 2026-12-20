@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -150,13 +151,21 @@ def toml_quote(val):
 
 
 def atomic_write_text(path, content):
-    parent = os.path.dirname(os.path.abspath(path))
+    abs_p = os.path.abspath(path)
+    parent = os.path.dirname(abs_p)
     os.makedirs(parent, exist_ok=True)
+    prev_mode = None
+    if os.path.exists(abs_p) and not os.path.islink(abs_p):
+        try:
+            prev_mode = stat.S_IMODE(os.stat(abs_p).st_mode)
+        except OSError:
+            prev_mode = None
     fd, tmp_p = tempfile.mkstemp(prefix=".t3d-", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
-        os.replace(tmp_p, path)
+        os.chmod(tmp_p, prev_mode if prev_mode is not None else 0o644)
+        os.replace(tmp_p, abs_p)
     finally:
         if os.path.exists(tmp_p):
             os.unlink(tmp_p)
@@ -601,11 +610,121 @@ def resolve_role_policy_for_model(policy_models, key, model_id, defaults):
     return eff
 
 
+RULE_BLOCK_START = "<!-- T3_DISPATCH_START -->"
+RULE_BLOCK_END = "<!-- T3_DISPATCH_END -->"
+_RULE_BLOCK_RE = re.compile(re.escape(RULE_BLOCK_START) + r"[\s\S]*?" + re.escape(RULE_BLOCK_END))
+
+
+def build_global_rule_block(provider=""):
+    oc_note = (
+        " (in OpenCode, MCP tools are prefixed as `t3-dispatch_dispatch_plan` / `t3-dispatch_dispatch_verify`)"
+        if provider == "opencode"
+        else ""
+    )
+    return (
+        f"{RULE_BLOCK_START}\n"
+        "## T3 Dispatch Pre-Flight Triage (Top-Level T3 Orchestrator Only)\n"
+        "When T3 `delegate_task` is available and you are the top-level thread (NEVER inside a delegated subagent/worker): "
+        "triage BEFORE your first search/edit or subagent call. Unless the user asked for in-thread work or a native subagent, "
+        f"load `t3-dispatch` (`dispatch_plan` -> `delegate_task` -> `dispatch_verify`){oc_note} instead of in-thread grinding "
+        "or raw native subagents (`invoke_subagent`/`spawn_agent`/`Agent`/`Task`) when ANY trigger holds:\n"
+        "- **Delegate**: (1) `SCANNER`: >=3 web/doc searches/fetches, repo-wide scans, or >=3-file mechanical edits; "
+        "(2) `MAPPER`: unfamiliar multi-module/architecture/PDF/spec mapping; "
+        "(3) `BUILDER`: >=3-file or cross-layer builds/refactors, TDD loops, or >=2 parallel tasks (`tasks:[...]`); "
+        "(4) `DEEP_RCA`: hard/flaky/race/perf bugs, security/arch audits, or **mid-flight escalation** if an in-thread fix fails or exceeds 3 rounds; "
+        "(5) `VISUAL_DATA`: UI/screenshot/GUI checks or CSV/plot scripts; "
+        "(6) **Reviews & Skill Subagents**: PR/branch/diff reviews, or ANY subagent/background-agent requested by another skill (`code-review`, `research`, etc.).\n"
+        "- **Stay In-Thread**: Q&A, planning/grilling, 1-2 quick lookups, or localized 1-2 file edits (<=3 rounds) with known anchors.\n"
+        f"{RULE_BLOCK_END}"
+    )
+
+
+def provider_global_rule_targets(home_dir=None):
+    """Canonical global rule files across Antigravity, Codex, OpenCode, and Claude Code."""
+    hdir = home_dir or os.path.expanduser("~")
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(hdir, ".config")
+    codex_home = os.environ.get("CODEX_HOME") or os.path.join(hdir, ".codex")
+    claude_home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(hdir, ".claude")
+    gemini_home = os.path.join(hdir, ".gemini")
+    opencode_home = os.path.join(xdg_cfg, "opencode")
+    return [
+        ("antigravity", gemini_home, os.path.join(gemini_home, "GEMINI.md")),
+        ("codex", codex_home, os.path.join(codex_home, "AGENTS.md")),
+        ("opencode", opencode_home, os.path.join(opencode_home, "AGENTS.md")),
+        ("claude", claude_home, os.path.join(claude_home, "CLAUDE.md")),
+    ]
+
+
+def upsert_managed_rule_block(file_path, provider="", dry_run=False):
+    write_p = os.path.realpath(file_path) if (os.path.islink(file_path) and os.path.exists(file_path)) else file_path
+    txt = ""
+    if os.path.isfile(write_p):
+        with open(write_p, "r", encoding="utf-8") as f:
+            txt = f.read()
+    block = build_global_rule_block(provider)
+    if _RULE_BLOCK_RE.search(txt):
+        new_txt = _RULE_BLOCK_RE.sub(lambda _m: block, txt, count=1)
+    else:
+        stripped = txt.rstrip()
+        new_txt = f"{stripped}\n\n{block}\n" if stripped else f"{block}\n"
+    if new_txt == txt:
+        return {"changed": False, "present": True, "path": file_path}
+    if not dry_run:
+        atomic_write_text(write_p, new_txt)
+    return {"changed": True, "present": True, "path": file_path}
+
+
+def remove_managed_rule_block(file_path, dry_run=False):
+    if not os.path.exists(file_path):
+        return {"changed": False, "removed_file": False, "path": file_path}
+    is_sym = os.path.islink(file_path)
+    write_p = os.path.realpath(file_path) if is_sym else file_path
+    if not os.path.isfile(write_p):
+        return {"changed": False, "removed_file": False, "path": file_path}
+    with open(write_p, "r", encoding="utf-8") as f:
+        txt = f.read()
+    if RULE_BLOCK_START not in txt:
+        return {"changed": False, "removed_file": False, "path": file_path}
+    cleaned = re.sub(r"\n{3,}", "\n\n", _RULE_BLOCK_RE.sub("", txt)).strip()
+    if not cleaned:
+        if not dry_run:
+            if is_sym:
+                atomic_write_text(write_p, "")
+            else:
+                os.unlink(write_p)
+        return {"changed": True, "removed_file": not is_sym, "path": file_path}
+    if not dry_run:
+        atomic_write_text(write_p, cleaned + "\n")
+    return {"changed": True, "removed_file": False, "path": file_path}
+
+
+def sync_provider_global_rules(enabled_providers, explicit_providers=None, inject_enabled=True, home_dir=None, dry_run=False):
+    """Injects or strips the managed T3 Dispatch routing block across multi-agent global rule files."""
+    enabled_set = set(enabled_providers or ())
+    explicit_set = set(explicit_providers or ())
+    injected = []
+    removed = []
+    for prov, prov_home, rule_file in provider_global_rule_targets(home_dir):
+        should_write = (
+            bool(inject_enabled)
+            and (prov in enabled_set)
+            and ((prov in explicit_set) or os.path.isdir(prov_home) or os.path.isfile(rule_file))
+        )
+        if should_write:
+            upsert_managed_rule_block(rule_file, provider=prov, dry_run=dry_run)
+            injected.append(prov)
+        else:
+            r = remove_managed_rule_block(rule_file, dry_run=dry_run)
+            if r["changed"]:
+                removed.append(prov)
+    return {"injected": injected, "removed": removed}
+
+
 def sync_provider_skill_symlinks(state_dir=None, runtime_dir=None, t3_settings_path=None):
-    """Synchronizes provider-level thin SKILL.md symlinks (~/.gemini, ~/.agents, ~/.claude)
-    with the currently checked `can_orchestrate` models. When a provider has 0 enabled
-    orchestrator candidates, its SKILL.md symlink is cleanly removed so weak/worker-only
-    providers pay zero skill-token overhead.
+    """Synchronizes provider-level thin SKILL.md symlinks (~/.gemini, ~/.agents, ~/.config/opencode, ~/.claude)
+    and managed global rule blocks (GEMINI.md / AGENTS.md / CLAUDE.md) with the currently checked
+    `can_orchestrate` models. When a provider has 0 enabled orchestrator candidates, both its skill
+    symlink and its global rule block are cleanly removed so worker-only providers pay zero overhead.
     """
     sdir = state_dir or get_state_dir()
     meta = _read_install_meta(sdir)
@@ -624,13 +743,21 @@ def sync_provider_skill_symlinks(state_dir=None, runtime_dir=None, t3_settings_p
     }
 
     home_dir = os.path.expanduser("~")
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home_dir, ".config")
+    opencode_home = os.path.join(xdg_cfg, "opencode")
+    claude_home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home_dir, ".claude")
     audit_rdir = rdir + "-audit"
     has_audit = os.path.isdir(audit_rdir)
+    opencode_present = os.path.isdir(opencode_home) or meta.get("OPENCODE_EXPLICIT") == "1"
+    claude_present = os.path.isdir(claude_home) or meta.get("CLAUDE_EXPLICIT") == "1"
+
     targets = [
         ("antigravity" in orch_provs, os.path.join(home_dir, ".gemini", "config", "skills"), "gemini"),
         (bool(orch_provs & {"codex", "opencode"}), os.path.join(home_dir, ".agents", "skills"), "agents"),
-        ("claude" in orch_provs, os.path.join(home_dir, ".claude", "skills"), "claude"),
+        ("claude" in orch_provs, os.path.join(claude_home, "skills"), "claude"),
     ]
+    if opencode_present or os.path.islink(os.path.join(opencode_home, "skills", "t3-dispatch")):
+        targets.append((("opencode" in orch_provs) and opencode_present, os.path.join(opencode_home, "skills"), "opencode"))
 
     def _sync_one_link(src_dir, dst_path, enable_flag):
         if enable_flag:
@@ -662,12 +789,26 @@ def sync_provider_skill_symlinks(state_dir=None, runtime_dir=None, t3_settings_p
         elif (not should_enable) and changed_or_present:
             unlinked.append(label)
 
+    explicit_provs = set(orch_provs & {"antigravity", "codex", "claude"})
+    if opencode_present and "opencode" in orch_provs:
+        explicit_provs.add("opencode")
+    for p, mkey in (("antigravity", "GEMINI_EXPLICIT"), ("codex", "CODEX_EXPLICIT"), ("opencode", "OPENCODE_EXPLICIT"), ("claude", "CLAUDE_EXPLICIT")):
+        if meta.get(mkey) == "1":
+            explicit_provs.add(p)
+    rule_res = sync_provider_global_rules(
+        enabled_providers=orch_provs,
+        explicit_providers=explicit_provs,
+        inject_enabled=(meta.get("INJECT_GLOBAL_RULES", "1") != "0"),
+        home_dir=home_dir,
+    )
 
     return {
         "synced": True,
         "active_orchestrator_providers": sorted(orch_provs),
         "linked": linked,
         "unlinked": unlinked,
+        "rules_injected": rule_res["injected"],
+        "rules_removed": rule_res["removed"],
     }
 
 
@@ -1818,20 +1959,33 @@ def _evaluate_channels(channels_list, ch_telemetry, now_dt):
 def infer_role_slot(goal, mode="edit", domain="", anchors=None):
     txt = f"{goal} {domain}".lower()
     is_visual_cu = (
-        any(k in txt for k in ("screenshot", "ui check", "visual", "computer use", "computer-use", "desktop"))
+        any(k in txt for k in (
+            "screenshot", "ui check", "visual", "computer use", "computer-use", "desktop",
+            "截图", "视觉", "界面检查", "桌面", "计算机使用",
+        ))
         or bool(re.search(r"\bgui\b", txt))
     )
+    is_data = any(k in txt for k in ("csv", "dataset", "plot", "数据分析", "图表", "绘图"))
     if mode == "read_only":
-        if any(k in txt for k in ("rca", "root cause", "race", "deadlock", "security", "audit", "architecture")):
+        if any(k in txt for k in (
+            "rca", "root cause", "race", "deadlock", "security", "audit", "architecture",
+            "flaky", "memory leak", "regression", "diagnose",
+            "根因", "死锁", "竞态", "内存泄漏", "偶发", "安全审计", "架构审计", "性能退化",
+        )):
             return "DEEP_RCA"
-        if any(k in txt for k in ("map", "250k", "entire repo", "pdf", "overview")) or re.search(r"\bspecs?\b", txt):
+        if any(k in txt for k in (
+            "map", "250k", "entire repo", "pdf", "overview", "data flow", "call graph", "onboarding",
+            "全仓", "全景", "代码库梳理", "架构梳理", "模块关系", "数据流", "规格文档",
+        )) or re.search(r"\bspecs?\b", txt):
             return "MAPPER"
-        if is_visual_cu:
+        if is_visual_cu or is_data:
             return "VISUAL_DATA"
         return "SCANNER"
-    if is_visual_cu or any(k in txt for k in ("csv", "dataset", "plot")):
+    if is_visual_cu or is_data:
         return "VISUAL_DATA"
-    if any(k in txt for k in ("format", "typo", "rename", "boilerplate")) and len(anchors or []) <= 2:
+    if any(k in txt for k in ("codemod", "批量重命名", "批量格式化")):
+        return "SCANNER"
+    if any(k in txt for k in ("format", "typo", "rename", "boilerplate", "格式化", "错别字", "重命名", "样板代码")) and len(anchors or []) <= 2:
         return "SCANNER"
     return "BUILDER"
 
@@ -2873,16 +3027,16 @@ def _plan_and_lock_task_impl(
         brief_lines.append("- Ambiguity stop: never guess missing cross-module contracts or ambiguous requirements; stop immediately as `Blocked` with exact `path:line` questions.")
     else:
         brief_lines.append("\n## Read-Only Discipline")
-        brief_lines.append("- Modify ZERO tracked/repo files (`git status --porcelain` must stay empty). Cap exploration at `<= 10` tool rounds; abort if 2 consecutive rounds add no new `path:line` evidence.")
+        brief_lines.append("- Modify ZERO tracked/repo files (`git status --porcelain` must stay empty). Cap exploration at `<= 10` tool rounds; abort if 2 consecutive rounds add no new `path:line` or primary-source URL evidence.")
         if artifact_path:
-            brief_lines.append(f"- Artifact handoff: write full findings with exact `path:line` evidence to `{artifact_path}` (inside `.git/`, keeps worktree clean), and return ONLY a concise `<= 10`-line executive summary in chat.")
+            brief_lines.append(f"- Artifact handoff: write full findings with exact `path:line` or source URL evidence to `{artifact_path}` (inside `.git/`, keeps worktree clean), and return ONLY a concise `<= 10`-line executive summary in chat.")
 
     if custom_rules:
         brief_lines.append(f"\n## Personalized Model Guardrails (`{chosen['key']}`)")
         for idx, rtxt in enumerate(custom_rules[:4], 1):
             brief_lines.append(f"{idx}. {rtxt}")
 
-    brief_lines.append("\n## Output Format\nReport concisely in 3 sections (`Completed / Unverified / Blocked`) with exact `path:line` and real exit codes.")
+    brief_lines.append("\n## Output Format\nReport concisely in 3 sections (`Completed / Unverified / Blocked`) with exact `path:line` (or source URLs) and real exit codes.")
     assembled_brief = "\n".join(brief_lines)
 
     if ud.get("isolation"):

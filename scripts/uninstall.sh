@@ -87,11 +87,14 @@ main() {
   fi
 
   # 2. Provider skill symlinks: remove only links that point at our runtime dirs
+  local opencode_home="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+  local claude_home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
   local link target
   for link in \
     "$HOME/.agents/skills/t3-dispatch" "$HOME/.agents/skills/t3-dispatch-audit" \
+    "$opencode_home/skills/t3-dispatch" "$opencode_home/skills/t3-dispatch-audit" \
     "$HOME/.gemini/config/skills/t3-dispatch" "$HOME/.gemini/config/skills/t3-dispatch-audit" \
-    "$HOME/.claude/skills/t3-dispatch" "$HOME/.claude/skills/t3-dispatch-audit"; do
+    "$claude_home/skills/t3-dispatch" "$claude_home/skills/t3-dispatch-audit"; do
     if [[ -L "$link" ]]; then
       target="$(readlink "$link")"
       if [[ "$target" == "$RUNTIME_DIR" || "$target" == "$AUDIT_RUNTIME_DIR" ]]; then
@@ -104,6 +107,54 @@ main() {
       echo "Skipping $link (not a symlink; not created by install.sh)"
     fi
   done
+
+  # 2b. Strip managed <!-- T3_DISPATCH_START --> ... <!-- T3_DISPATCH_END --> blocks from global rule files
+  python3 - "$DRY_RUN" <<'PYEOF'
+import os, re, stat, sys, tempfile
+
+dry_run = sys.argv[1] == "1"
+hdir = os.path.expanduser("~")
+xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(hdir, ".config")
+codex_home = os.environ.get("CODEX_HOME") or os.path.join(hdir, ".codex")
+claude_home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(hdir, ".claude")
+pat = re.compile(r"<!-- T3_DISPATCH_START -->[\s\S]*?<!-- T3_DISPATCH_END -->")
+
+for rpath in (
+    os.path.join(hdir, ".gemini", "GEMINI.md"),
+    os.path.join(codex_home, "AGENTS.md"),
+    os.path.join(xdg_cfg, "opencode", "AGENTS.md"),
+    os.path.join(claude_home, "CLAUDE.md"),
+):
+    if not os.path.exists(rpath):
+        continue
+    is_sym = os.path.islink(rpath)
+    wp = os.path.realpath(rpath) if is_sym else rpath
+    if not os.path.isfile(wp):
+        continue
+    txt = open(wp, "r", encoding="utf-8").read()
+    if "<!-- T3_DISPATCH_START -->" not in txt:
+        continue
+    cleaned = re.sub(r"\n{3,}", "\n\n", pat.sub("", txt)).strip()
+    if dry_run:
+        act = "remove empty rule file" if (not cleaned and not is_sym) else "strip T3_DISPATCH block from"
+        print(f"[dry-run] {act} {rpath}")
+        continue
+    if not cleaned and not is_sym:
+        print(f"Removing managed-only rule file: {rpath}")
+        os.unlink(wp)
+    else:
+        print(f"Stripping T3_DISPATCH rule block from: {rpath}")
+        prev_mode = stat.S_IMODE(os.stat(wp).st_mode)
+        fd, tmp_p = tempfile.mkstemp(prefix=".t3d-", dir=os.path.dirname(os.path.abspath(wp)))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write((cleaned + "\n") if cleaned else "")
+            os.chmod(tmp_p, prev_mode)
+            os.replace(tmp_p, wp)
+        finally:
+            if os.path.exists(tmp_p):
+                os.unlink(tmp_p)
+PYEOF
 
   # 3. CLI / MCP executables
   local bf

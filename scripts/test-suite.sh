@@ -9,6 +9,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Hermetic: never let dispatch_plan self-sync against the live T3 session this suite may run inside.
 export T3_DISPATCH_NO_SELF_SYNC=1
+unset XDG_CONFIG_HOME CODEX_HOME CLAUDE_CONFIG_DIR
 
 PASS_SUITES=0
 banner() { echo ""; echo "==> [T3-DISPATCH V3.2 TEST SUITE] $*"; }
@@ -90,6 +91,9 @@ HOME="$H1" T3_DISPATCH_HOME="$H1/.local/share/t3-dispatch" \
 [[ -x "$H1/.local/bin/t3-dispatch" && -x "$H1/.local/bin/t3-dispatch-mcp" ]] || die "CLI/MCP symlinks missing in ~/.local/bin"
 [[ -L "$H1/.gemini/config/skills/t3-dispatch" && -L "$H1/.agents/skills/t3-dispatch" ]] || die "Expected gemini & codex skill symlinks"
 [[ ! -e "$H1/.claude/skills/t3-dispatch" ]] || die "Claude should be physically isolated!"
+grep -q "<!-- T3_DISPATCH_START -->" "$H1/.gemini/GEMINI.md" || die "Missing managed rule block in GEMINI.md"
+grep -q "<!-- T3_DISPATCH_START -->" "$H1/.codex/AGENTS.md" || die "Missing managed rule block in codex AGENTS.md"
+[[ ! -e "$H1/.claude/CLAUDE.md" && ! -e "$H1/.config/opencode/AGENTS.md" ]] || die "Isolated providers must not get rule files"
 
 skill_bytes="$(wc -c < "$H1/.local/share/t3-dispatch/SKILL.md" | tr -d ' ')"
 [[ "$skill_bytes" -lt 3000 ]] || die "Expected ultra-thin SKILL.md (<3000 bytes), got $skill_bytes"
@@ -1261,11 +1265,32 @@ done
 [[ -d "$H11/.local/src/t3-dispatch/.git" ]] || die "uninstall must not touch the source checkout"
 rm -f "$H11/.agents/skills/t3-dispatch"
 
-# Reinstall reuses the kept selection; --purge backs up then wipes state.
+# Reinstall with multi-agent user rules (gemini, codex 0600, opencode, claude) -> verify preservation, OpenCode prefix & clean --purge strip.
+mkdir -p "$H11/.codex" "$H11/.config/opencode" "$H11/.claude"
+printf '<!-- CODEGRAPH_START -->\nuser codex rule\n<!-- CODEGRAPH_END -->\n' > "$H11/.codex/AGENTS.md"
+chmod 600 "$H11/.codex/AGENTS.md"
+printf '# user opencode header\n' > "$H11/.config/opencode/AGENTS.md"
+env11 "$H11/.local/src/t3-dispatch/scripts/install.sh" --orchestrator-providers gemini,codex,opencode >/dev/null
+[[ -L "$H11/.gemini/config/skills/t3-dispatch" && -L "$H11/.agents/skills/t3-dispatch" && -L "$H11/.config/opencode/skills/t3-dispatch" ]] \
+  || die "multi-agent skill links missing (gemini/agents/opencode)"
+grep -q "<!-- T3_DISPATCH_START -->" "$H11/.gemini/GEMINI.md" || die "gemini rule missing"
+grep -q "user codex rule" "$H11/.codex/AGENTS.md" && grep -q "<!-- T3_DISPATCH_START -->" "$H11/.codex/AGENTS.md" \
+  || die "codex AGENTS.md user content or managed block missing"
+[[ "$(stat -c '%a' "$H11/.codex/AGENTS.md")" == "600" ]] || die "codex AGENTS.md 0600 permissions not preserved"
+grep -q "t3-dispatch_dispatch_plan" "$H11/.config/opencode/AGENTS.md" || die "opencode prefix note missing in AGENTS.md"
+[[ ! -e "$H11/.claude/CLAUDE.md" ]] || die "claude was excluded and must stay untouched"
+
+# Switch back to kept selection test (re-run without --orchestrator-providers reuses gemini,codex,opencode) then --purge wipes & strips cleanly.
 env11 "$H11/.local/src/t3-dispatch/scripts/install.sh" >/dev/null
-[[ -L "$H11/.gemini/config/skills/t3-dispatch" && ! -e "$H11/.agents/skills/t3-dispatch" ]] \
-  || die "reinstall did not reuse kept orchestrator selection"
+[[ -L "$H11/.config/opencode/skills/t3-dispatch" ]] || die "reinstall did not reuse kept orchestrator selection"
 env11 "$H11/.local/bin/t3-dispatch" uninstall --yes --purge >/dev/null
+[[ ! -e "$H11/.gemini/GEMINI.md" ]] || die "managed-only GEMINI.md was not removed on uninstall"
+[[ -f "$H11/.codex/AGENTS.md" ]] && grep -q "user codex rule" "$H11/.codex/AGENTS.md" && ! grep -q "T3_DISPATCH_START" "$H11/.codex/AGENTS.md" \
+  || die "uninstall failed to strip block while preserving user codex AGENTS.md"
+[[ "$(stat -c '%a' "$H11/.codex/AGENTS.md")" == "600" ]] || die "uninstall altered codex AGENTS.md permissions"
+[[ -f "$H11/.config/opencode/AGENTS.md" ]] && ! grep -q "T3_DISPATCH_START" "$H11/.config/opencode/AGENTS.md" \
+  || die "uninstall failed to strip block from opencode AGENTS.md"
+[[ ! -e "$H11/.config/opencode/skills/t3-dispatch" ]] || die "uninstall left opencode skill link"
 [[ ! -e "$H11/.config/t3-dispatch" ]] || die "--purge left state dir"
 [[ ! -e "$H11/.local/share/t3-dispatch" && ! -e "$H11/.local/bin/t3-dispatch" ]] || die "--purge left runtime"
 ls "$H11"/t3-dispatch-state-*.tar.gz >/dev/null 2>&1 || die "--purge did not write a state backup"
@@ -1520,6 +1545,13 @@ assert core.infer_role_slot("Scan user guide docs for typos", mode="read_only") 
 assert core.infer_role_slot("Security audit of desktop IPC", mode="read_only") == "DEEP_RCA"
 assert core.infer_role_slot("Map entire desktop repo architecture", mode="read_only") == "DEEP_RCA"
 assert core.infer_role_slot("Map entire desktop repo", mode="read_only") == "MAPPER"
+assert core.infer_role_slot("Diagnose flaky auth test regression", mode="read_only") == "DEEP_RCA"
+assert core.infer_role_slot("排查偶发死锁与内存泄漏根因", mode="read_only") == "DEEP_RCA"
+assert core.infer_role_slot("梳理全仓数据流与模块关系", mode="read_only") == "MAPPER"
+assert core.infer_role_slot("检查登录页截图布局", mode="read_only") == "VISUAL_DATA"
+assert core.infer_role_slot("调研对比主流异步运行时官方文档", mode="read_only") == "SCANNER"
+assert core.infer_role_slot("Run codemod across 12 modules", mode="edit", anchors=["a", "b", "c", "d"]) == "SCANNER"
+assert core.infer_role_slot("Implement OAuth PKCE flow + tests", mode="edit") == "BUILDER"
 PYEOF
 pass "P0+P1 upgrades (contract review, batch freeze/collisions, fail-log/doom-loop, RCA artifacts, Bayesian domain & subtraction) verified"
 PASS_SUITES=$((PASS_SUITES + 1))

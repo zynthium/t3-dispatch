@@ -4,6 +4,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+unset XDG_CONFIG_HOME CODEX_HOME CLAUDE_CONFIG_DIR
 
 echo "==> [1/2] Running baseline 12-suite test-suite.sh..."
 bash "$SCRIPT_DIR/test-suite.sh"

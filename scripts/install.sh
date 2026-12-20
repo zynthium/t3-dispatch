@@ -23,13 +23,17 @@ SYNC_ONLY=0
 DRY_RUN=0
 KEEP_LEGACY_SKILL=0
 ORCH_PROVIDERS_RAW=""
+INJECT_RULES_OVERRIDE=""
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/install.sh [options]
-  --orchestrator-providers <csv>  T3 providers used as top-level orchestrators: all | agents,gemini,claude
+  --orchestrator-providers <csv>  T3 providers used as top-level orchestrators:
+                                  all | agents,gemini,codex,opencode,claude
                                   (default: previous install's choice, else all; worker-only providers
-                                  omitted here get 100% physical skill isolation!)
+                                  omitted here get 100% physical skill & rule isolation!)
+  --no-inject-rules               Skip injecting managed routing hook into global GEMINI.md/AGENTS.md/CLAUDE.md
+  --inject-rules                  Re-enable managed global routing hook injection (default)
   --sync                          Validate TOML configs & recompile thin SKILL.md only
   --link                          Symlink runtime dir to this repo (dev mode) instead of copying
   --keep-legacy-skill             Do not archive/remove legacy 'agent-dispatch' symlinks
@@ -41,6 +45,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --orchestrator-providers) ORCH_PROVIDERS_RAW="${2:?Missing provider list}"; shift 2 ;;
+    --no-inject-rules) INJECT_RULES_OVERRIDE=0; shift ;;
+    --inject-rules) INJECT_RULES_OVERRIDE=1; shift ;;
     --sync) SYNC_ONLY=1; shift ;;
     --link) LINK_MODE=1; shift ;;
     --keep-legacy-skill) KEEP_LEGACY_SKILL=1; shift ;;
@@ -51,14 +57,19 @@ while [[ $# -gt 0 ]]; do
 done
 
 ENABLE_AGENTS=0
+ENABLE_CODEX=0
+ENABLE_OPENCODE=0
 ENABLE_GEMINI=0
 ENABLE_CLAUDE=0
+CODEX_EXPLICIT=0
+OPENCODE_EXPLICIT=0
+GEMINI_EXPLICIT=0
 CLAUDE_EXPLICIT=0
 
 parse_providers() {
   local raw="$1"
   if [[ "$raw" == "all" ]]; then
-    ENABLE_AGENTS=1; ENABLE_GEMINI=1; ENABLE_CLAUDE=1
+    ENABLE_AGENTS=1; ENABLE_CODEX=1; ENABLE_OPENCODE=1; ENABLE_GEMINI=1; ENABLE_CLAUDE=1
     return 0
   fi
   local old_ifs="$IFS"
@@ -66,8 +77,10 @@ parse_providers() {
   for p in $raw; do
     p="$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     case "$p" in
-      agents|codex|opencode) ENABLE_AGENTS=1 ;;
-      gemini|antigravity|agy) ENABLE_GEMINI=1 ;;
+      agents) ENABLE_AGENTS=1; ENABLE_CODEX=1; ENABLE_OPENCODE=1 ;;
+      codex) ENABLE_AGENTS=1; ENABLE_CODEX=1; CODEX_EXPLICIT=1 ;;
+      opencode) ENABLE_AGENTS=1; ENABLE_OPENCODE=1; OPENCODE_EXPLICIT=1 ;;
+      gemini|antigravity|agy) ENABLE_GEMINI=1; GEMINI_EXPLICIT=1 ;;
       claude) ENABLE_CLAUDE=1; CLAUDE_EXPLICIT=1 ;;
       "") ;;
       *) echo "ERROR: Unknown T3 orchestrator provider '$p'" >&2; exit 1 ;;
@@ -76,7 +89,7 @@ parse_providers() {
   IFS="$old_ifs"
 }
 
-# Re-runs (upgrades) keep the previous orchestrator selection unless overridden explicitly.
+# Re-runs (upgrades) keep the previous orchestrator & rule-injection selection unless overridden explicitly.
 META_FILE="$STATE_DIR/.install-meta.env"
 if [[ -z "$ORCH_PROVIDERS_RAW" ]]; then
   if [[ -f "$META_FILE" ]]; then
@@ -84,6 +97,13 @@ if [[ -z "$ORCH_PROVIDERS_RAW" ]]; then
     [[ -n "$ORCH_PROVIDERS_RAW" ]] && echo "==> Reusing previous --orchestrator-providers: $ORCH_PROVIDERS_RAW"
   fi
   ORCH_PROVIDERS_RAW="${ORCH_PROVIDERS_RAW:-all}"
+fi
+INJECT_GLOBAL_RULES=1
+if [[ -n "$INJECT_RULES_OVERRIDE" ]]; then
+  INJECT_GLOBAL_RULES="$INJECT_RULES_OVERRIDE"
+elif [[ -f "$META_FILE" ]]; then
+  prev_inj="$(sed -n 's/^INJECT_GLOBAL_RULES=//p' "$META_FILE" | tail -n 1)"
+  [[ -n "$prev_inj" ]] && INJECT_GLOBAL_RULES="$prev_inj"
 fi
 
 parse_providers "$ORCH_PROVIDERS_RAW"
@@ -191,8 +211,11 @@ open(p, "w", encoding="utf-8").write(re.sub(r'\[\[models\]\][\s\S]*?(?=\n\[\[|\n
 PYEOF
 fi
 
+OPENCODE_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+
 # 2. Clean shadow *.bak.* dirs & retire legacy agent-dispatch symlinks
-for scan_root in "$HOME/.agents/skills" "$HOME/.gemini/config/skills" "$HOME/.claude/skills"; do
+for scan_root in "$HOME/.agents/skills" "$HOME/.gemini/config/skills" "$CLAUDE_HOME/skills" "$OPENCODE_HOME/skills"; do
   [[ -d "$scan_root" ]] || continue
   root_tag="$(basename "$(dirname "$scan_root")")-$(basename "$scan_root")"
   for shadow in "$scan_root"/*.bak.*; do
@@ -275,13 +298,23 @@ seed_if_missing "$SRC_SKILL/templates/inbox-readme.md" "$STATE_DIR/inbox/README.
 echo "==> Compiling thin trigger SKILL.md & validating budgets"
 run "$RUNTIME_DIR/scripts/compile.sh" --skill-dir "$RUNTIME_DIR" --state-dir "$STATE_DIR"
 
-# 5. Selective Orchestrator-Provider Symlinking
+# 5. Selective Orchestrator-Provider Symlinking & Multi-Agent Global Rule Injection
 if [[ "$ENABLE_AGENTS" -eq 1 ]]; then
   safe_link_outside_scan_root "agents-skill" "$RUNTIME_DIR" "$HOME/.agents/skills/t3-dispatch"
   [[ -d "$SRC_AUDIT_SKILL" ]] && safe_link_outside_scan_root "agents-audit-skill" "$AUDIT_RUNTIME_DIR" "$HOME/.agents/skills/t3-dispatch-audit"
 else
   remove_provider_exposure "agents-skill" "$HOME/.agents/skills/t3-dispatch"
   remove_provider_exposure "agents-audit-skill" "$HOME/.agents/skills/t3-dispatch-audit"
+fi
+
+OPENCODE_LINKED=0
+if [[ "$ENABLE_OPENCODE" -eq 1 ]] && [[ "$OPENCODE_EXPLICIT" -eq 1 || -d "$OPENCODE_HOME" ]]; then
+  safe_link_outside_scan_root "opencode-skill" "$RUNTIME_DIR" "$OPENCODE_HOME/skills/t3-dispatch"
+  [[ -d "$SRC_AUDIT_SKILL" ]] && safe_link_outside_scan_root "opencode-audit-skill" "$AUDIT_RUNTIME_DIR" "$OPENCODE_HOME/skills/t3-dispatch-audit"
+  OPENCODE_LINKED=1
+elif [[ "$ENABLE_OPENCODE" -eq 0 ]]; then
+  remove_provider_exposure "opencode-skill" "$OPENCODE_HOME/skills/t3-dispatch"
+  remove_provider_exposure "opencode-audit-skill" "$OPENCODE_HOME/skills/t3-dispatch-audit"
 fi
 
 if [[ "$ENABLE_GEMINI" -eq 1 ]]; then
@@ -293,13 +326,13 @@ else
 fi
 
 CLAUDE_LINKED=0
-if [[ "$ENABLE_CLAUDE" -eq 1 ]] && [[ "$CLAUDE_EXPLICIT" -eq 1 || -d "$HOME/.claude" ]]; then
-  safe_link_outside_scan_root "claude-skill" "$RUNTIME_DIR" "$HOME/.claude/skills/t3-dispatch"
-  [[ -d "$SRC_AUDIT_SKILL" ]] && safe_link_outside_scan_root "claude-audit-skill" "$AUDIT_RUNTIME_DIR" "$HOME/.claude/skills/t3-dispatch-audit"
+if [[ "$ENABLE_CLAUDE" -eq 1 ]] && [[ "$CLAUDE_EXPLICIT" -eq 1 || -d "$CLAUDE_HOME" ]]; then
+  safe_link_outside_scan_root "claude-skill" "$RUNTIME_DIR" "$CLAUDE_HOME/skills/t3-dispatch"
+  [[ -d "$SRC_AUDIT_SKILL" ]] && safe_link_outside_scan_root "claude-audit-skill" "$AUDIT_RUNTIME_DIR" "$CLAUDE_HOME/skills/t3-dispatch-audit"
   CLAUDE_LINKED=1
 elif [[ "$ENABLE_CLAUDE" -eq 0 ]]; then
-  remove_provider_exposure "claude-skill" "$HOME/.claude/skills/t3-dispatch"
-  remove_provider_exposure "claude-audit-skill" "$HOME/.claude/skills/t3-dispatch-audit"
+  remove_provider_exposure "claude-skill" "$CLAUDE_HOME/skills/t3-dispatch"
+  remove_provider_exposure "claude-audit-skill" "$CLAUDE_HOME/skills/t3-dispatch-audit"
 fi
 
 SOURCE_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -307,10 +340,17 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   cat <<EOF > "$META_FILE"
 ORCH_PROVIDERS_RAW=$ORCH_PROVIDERS_RAW
 ENABLE_AGENTS=$ENABLE_AGENTS
+ENABLE_CODEX=$ENABLE_CODEX
+ENABLE_OPENCODE=$ENABLE_OPENCODE
 ENABLE_GEMINI=$ENABLE_GEMINI
 ENABLE_CLAUDE=$ENABLE_CLAUDE
+CODEX_EXPLICIT=$CODEX_EXPLICIT
+OPENCODE_EXPLICIT=$OPENCODE_EXPLICIT
+GEMINI_EXPLICIT=$GEMINI_EXPLICIT
 CLAUDE_EXPLICIT=$CLAUDE_EXPLICIT
+OPENCODE_LINKED=$OPENCODE_LINKED
 CLAUDE_LINKED=$CLAUDE_LINKED
+INJECT_GLOBAL_RULES=$INJECT_GLOBAL_RULES
 RUNTIME_DIR=$RUNTIME_DIR
 AUDIT_RUNTIME_DIR=$AUDIT_RUNTIME_DIR
 BIN_DIR=$BIN_DIR
@@ -320,6 +360,52 @@ LINK_MODE=$LINK_MODE
 INSTALLED_AT=$TS
 EOF
 fi
+
+python3 - "$REPO_ROOT/lib" "$STATE_DIR" "$RUNTIME_DIR" "$DRY_RUN" "$ORCH_PROVIDERS_RAW" \
+  "$ENABLE_GEMINI" "$ENABLE_CODEX" "$ENABLE_OPENCODE" "$ENABLE_CLAUDE" \
+  "$GEMINI_EXPLICIT" "$CODEX_EXPLICIT" "$OPENCODE_EXPLICIT" "$CLAUDE_EXPLICIT" \
+  "$INJECT_GLOBAL_RULES" <<'PYEOF'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+sdir, rdir = sys.argv[2], sys.argv[3]
+dry_run = sys.argv[4] == "1"
+raw_provs = sys.argv[5]
+en_gem, en_cod, en_oc, en_cla = (sys.argv[6] == "1", sys.argv[7] == "1", sys.argv[8] == "1", sys.argv[9] == "1")
+ex_gem, ex_cod, ex_oc, ex_cla = (sys.argv[10] == "1", sys.argv[11] == "1", sys.argv[12] == "1", sys.argv[13] == "1")
+inject_on = sys.argv[14] == "1"
+
+rp_file = os.path.join(sdir, "role-policy.json")
+if not dry_run and raw_provs == "all" and os.path.isfile(rp_file) and os.path.getsize(rp_file) > 0:
+    rp = core.load_role_policy(sdir)
+    if rp["global"].get("auto_sync_provider_symlinks", True):
+        res = core.sync_provider_skill_symlinks(
+            state_dir=sdir, runtime_dir=rdir, t3_settings_path=os.environ.get("T3_SETTINGS_PATH")
+        )
+        print(f"==> Synchronized role-policy links & global rules: injected={res.get('rules_injected', [])} removed={res.get('rules_removed', [])}")
+        sys.exit(0)
+
+enabled = set()
+if en_gem: enabled.add("antigravity")
+if en_cod: enabled.add("codex")
+if en_oc: enabled.add("opencode")
+if en_cla: enabled.add("claude")
+explicit = set()
+if ex_gem: explicit.add("antigravity")
+if ex_cod: explicit.add("codex")
+if ex_oc: explicit.add("opencode")
+if ex_cla: explicit.add("claude")
+
+res = core.sync_provider_global_rules(
+    enabled_providers=enabled,
+    explicit_providers=explicit,
+    inject_enabled=inject_on,
+    dry_run=dry_run,
+)
+prefix = "[dry-run] " if dry_run else "==> "
+print(f"{prefix}Global routing rules (GEMINI.md/AGENTS.md/CLAUDE.md): injected={res['injected']} removed={res['removed']}")
+PYEOF
 
 echo ""
 echo "Done! Next steps:"
