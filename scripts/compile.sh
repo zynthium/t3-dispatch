@@ -158,8 +158,9 @@ for req_s in REQUIRED_SLOTS:
         errors.append(f"Missing required role slot '{req_s}'.")
 
 rev_cfg = routing_data.get("reviewers", {})
+effective_allow_same_fam = ALLOW_SAME_FAM or bool(rev_cfg.get("allow_same_family", False))
 for k, v in sorted(rev_cfg.items()):
-    if k == "reviewer_effort":
+    if k in ("reviewer_effort", "allow_same_family"):
         continue
     rev_mid = str(v).strip()
     if rev_mid not in models_by_id:
@@ -169,7 +170,7 @@ for k, v in sorted(rev_cfg.items()):
     if rm.get("disqualified_from_review"):
         errors.append(f"[reviewers] '{k}' assigns disqualified reviewer '{rev_mid}'.")
     src_fam = k.replace("deep_arch_reviewer_for_", "", 1).lower()
-    if not ALLOW_SAME_FAM and str(rm.get("family", "")).lower() == src_fam:
+    if not effective_allow_same_fam and str(rm.get("family", "")).lower() == src_fam:
         errors.append(f"Cross-family violation: '{k}' maps '{src_fam}' to same-family '{rev_mid}'.")
 
 prompts_list = prompts_data.get("prompts", [])

@@ -163,6 +163,15 @@ def create_handler(csrf_token, html_template_path):
                     self._send_json(200, {"ok": True, **res})
                     return
 
+                if parsed.path == "/api/inbox":
+                    note = core.add_inbox_note(
+                        text=str(body.get("text") or "").strip(),
+                        topic=str(body.get("topic") or "").strip(),
+                        urgent=bool(body.get("urgent", False)),
+                    )
+                    self._send_json(200, {"ok": True, "note": note})
+                    return
+
                 if parsed.path == "/api/pulse":
                     mode_flag = "--weekly" if body.get("mode") == "weekly" else "--daily"
                     collector = os.path.join(core.get_runtime_dir(), "scripts", "collect-diff.sh")

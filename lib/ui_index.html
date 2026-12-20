@@ -129,6 +129,7 @@
       <div class="toolbar">
         <button type="button" onclick="openSnoozeModal('', '5h')">+ 配额挂起 (Quota Snooze)</button>
         <button type="button" onclick="openPromptModal('')">+ 新增通配/实例提示</button>
+        <button type="button" onclick="openInboxModal()">+ 记情报笔记 (Inbox)</button>
         <button type="button" onclick="runPulse('daily')">运行日度脉冲</button>
         <button type="button" onclick="runPulse('weekly')">生成周度胜率报告</button>
         <button type="button" class="primary" onclick="loadState()">刷新数据</button>
@@ -456,6 +457,32 @@
       <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
         <button type="button" onclick="closeModal('channel-modal')">取消</button>
         <button type="button" class="primary" onclick="saveChannel()">保存渠道配置</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-bg" id="inbox-modal">
+    <div class="modal">
+      <h2>记录周审情报笔记 (写入 inbox/)</h2>
+      <div class="row2">
+        <div class="field">
+          <label><span>主题短标签 (可选，自动生成文件名)</span></label>
+          <input type="text" id="im-topic" class="mono" style="width:100%;" placeholder="如 claudex-promo 或 sql-rollback">
+        </div>
+        <div class="field">
+          <label><span>优先级</span></label>
+          <label style="display:inline-flex; align-items:center; gap:6px; margin-top:7px; color:var(--ink); cursor:pointer;">
+            <input type="checkbox" id="im-urgent"> 标记 [URGENT]（下次任务验收即刻提醒）
+          </label>
+        </div>
+      </div>
+      <div class="field">
+        <label><span>情报内容（渠道折扣、限流体感或模型复现踩坑）</span></label>
+        <textarea id="im-text" placeholder="例如：claudex 周末 5 折，有效期至下周一；或某模型在大文件重构时偶发漏写测试。"></textarea>
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
+        <button type="button" onclick="closeModal('inbox-modal')">取消</button>
+        <button type="button" class="primary" onclick="saveInboxModal()">保存至 inbox/</button>
       </div>
     </div>
   </div>
@@ -1109,6 +1136,26 @@
 
     function closeModal(id) {
       document.getElementById(id).classList.remove("open");
+    }
+
+    function openInboxModal() {
+      document.getElementById("im-topic").value = "";
+      document.getElementById("im-text").value = "";
+      document.getElementById("im-urgent").checked = false;
+      document.getElementById("inbox-modal").classList.add("open");
+    }
+
+    async function saveInboxModal() {
+      const text = document.getElementById("im-text").value.trim();
+      const topic = document.getElementById("im-topic").value.trim();
+      const urgent = document.getElementById("im-urgent").checked;
+      try {
+        const res = await apiPost("/api/inbox", { text, topic, urgent });
+        closeModal("inbox-modal");
+        toast(`已写入 inbox/${res.note.file}`);
+      } catch (e) {
+        toast("保存笔记失败: " + e.message);
+      }
     }
 
     async function savePrompt() {

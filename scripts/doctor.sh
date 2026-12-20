@@ -148,11 +148,34 @@ verify_provider_exposure() {
   fi
 }
 
-verify_provider_exposure "T3 Codex/OpenCode (~/.agents)" "$HOME/.agents/skills/t3-dispatch" "$ENABLE_AGENTS" 0
-verify_provider_exposure "T3 Antigravity (~/.gemini)" "$HOME/.gemini/config/skills/t3-dispatch" "$ENABLE_GEMINI" 0
+EFF_AGENTS="$ENABLE_AGENTS"
+EFF_GEMINI="$ENABLE_GEMINI"
+EFF_CLAUDE="$ENABLE_CLAUDE"
+if [[ -s "$STATE_DIR/role-policy.json" ]]; then
+  if dyn_flags="$(T3_SETTINGS_PATH="${T3_SETTINGS_PATH:-$HOME/.t3/userdata/settings.json}" python3 - "$RUNTIME_DIR/lib" "$STATE_DIR" "$RUNTIME_DIR" <<'INNERPY'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+rp = core.load_role_policy(sys.argv[2])
+if not rp["global"].get("auto_sync_provider_symlinks", True):
+    sys.exit(1)
+reg = core.build_registered_models_catalog(state_dir=sys.argv[2], runtime_dir=sys.argv[3], t3_settings_path=os.environ.get("T3_SETTINGS_PATH"))
+provs = {m["t3_provider"] for m in reg["models"] if m["enabled"] and m["can_orchestrate"]}
+print(f"{1 if (provs & {'codex', 'opencode'}) else 0}|{1 if 'antigravity' in provs else 0}|{1 if 'claude' in provs else 0}")
+INNERPY
+  2>/dev/null)"; then
+    EFF_AGENTS="${dyn_flags%%|*}"
+    rest_flags="${dyn_flags#*|}"
+    EFF_GEMINI="${rest_flags%%|*}"
+    EFF_CLAUDE="${rest_flags#*|}"
+  fi
+fi
+
+verify_provider_exposure "T3 Codex/OpenCode (~/.agents)" "$HOME/.agents/skills/t3-dispatch" "$EFF_AGENTS" 0
+verify_provider_exposure "T3 Antigravity (~/.gemini)" "$HOME/.gemini/config/skills/t3-dispatch" "$EFF_GEMINI" 0
 claude_opt=1
-[[ "$CLAUDE_EXPLICIT" -eq 1 ]] && claude_opt=0
-verify_provider_exposure "T3 Claude (~/.claude)" "$HOME/.claude/skills/t3-dispatch" "$ENABLE_CLAUDE" "$claude_opt"
+[[ "$CLAUDE_EXPLICIT" -eq 1 || ( "$EFF_CLAUDE" -eq 1 && "$ENABLE_CLAUDE" -eq 0 ) ]] && claude_opt=0
+verify_provider_exposure "T3 Claude (~/.claude)" "$HOME/.claude/skills/t3-dispatch" "$EFF_CLAUDE" "$claude_opt"
 
 # 7. T3 Code Read-Only Workbench Checks (~/.t3/userdata/settings.json, agy, orphan worktrees)
 T3_SETTINGS="${T3_SETTINGS_PATH:-$HOME/.t3/userdata/settings.json}"

@@ -662,6 +662,7 @@ def sync_provider_skill_symlinks(state_dir=None, runtime_dir=None, t3_settings_p
         elif (not should_enable) and changed_or_present:
             unlinked.append(label)
 
+
     return {
         "synced": True,
         "active_orchestrator_providers": sorted(orch_provs),
@@ -3608,14 +3609,16 @@ def upsert_channel(entry, state_dir=None, runtime_dir=None):
 # ---------------------------------------------------------------------------
 USER_OVERRIDE_RE = re.compile(r"#\s*\[USER-OVERRIDE(?::\s*([^\]]*))?\]")
 PROPOSAL_STATE_FILES = ("routing.toml", "channels.toml", "model-prompts.toml", "quirks.toml")
+PROPOSAL_JSON_FILES = ("role-policy.json", "quota-state.json")
 EXPIRY_HORIZON_DAYS = 7
 
 
 def parse_user_overrides(routing_text):
-    """Find `# [USER-OVERRIDE: reason]` markers and bind each to a TOML table.
+    """Find `# [USER-OVERRIDE: reason]` markers and bind each to a specific TOML block.
 
     A marker binds to the next table header when only blank/comment lines sit between them,
-    otherwise to the table that contains it. Keys: `roles:<SLOT>` for [[roles]], else the table name.
+    otherwise to the table that contains it. Keys: `roles:<SLOT>` for [[roles]], `<table_name>:<id>`
+    for [[models]]/other array-of-tables with `id`, else the table name (e.g. `reviewers`).
     """
     lines = (routing_text or "").splitlines()
     headers = []  # (line_idx, table_name, is_array)
@@ -3631,10 +3634,16 @@ def parse_user_overrides(routing_text):
         end = headers[h_idx + 1][0] if h_idx + 1 < len(headers) else len(lines)
         if name == "roles" and is_arr:
             for raw in lines[start + 1:end]:
-                m = re.match(r'\s*slot\s*=\s*"([^"]*)"', raw)
+                m = re.match(r'\s*slot\s*=\s*["\']([^"\']*)["\']', raw)
                 if m:
                     return f"roles:{m.group(1).strip().upper()}"
             return f"roles:#{start + 1}"
+        if is_arr:
+            for raw in lines[start + 1:end]:
+                m = re.match(r'\s*id\s*=\s*["\']([^"\']*)["\']', raw)
+                if m:
+                    return f"{name}:{m.group(1).strip()}"
+            return f"{name}:#{start + 1}"
         return name
 
     out = {}
@@ -3660,16 +3669,78 @@ def _override_block_values(routing_doc, key):
     if key.startswith("roles:"):
         slot = key.split(":", 1)[1]
         return next((r for r in routing_doc.get("roles", []) if str(r.get("slot", "")).upper() == slot), None)
+    if ":" in key:
+        tbl, item_id = key.split(":", 1)
+        items = routing_doc.get(tbl, [])
+        if isinstance(items, list):
+            return next((x for x in items if isinstance(x, dict) and str(x.get("id") or "").strip() == item_id), None)
     return routing_doc.get(key)
 
 
-def _state_file_list(base_dir):
-    """Relative paths of proposal-managed TOML files present under base_dir."""
-    rels = [f for f in PROPOSAL_STATE_FILES if os.path.isfile(os.path.join(base_dir, f))]
+def _state_file_list(base_dir, include_json=True):
+    """Relative paths of proposal-managed TOML (and optional JSON) files present under base_dir."""
+    candidates = PROPOSAL_STATE_FILES + (PROPOSAL_JSON_FILES if include_json else ())
+    rels = [f for f in candidates if os.path.isfile(os.path.join(base_dir, f))]
     qdir = os.path.join(base_dir, "quirks")
     if os.path.isdir(qdir):
         rels.extend(f"quirks/{os.path.basename(p)}" for p in sorted(glob.glob(os.path.join(qdir, "*.toml"))))
     return rels
+
+
+def _validate_staged_json_file(rel, path):
+    """Validate schema invariants for staged role-policy.json or quota-state.json."""
+    with open(path, "r", encoding="utf-8") as f:
+        doc = json.load(f)
+    if not isinstance(doc, dict):
+        raise ValueError("top-level JSON value must be an object")
+    if rel == "role-policy.json":
+        models = doc.get("models") or {}
+        if not isinstance(models, dict):
+            raise ValueError("'models' must be an object")
+        for mk, mv in models.items():
+            if not isinstance(mv, dict):
+                raise ValueError(f"models['{mk}'] must be an object")
+            if "capability_tier" in mv and mv["capability_tier"] is not None:
+                if int(mv["capability_tier"]) not in (1, 2, 3):
+                    raise ValueError(f"models['{mk}'].capability_tier must be 1, 2, or 3")
+    elif rel == "quota-state.json":
+        subs = doc.get("subscriptions") or {}
+        if not isinstance(subs, dict):
+            raise ValueError("'subscriptions' must be an object")
+        for iid, tier in subs.items():
+            if str(tier).strip().lower() not in VALID_SUBSCRIPTION_TIERS:
+                raise ValueError(f"subscriptions['{iid}'] invalid tier '{tier}' (valid: {', '.join(VALID_SUBSCRIPTION_TIERS)})")
+    return doc
+
+
+def add_inbox_note(text, topic="", urgent=False, state_dir=None, now_dt=None):
+    """Create a properly formatted Markdown note in ~/.config/t3-dispatch/inbox/."""
+    sdir = state_dir or get_state_dir()
+    now_dt = now_dt or utc_now()
+    body = str(text or "").strip()
+    if not body:
+        raise ValueError("Inbox note text cannot be empty.")
+    raw_slug = str(topic or "").strip() or " ".join(body.split()[:5])
+    slug = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff_-]+", "-", raw_slug).strip("-").lower()[:40] or "note"
+    date_prefix = now_dt.strftime("%Y-%m-%d")
+    idir = os.path.join(sdir, "inbox")
+    os.makedirs(idir, exist_ok=True)
+
+    fname = f"{date_prefix}-{slug}.md"
+    dest = os.path.join(idir, fname)
+    seq = 2
+    while os.path.exists(dest):
+        fname = f"{date_prefix}-{slug}-{seq}.md"
+        dest = os.path.join(idir, fname)
+        seq += 1
+
+    lines = body.splitlines()
+    first = lines[0].strip()
+    if urgent and not first.startswith("[URGENT]"):
+        lines[0] = f"[URGENT] {first}"
+    content = "\n".join(lines).rstrip() + "\n"
+    atomic_write_text(dest, content)
+    return {"file": fname, "path": dest, "urgent": bool(urgent or first.startswith("[URGENT]"))}
 
 
 def _latest_audit_date(sdir):
@@ -3822,21 +3893,50 @@ def format_audit_snapshot(snap):
     return "\n".join(out) + "\n"
 
 
-def stage_proposal(topic="routing", state_dir=None, now_dt=None):
-    """Copy current proposal-managed TOML files into proposals/staged-<date>-<topic>/ for editing."""
+def stage_proposal(topic="routing", reuse=False, with_json=False, state_dir=None, now_dt=None):
+    """Copy current proposal-managed TOML (and optional role/quota JSON) state into proposals/staged-<date>-<topic>/."""
     sdir = state_dir or get_state_dir()
     now_dt = now_dt or utc_now()
     slug = re.sub(r"[^a-z0-9-]+", "-", str(topic or "routing").lower()).strip("-") or "routing"
     dest = os.path.join(sdir, "proposals", f"staged-{now_dt.strftime('%Y-%m-%d')}-{slug}")
+    reused = False
     if os.path.exists(dest):
-        raise ValueError(f"Staging dir already exists: {dest} (edit it, apply it, or delete it first)")
-    files = _state_file_list(sdir)
+        if not reuse:
+            raise ValueError(f"Staging dir already exists: {dest} (pass --reuse to reuse it, or apply/delete it first)")
+        reused = True
+
+    os.makedirs(dest, exist_ok=True)
+    files = _state_file_list(sdir, include_json=True)
     for rel in files:
+        dst_p = os.path.join(dest, rel)
+        if reused and os.path.isfile(dst_p):
+            continue
         src = os.path.join(sdir, rel)
         with open(src, "r", encoding="utf-8") as f:
-            atomic_write_text(os.path.join(dest, rel), f.read())
-    os.makedirs(dest, exist_ok=True)
-    return {"staged_dir": dest, "files": files}
+            atomic_write_text(dst_p, f.read())
+
+    if with_json:
+        rp_dst = os.path.join(dest, "role-policy.json")
+        if not os.path.isfile(rp_dst):
+            rp = load_role_policy(sdir)
+            doc_rp = {
+                "updated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "global": rp["global"],
+                "models": rp["models"],
+            }
+            atomic_write_text(rp_dst, json.dumps(doc_rp, indent=2, ensure_ascii=False) + "\n")
+        qs_dst = os.path.join(dest, "quota-state.json")
+        if not os.path.isfile(qs_dst):
+            qs = load_quota_state(sdir, now_dt=now_dt)
+            clean_sn = {k: {ik: iv for ik, iv in v.items() if ik != "remaining_minutes"} for k, v in sorted(qs["snoozes"].items())}
+            doc_qs = {
+                "updated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "subscriptions": dict(sorted(qs["subscriptions"].items())),
+                "snoozes": clean_sn,
+            }
+            atomic_write_text(qs_dst, json.dumps(doc_qs, indent=2, ensure_ascii=False) + "\n")
+
+    return {"staged_dir": dest, "files": _state_file_list(dest, include_json=True), "reused": reused}
 
 
 def _run_compile(rdir, sdir, check_only, allow_same_family=False):
@@ -3882,30 +3982,69 @@ def apply_proposal(
         res.update(status="ERROR", errors=[f"Staged dir not found: {staged_dir}"])
         return res
 
-    staged_files = _state_file_list(staged_dir)
+    staged_rt_file = os.path.join(staged_dir, "routing.toml")
+    if allow_same_family and os.path.isfile(staged_rt_file):
+        try:
+            rt_doc_tmp = load_toml_file(staged_rt_file)
+            rev_tmp = rt_doc_tmp.get("reviewers")
+            if isinstance(rev_tmp, dict) and not rev_tmp.get("allow_same_family"):
+                with open(staged_rt_file, "r", encoding="utf-8") as f:
+                    rt_raw = f.read()
+                if "[reviewers]" in rt_raw and "allow_same_family" not in rt_raw:
+                    rt_raw = rt_raw.replace("[reviewers]\n", "[reviewers]\nallow_same_family = true\n", 1)
+                    atomic_write_text(staged_rt_file, rt_raw)
+        except Exception:
+            pass
+
+    staged_files = _state_file_list(staged_dir, include_json=True)
     extra = sorted(
         os.path.relpath(p, staged_dir)
         for p in glob.glob(os.path.join(staged_dir, "**", "*"), recursive=True)
         if os.path.isfile(p) and os.path.relpath(p, staged_dir) not in staged_files
     )
     if extra:
-        res["errors"].append(f"Unsupported files in staged dir (only {', '.join(PROPOSAL_STATE_FILES)} and quirks/*.toml): {extra}")
+        allowed_desc = ", ".join(PROPOSAL_STATE_FILES + PROPOSAL_JSON_FILES)
+        res["errors"].append(f"Unsupported files in staged dir (only {allowed_desc} and quirks/*.toml): {extra}")
 
+    hard_errors = list(res["errors"])
     diffs = []
     for rel in staged_files:
-        with open(os.path.join(staged_dir, rel), "r", encoding="utf-8") as f:
+        staged_p = os.path.join(staged_dir, rel)
+        with open(staged_p, "r", encoding="utf-8") as f:
             new_txt = f.read()
         live_p = os.path.join(sdir, rel)
         old_txt = ""
         if os.path.isfile(live_p):
             with open(live_p, "r", encoding="utf-8") as f:
                 old_txt = f.read()
+        elif rel in PROPOSAL_JSON_FILES:
+            if rel == "role-policy.json":
+                rp_def = load_role_policy(sdir)
+                try:
+                    st_doc = json.loads(new_txt)
+                    if st_doc.get("global") == rp_def["global"] and (st_doc.get("models") or {}) == rp_def["models"]:
+                        continue
+                except Exception:
+                    pass
+            elif rel == "quota-state.json":
+                qs_def = load_quota_state(sdir, now_dt=now_dt)
+                try:
+                    st_doc = json.loads(new_txt)
+                    if (st_doc.get("subscriptions") or {}) == qs_def["subscriptions"] and (st_doc.get("snoozes") or {}) == qs_def["snoozes"]:
+                        continue
+                except Exception:
+                    pass
         if new_txt == old_txt:
             continue
         try:
-            load_toml_file(os.path.join(staged_dir, rel))
+            if rel.endswith(".json"):
+                _validate_staged_json_file(rel, staged_p)
+            else:
+                load_toml_file(staged_p)
         except Exception as exc:  # noqa: BLE001 - surface any parser failure verbatim
-            res["errors"].append(f"{rel}: TOML parse error: {exc}")
+            err_msg = f"{rel}: {'JSON' if rel.endswith('.json') else 'TOML'} validation error: {exc}"
+            res["errors"].append(err_msg)
+            hard_errors.append(err_msg)
         res["changed"].append(rel)
         diffs.append("".join(difflib.unified_diff(
             old_txt.splitlines(True), new_txt.splitlines(True), fromfile=f"live/{rel}", tofile=f"staged/{rel}", n=1
@@ -3946,7 +4085,7 @@ def apply_proposal(
     # Dry-run compile against live state overlaid with staged files.
     tmp_state = tempfile.mkdtemp(prefix="t3d-proposal-")
     try:
-        for rel in _state_file_list(sdir):
+        for rel in _state_file_list(sdir, include_json=True):
             os.makedirs(os.path.dirname(os.path.join(tmp_state, rel)), exist_ok=True)
             shutil.copy2(os.path.join(sdir, rel), os.path.join(tmp_state, rel))
         for rel in staged_files:
@@ -3956,9 +4095,14 @@ def apply_proposal(
     finally:
         shutil.rmtree(tmp_state, ignore_errors=True)
     res["compile_check"] = out
+    res["compile_ok"] = (rc == 0 and not hard_errors)
     if rc != 0:
         res["errors"].append("compile.sh --check failed on the staged state")
+        hard_errors.append("compile.sh --check failed on the staged state")
 
+    if dry_run and res["compile_ok"] and violations:
+        res["status"] = "DRY_RUN_NEEDS_LIFT"
+        return res
     if res["errors"]:
         res["status"] = "REJECTED"
         return res
@@ -4006,6 +4150,10 @@ def apply_proposal(
             return res
 
         res["status"] = "APPLIED"
+        if "role-policy.json" in res["changed"]:
+            rp_now = load_role_policy(sdir)
+            if rp_now["global"].get("auto_sync_provider_symlinks", True):
+                res["symlink_sync"] = sync_provider_skill_symlinks(state_dir=sdir, runtime_dir=rdir)
         if proposal_md:
             pm = os.path.abspath(os.path.expanduser(proposal_md))
             summary = [

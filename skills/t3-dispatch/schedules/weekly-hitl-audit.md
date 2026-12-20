@@ -3,13 +3,13 @@
 Bind in T3 Code via `schedule_task`:
 - **Name**: `weekly-routing-audit`
 - **Cron**: `0 10 * * 1` (Monday 10:00 local time, fresh standalone thread). Do NOT register a daily task: daily checks piggyback lazily on `verify-diff.sh`.
-- **Visibility**: If `t3_thread_organize` is exposed, pin this thread until Phase 2 completes, then unpin/archive.
+- **Visibility**: Silent when healthy! Only pin via `t3_thread_organize` if actionable changes require user confirmation; unpin/archive once Phase 2 completes.
 
 ## Instructions (single source of truth: the audit skill)
 
-1. Load the **`t3-dispatch-audit`** skill and run it in **Mode C — Weekly Empirical Audit**, end to end. If the skill is not auto-discovered in this provider, read `~/.local/share/t3-dispatch-audit/SKILL.md` and follow it verbatim. Do not follow any older procedure copied elsewhere.
-2. Non-negotiable guardrails (restated here because this run is unattended; the skill is authoritative for everything else):
-   - **Phase 1 is read-only.** Write only under `~/.config/t3-dispatch/proposals/` (digest, proposal, `t3-dispatch stage` copies), post the A/B/C/D summary, then **stop and wait** for the user's reply. Never touch `~/.t3/userdata/settings.json`.
-   - **Split objective findings from personal overrides**: objective capability facts go to `routing.toml` `[[models]]` / `quirks.toml`; costs, quotas, role eligibility and personal prompts go to `channels.toml`, `t3-dispatch sub|role`, `model-prompts.toml`.
-   - **Never overwrite or remove a `# [USER-OVERRIDE]` block** in `routing.toml` unless the user explicitly says to lift or change it (only then pass `--lift-override <SLOT>`). User-stated private pricing and preferences beat public benchmarks.
-   - **Phase 2 only after explicit approval**, and only via `t3-dispatch apply-proposal <staged_dir>` (backup, apply, `compile.sh`, automatic rollback). Never hand-edit live TOML files. Then `collect-diff.sh --ack-snapshot`.
+1. Load the **`t3-dispatch-audit`** skill and run **Mode C — Silent-When-Healthy Weekly Audit**. If the skill is not auto-discovered in this provider, read `~/.local/share/t3-dispatch-audit/SKILL.md` and follow it verbatim.
+2. Non-negotiable guardrails for unattended runs:
+   - **Zero-Action Fast Path**: If 7d slot win-rates are healthy, `inbox/` is empty, no expiring rules/promos need action, and no new model clearly displaces an active slot, run `collect-diff.sh --ack-snapshot`, log `proposals/$(date +%F)-weekly-healthy.md`, post a `<= 4`-line healthy status, and **stop without staging, pinning, or asking questions**.
+   - **Phase 1 is strictly read-only** when proposing changes: stage via `t3-dispatch stage weekly --reuse --with-json`, validate with `--dry-run` (`DRY_RUN_OK` or `DRY_RUN_NEEDS_LIFT`), post the concise Before → After table + `1 / 2 / 3` one-key reply prompt, then **stop and wait**. Never touch `~/.t3/userdata/settings.json`.
+   - **Respect `# [USER-OVERRIDE]`**: Never pass `--lift-override` unless the user explicitly approves replacing that override.
+   - **Atomic Phase 2**: Apply only after approval via `t3-dispatch apply-proposal <staged_dir> --proposal <proposal.md>` (atomic TOML + JSON backup, compile check & auto-rollback), move digested `inbox/*.md` to `inbox/processed/`, and run `collect-diff.sh --ack-snapshot`.

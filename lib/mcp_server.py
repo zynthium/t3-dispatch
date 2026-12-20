@@ -132,7 +132,8 @@ TOOLS_MANIFEST = [
                     "enum": [
                         "list_models", "set_role_policy", "set_global_policy",
                         "snooze_quota", "clear_snooze", "set_subscription",
-                        "set_prompt", "remove_prompt", "set_channel", "sync_capabilities", "weekly_digest"
+                        "set_prompt", "remove_prompt", "set_channel",
+                        "add_inbox_note", "sync_capabilities", "weekly_digest"
                     ],
                 },
                 "target": {"type": "string", "description": "Instance ID (e.g. 'codex'), <instance>:<model>, *:<model_glob>, or 'all'."},
@@ -154,7 +155,8 @@ TOOLS_MANIFEST = [
                 "banned_efforts": {"type": "array", "items": {"type": "string"}},
                 "status": {"type": "string", "enum": ["active", "trial", "disabled"]},
                 "ttl_days": {"type": "integer"},
-                "notes": {"type": "string"},
+                "notes": {"type": "string", "description": "Human notes, or note body when action='add_inbox_note'."},
+                "urgent": {"type": "boolean", "description": "Prefix [URGENT] on line 1 when action='add_inbox_note'."},
                 "channel_id": {"type": "string"},
                 "cost_multiplier": {"type": "number"},
                 "channel_status": {"type": "string", "enum": ["healthy", "throttled", "cooldown", "down", "disabled"]},
@@ -283,6 +285,14 @@ def _handle_customize(args):
         }
         saved_ch = core.upsert_channel(ch_entry)
         return {"status": "saved", "channel": saved_ch}
+
+    if act == "add_inbox_note":
+        saved_note = core.add_inbox_note(
+            text=str(args.get("notes") or args.get("edit_prompt") or ""),
+            topic=str(args.get("target") or ""),
+            urgent=bool(args.get("urgent", False)),
+        )
+        return {"status": "saved", **saved_note}
 
     if act == "weekly_digest":
         collector = os.path.join(core.get_runtime_dir(), "scripts", "collect-diff.sh")

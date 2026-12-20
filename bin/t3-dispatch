@@ -279,19 +279,53 @@ else:
     sys.stdout.write(core.format_audit_snapshot(snap))
 PYEOF
     ;;
-  stage)
+  inbox)
     exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
-import sys
+import argparse, glob, os, sys
 sys.path.insert(0, sys.argv[1])
 import t3_dispatch_core as core
 
-args = [a for a in sys.argv[2:] if not a.startswith("-")]
+ap = argparse.ArgumentParser(prog="t3-dispatch inbox", description="Capture or list field intelligence notes in ~/.config/t3-dispatch/inbox/")
+ap.add_argument("text", nargs="*", help="Note content to record")
+ap.add_argument("--topic", default="", help="Optional short slug for filename")
+ap.add_argument("--urgent", action="store_true", help="Prefix [URGENT] on line 1 for next-task daily pulse alert")
+ap.add_argument("--list", action="store_true", help="List unprocessed inbox notes")
+ns = ap.parse_args(sys.argv[2:])
+
+if ns.list or not ns.text:
+    idir = os.path.join(core.get_state_dir(), "inbox")
+    notes = [os.path.basename(p) for p in sorted(glob.glob(os.path.join(idir, "*.md"))) if os.path.basename(p).lower() != "readme.md"]
+    if not ns.text and not ns.list:
+        ap.print_help(sys.stderr)
+        sys.exit(1)
+    print(f"==> Unprocessed inbox notes ({len(notes)}):")
+    for n in notes:
+        print(f"    {n}")
+    sys.exit(0)
+
+res = core.add_inbox_note(text=" ".join(ns.text), topic=ns.topic, urgent=ns.urgent)
+print(f"==> Saved inbox note: {res['path']} (urgent={res['urgent']})")
+PYEOF
+    ;;
+  stage)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import argparse, sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+ap = argparse.ArgumentParser(prog="t3-dispatch stage", description="Copy live TOML (and optional role/quota JSON) into proposals/staged-<date>-<topic>/")
+ap.add_argument("topic", nargs="?", default="routing")
+ap.add_argument("--reuse", action="store_true", help="Reuse existing staged dir for today's topic instead of failing")
+ap.add_argument("--with-json", action="store_true", help="Also seed role-policy.json & quota-state.json for atomic staging")
+ns = ap.parse_args(sys.argv[2:])
+
 try:
-    res = core.stage_proposal(topic=args[0] if args else "routing")
+    res = core.stage_proposal(topic=ns.topic, reuse=ns.reuse, with_json=ns.with_json)
 except ValueError as exc:
     sys.stderr.write(f"ERROR: {exc}\n")
     sys.exit(1)
-print(f"==> Staged {len(res['files'])} file(s) for editing: {res['staged_dir']}")
+reused_note = " (reused existing draft)" if res.get("reused") else ""
+print(f"==> Staged {len(res['files'])} file(s) for editing: {res['staged_dir']}{reused_note}")
 for f in res["files"]:
     print(f"    {f}")
 print("    Next: edit the staged copies, then `t3-dispatch apply-proposal <dir> --dry-run`.")
@@ -326,14 +360,17 @@ else:
         print(f"  [FAIL] {e}")
     for v in res.get("override_violations", []):
         print(f"    - {v}")
+    if res["status"] == "DRY_RUN_NEEDS_LIFT":
+        print("    [NOTE] Staged configs compile cleanly (compile_ok=True); pass --lift-override <SLOT|table:id> in Phase 2 ONLY if the user approves changing the override(s) above.")
     for key in ("compile_check", "compile"):
         if res.get(key) and (res["status"] != "APPLIED" or key == "compile"):
-            print(f"    {key}: {res[key].splitlines()[-1] if res['status'] in ('APPLIED', 'DRY_RUN_OK') else res[key]}")
+            compact_ok = res["status"] in ("APPLIED", "DRY_RUN_OK", "DRY_RUN_NEEDS_LIFT")
+            print(f"    {key}: {res[key].splitlines()[-1] if compact_ok else res[key]}")
     if res.get("backups"):
         print(f"    backups: {', '.join(res['backups'])}")
     if ns.dry_run and res.get("diff"):
         print(res["diff"])
-sys.exit({"APPLIED": 0, "DRY_RUN_OK": 0, "NOOP": 0, "REJECTED": 2, "ROLLED_BACK": 3}.get(res["status"], 1))
+sys.exit({"APPLIED": 0, "DRY_RUN_OK": 0, "NOOP": 0, "DRY_RUN_NEEDS_LIFT": 2, "REJECTED": 2, "ROLLED_BACK": 3}.get(res["status"], 1))
 PYEOF
     ;;
   -h|--help|help|*)
@@ -362,8 +399,9 @@ Commands:
   sync                                            Recompile thin trigger SKILL.md
   gc [--keep-days 30] [--bundle-days 14] [--dry-run]
                                                   Garbage-collect expired tickets, temp review bundles & abandoned staged-* dirs
+  inbox [--urgent] [--topic slug] "<note>"        Record a field note into inbox/ (or --list pending notes)
   audit-snapshot [--json]                         Compact routing state for audits (roles, USER-OVERRIDEs, expiring TTLs, inbox)
-  stage [topic]                                   Copy live TOML state into proposals/staged-<date>-<topic>/ for editing
+  stage [topic] [--reuse] [--with-json]           Copy live TOML (+ optional role/quota JSON) into proposals/staged-<date>-<topic>/
   apply-proposal <dir> [--dry-run] [--lift-override SLOT] [--proposal md]
                                                   Validate (compile --check + USER-OVERRIDE guard), back up, apply, auto-rollback
 EOF
