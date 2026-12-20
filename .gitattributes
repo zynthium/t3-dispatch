@@ -1,0 +1,4 @@
+lib/__pycache__/** export-ignore
+**/__pycache__/** export-ignore
+*.pyc export-ignore
+*.pyo export-ignore

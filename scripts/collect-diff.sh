@@ -202,9 +202,17 @@ except ImportError:
         if not s:
             return ""
         if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
-            if s.startswith('"'):
-                return bytes(s[1:-1], "utf-8").decode("unicode_escape")
-            return s[1:-1]
+            if s.startswith("'"):
+                return s[1:-1]
+            return re.sub(
+                r'\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[btnfr"\\])',
+                lambda m: (
+                    chr(int(m.group(1)[1:], 16))
+                    if m.group(1)[0] in ("u", "U")
+                    else {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}[m.group(1)]
+                ),
+                s[1:-1],
+            )
         if s.lower() == "true":
             return True
         if s.lower() == "false":
@@ -1044,4 +1052,21 @@ else:
             out.append(f"- {w}")
 
     emit_output("\n".join(out), has_weekly_delta)
+
+# Silent opportunistic state GC (preserves NO_DELTA zero-noise contract)
+try:
+    _lib_candidate = os.path.abspath(os.path.join(os.path.dirname(os.environ.get("CD_CHANNELS_FILE", "")), "..", "..", ".local", "share", "t3-dispatch", "lib"))
+    for _lp in (os.path.join(os.getcwd(), "lib"), _lib_candidate):
+        if os.path.isfile(os.path.join(_lp, "t3_dispatch_core.py")):
+            if _lp not in sys.path:
+                sys.path.insert(0, _lp)
+            import t3_dispatch_core as _core
+            if os.environ.get("CD_ACK_SNAPSHOT") != "1":
+                _core.prune_stale_state(
+                    state_dir=os.environ.get("CD_STATE_DIR") or None,
+                    now_dt=_core.utc_now(os.environ.get("CD_NOW_ISO", "").strip()),
+                )
+            break
+except Exception:
+    pass
 PYEOF

@@ -6,6 +6,7 @@ with a per-process cryptographic X-T3-Token header to block cross-origin CSRF / 
 """
 
 import argparse
+import errno
 import json
 import os
 import secrets
@@ -70,6 +71,14 @@ def create_handler(csrf_token, html_template_path):
                 try:
                     reg = core.build_registered_models_catalog()
                     self._send_json(200, {"ok": True, "data": reg})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if parsed.path == "/api/tickets":
+                try:
+                    feed = core.list_recent_tickets(limit=50)
+                    self._send_json(200, {"ok": True, "data": feed})
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return
@@ -509,8 +518,29 @@ def _cmd_run(args):
         sys.stderr.write(f"ERROR: Missing UI template at {html_path}\n")
         sys.exit(1)
 
+    if not args.write_pidfile and not args.print_token and int(args.port) != 0:
+        pidfile, logfile = _ui_paths()
+        st = _build_status_payload(pidfile, logfile)
+        if st.get("status") == "running" and int(st.get("port") or 0) == int(args.port):
+            print(f"==> t3-dispatch UI already running (pid={st['pid']}) at {st['url']}", flush=True)
+            if not args.no_open:
+                try:
+                    webbrowser.open(st["url"])
+                except Exception:
+                    pass
+            return
+
     token = secrets.token_hex(16)
-    server = ThreadingHTTPServer((args.host, args.port), create_handler(token, html_path))
+    try:
+        server = ThreadingHTTPServer((args.host, args.port), create_handler(token, html_path))
+    except OSError as exc:
+        if getattr(exc, "errno", None) == errno.EADDRINUSE:
+            sys.stderr.write(
+                f"ERROR: {args.host}:{args.port} is already in use. "
+                "Try `t3-dispatch ui --port 0` (auto-select free port) or `t3-dispatch ui status`.\n"
+            )
+            sys.exit(1)
+        raise
     actual_host, actual_port = server.server_address
     url = _format_url(actual_host, actual_port)
 

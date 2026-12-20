@@ -59,6 +59,19 @@ TOOLS_MANIFEST = [
                     "description": "Allocate a .git/t3-dispatch/artifacts/<task_id>.md file for read-only output handoff (default: true for MAPPER/DEEP_RCA).",
                 },
                 "verify_cmds": {"type": "array", "items": {"type": "string"}},
+                "gate_exemptions": {
+                    "type": "object",
+                    "description": "Explicit Stage-1 verify-diff exemptions for legitimate refactors (e.g. deleting obsolete assertions, editing lint/TS configs, or allowing empty diff).",
+                    "properties": {
+                        "allow_empty_diff": {"type": "boolean"},
+                        "allow_assertion_drop": {"type": "boolean"},
+                        "allow_protected_configs": {"type": "boolean"},
+                        "allow_shortcuts": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": ["test_skip", "type_suppress", "lint_suppress", "test_backdoor"]},
+                        },
+                    },
+                },
                 "parallel": {"type": "boolean", "default": False},
                 "preferred_model": {"type": "string", "description": "Orchestrator's own soft preference; still subject to every gate. For a model the USER named, use user_directive.model."},
                 "user_directive": {
@@ -91,7 +104,7 @@ TOOLS_MANIFEST = [
             "type": "object",
             "properties": {
                 "task_id": {"type": "string", "description": "Ticket ID returned by dispatch_plan."},
-                "repo_path": {"type": "string", "default": ".", "description": "Git repository or child worktree path."},
+                "repo_path": {"type": "string", "description": "Git repository or child worktree path (defaults to repo_root locked at dispatch_plan)."},
                 "base_ref": {"type": "string", "description": "Override diff base (default: base commit locked at dispatch_plan, else HEAD)."},
                 "turns": {"type": "integer", "default": 0},
                 "ctx_k": {"type": "integer", "default": 0},
@@ -301,6 +314,7 @@ def _plan_kwargs(args):
         non_goals=args.get("non_goals") or [],
         artifact_out=args.get("artifact_out") if "artifact_out" in args else None,
         verify_cmds=args.get("verify_cmds") or [],
+        gate_exemptions=args.get("gate_exemptions") or None,
         parallel=bool(args.get("parallel", False)),
         preferred_model=str(args.get("preferred_model") or ""),
         repo_path=str(args.get("repo_path") or ""),
@@ -341,7 +355,7 @@ def dispatch_tool_call(name, arguments):
     if name == "dispatch_verify":
         return core.verify_locked_task(
             task_id=str(args["task_id"]),
-            repo_path=str(args.get("repo_path") or "."),
+            repo_path=str(args.get("repo_path") or ""),
             base_ref=str(args.get("base_ref") or ""),
             turns=int(args.get("turns") or 0),
             ctx_k=int(args.get("ctx_k") or 0),

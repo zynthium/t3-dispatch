@@ -12,6 +12,7 @@ Responsibilities:
 4. Ticket-locked brief assembly (dispatch_plan) and deterministic verification wrapper (dispatch_verify).
 """
 
+import contextlib
 import datetime
 import fnmatch
 import glob
@@ -19,10 +20,17 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
+import threading
 import uuid
 from collections import defaultdict
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 
 # ---------------------------------------------------------------------------
 # 1. Zero-Dependency TOML Loader & Serializer
@@ -56,7 +64,17 @@ except ImportError:
         if not s:
             return ""
         if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
-            return bytes(s[1:-1], "utf-8").decode("unicode_escape") if s.startswith('"') else s[1:-1]
+            if s.startswith("'"):
+                return s[1:-1]
+            return re.sub(
+                r'\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[btnfr"\\])',
+                lambda m: (
+                    chr(int(m.group(1)[1:], 16))
+                    if m.group(1)[0] in ("u", "U")
+                    else {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}[m.group(1)]
+                ),
+                s[1:-1],
+            )
         if s.lower() == "true":
             return True
         if s.lower() == "false":
@@ -142,6 +160,32 @@ def atomic_write_text(path, content):
     finally:
         if os.path.exists(tmp_p):
             os.unlink(tmp_p)
+
+
+_STATE_LOCK_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def state_lock(state_dir=None, name=".state.lock"):
+    """Re-entrant cross-process exclusive file lock protecting Read-Modify-Write state transitions."""
+    sdir = state_dir or get_state_dir()
+    lock_path = os.path.realpath(os.path.join(sdir, name))
+    held = getattr(_STATE_LOCK_TLS, "held", None)
+    if held is None:
+        held = set()
+        _STATE_LOCK_TLS.held = held
+    if lock_path in held or fcntl is None:
+        yield
+        return
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        held.add(lock_path)
+        try:
+            yield
+        finally:
+            held.discard(lock_path)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------------------
@@ -281,7 +325,8 @@ def load_quota_state(state_dir=None, now_dt=None):
         active_snoozes[scope] = entry
 
     if expired_removed and os.path.isfile(qpath):
-        _save_quota_state_raw(qpath, raw["subscriptions"], active_snoozes)
+        with state_lock(state_dir):
+            _save_quota_state_raw(qpath, raw["subscriptions"], active_snoozes)
 
     return {"subscriptions": raw["subscriptions"], "snoozes": active_snoozes}
 
@@ -311,15 +356,16 @@ def set_quota_snooze(scope, reset_in="5h", reset_at="", reason="", state_dir=Non
         raise ValueError("Quota snooze 'scope' (e.g. 'codex' or 'antigravity:gemini-4-carbon') is required.")
 
     target_dt = resolve_reset_timestamp(reset_in=reset_in, reset_at=reset_at, now_dt=now_dt)
-    qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
-    entry = {
-        "scope": scope_clean,
-        "snoozed_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "reset_at": target_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "reason": str(reason or "Subscription quota window exhausted").strip(),
-    }
-    qs["snoozes"][scope_clean] = entry
-    _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"])
+    with state_lock(sdir):
+        qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
+        entry = {
+            "scope": scope_clean,
+            "snoozed_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "reset_at": target_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "reason": str(reason or "Subscription quota window exhausted").strip(),
+        }
+        qs["snoozes"][scope_clean] = entry
+        _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"])
     entry["remaining_minutes"] = max(1, int(round((target_dt - now_dt).total_seconds() / 60.0)))
     return entry
 
@@ -327,19 +373,19 @@ def set_quota_snooze(scope, reset_in="5h", reset_at="", reason="", state_dir=Non
 def clear_quota_snooze(scope, state_dir=None, now_dt=None):
     sdir = state_dir or get_state_dir()
     now_dt = now_dt or utc_now()
-    qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
     scope_clean = str(scope or "").strip()
-    removed = []
-    if scope_clean.lower() == "all":
-        removed = list(qs["snoozes"].keys())
-        qs["snoozes"] = {}
-    else:
-        # Clear exact match AND any child instance:model entries if an instance was cleared
-        for k in list(qs["snoozes"].keys()):
-            if k == scope_clean or k.startswith(scope_clean + ":"):
-                removed.append(k)
-                qs["snoozes"].pop(k, None)
-    _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"])
+    with state_lock(sdir):
+        qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
+        removed = []
+        if scope_clean.lower() == "all":
+            removed = list(qs["snoozes"].keys())
+            qs["snoozes"] = {}
+        else:
+            for k in list(qs["snoozes"].keys()):
+                if k == scope_clean or k.startswith(scope_clean + ":"):
+                    removed.append(k)
+                    qs["snoozes"].pop(k, None)
+        _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"])
     return {"cleared": removed, "active_snoozes": len(qs["snoozes"])}
 
 
@@ -352,9 +398,10 @@ def set_instance_subscription(instance_id, tier, state_dir=None, now_dt=None):
         raise ValueError("'instance_id' is required.")
     if tier_l not in VALID_SUBSCRIPTION_TIERS:
         raise ValueError(f"Invalid subscription tier '{tier}' (valid: {', '.join(VALID_SUBSCRIPTION_TIERS)})")
-    qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
-    qs["subscriptions"][iid] = tier_l
-    _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"])
+    with state_lock(sdir):
+        qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
+        qs["subscriptions"][iid] = tier_l
+        _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"])
     return {"instance_id": iid, "subscription_tier": tier_l}
 
 
@@ -391,8 +438,9 @@ def append_quota_unavailable_ledger(model_id, channel_id, effort, domain, task_i
         "needs_alt_review": False,
         "risk_reasons": "none",
     }
-    with open(ledger, "a", encoding="utf-8") as f:
-        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with state_lock(sdir, ".ledger.lock"):
+        with open(ledger, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return row
 
 
@@ -637,46 +685,48 @@ def set_model_role_policy(
     if not tgt:
         raise ValueError("'target' (e.g. 'codex:gpt-6.3-astra', 'antigravity:gemini-helium', or 'all') is required.")
 
-    rp = load_role_policy(sdir)
-    if reset_default:
-        if tgt.lower() == "all":
-            rp["models"] = {}
+    with state_lock(sdir):
+        rp = load_role_policy(sdir)
+        if reset_default:
+            if tgt.lower() == "all":
+                rp["models"] = {}
+            else:
+                rp["models"].pop(tgt, None)
         else:
-            rp["models"].pop(tgt, None)
-    else:
-        cur = dict(rp["models"].get(tgt) or {})
-        if can_orchestrate is not None:
-            cur["can_orchestrate"] = bool(can_orchestrate)
-        if can_delegate is not None:
-            cur["can_delegate"] = bool(can_delegate)
-        if capability_tier is not None:
-            t_int = int(capability_tier)
-            if t_int not in (1, 2, 3):
-                raise ValueError(f"capability_tier must be 1 (T1), 2 (T2), or 3 (T3); got {capability_tier}")
-            cur["capability_tier"] = t_int
-        rp["models"][tgt] = cur
+            cur = dict(rp["models"].get(tgt) or {})
+            if can_orchestrate is not None:
+                cur["can_orchestrate"] = bool(can_orchestrate)
+            if can_delegate is not None:
+                cur["can_delegate"] = bool(can_delegate)
+            if capability_tier is not None:
+                t_int = int(capability_tier)
+                if t_int not in (1, 2, 3):
+                    raise ValueError(f"capability_tier must be 1 (T1), 2 (T2), or 3 (T3); got {capability_tier}")
+                cur["capability_tier"] = t_int
+            rp["models"][tgt] = cur
 
-    doc = _save_role_policy_raw(_role_policy_path(sdir), rp["global"], rp["models"])
-    sync_res = (
-        sync_provider_skill_symlinks(state_dir=sdir, runtime_dir=runtime_dir, t3_settings_path=t3_settings_path)
-        if rp["global"].get("auto_sync_provider_symlinks", True)
-        else {"synced": False}
-    )
+        doc = _save_role_policy_raw(_role_policy_path(sdir), rp["global"], rp["models"])
+        sync_res = (
+            sync_provider_skill_symlinks(state_dir=sdir, runtime_dir=runtime_dir, t3_settings_path=t3_settings_path)
+            if rp["global"].get("auto_sync_provider_symlinks", True)
+            else {"synced": False}
+        )
     return {"target": tgt, "policy": doc["models"].get(tgt), "symlink_sync": sync_res}
 
 
 def set_global_role_policy(updates, state_dir=None, runtime_dir=None, t3_settings_path=None):
     sdir = state_dir or get_state_dir()
-    rp = load_role_policy(sdir)
-    for k in DEFAULT_ROLE_POLICY_GLOBAL:
-        if k in updates and updates[k] is not None:
-            rp["global"][k] = bool(updates[k])
-    doc = _save_role_policy_raw(_role_policy_path(sdir), rp["global"], rp["models"])
-    sync_res = (
-        sync_provider_skill_symlinks(state_dir=sdir, runtime_dir=runtime_dir, t3_settings_path=t3_settings_path)
-        if rp["global"].get("auto_sync_provider_symlinks", True)
-        else {"synced": False}
-    )
+    with state_lock(sdir):
+        rp = load_role_policy(sdir)
+        for k in DEFAULT_ROLE_POLICY_GLOBAL:
+            if k in updates and updates[k] is not None:
+                rp["global"][k] = bool(updates[k])
+        doc = _save_role_policy_raw(_role_policy_path(sdir), rp["global"], rp["models"])
+        sync_res = (
+            sync_provider_skill_symlinks(state_dir=sdir, runtime_dir=runtime_dir, t3_settings_path=t3_settings_path)
+            if rp["global"].get("auto_sync_provider_symlinks", True)
+            else {"synced": False}
+        )
     return {"global": doc["global"], "symlink_sync": sync_res}
 
 
@@ -793,10 +843,15 @@ def hash_worktree_paths(root, paths):
     return out
 
 
-def capture_repo_baseline(repo_path):
+def capture_repo_baseline(repo_path, strict=False):
     """Record HEAD and pre-existing dirty files so dispatch_verify judges only the worker's diff."""
-    root = (_git(repo_path or ".", "rev-parse", "--show-toplevel") or "").strip()
+    raw_p = str(repo_path or "").strip()
+    if strict and raw_p and not os.path.isdir(raw_p):
+        raise ValueError(f"Invalid repo_path '{raw_p}': directory does not exist.")
+    root = (_git(raw_p or ".", "rev-parse", "--show-toplevel") or "").strip()
     if not root:
+        if strict and raw_p:
+            raise ValueError(f"Invalid repo_path '{raw_p}': not a valid Git repository.")
         return {}
     base_sha = (_git(root, "rev-parse", "--verify", "HEAD^{commit}") or "").strip()
     fields = (_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all") or "").split("\0")
@@ -1887,7 +1942,9 @@ def _compute_failure_fingerprint(failure, summary, repo_path="", base_used="", i
 
 
 def _replan_args(ticket, **overrides):
-    args = {k: ticket.get(k) for k in REPLAN_KEYS if ticket.get(k) not in (None, "", [])}
+    args = {k: ticket.get(k) for k in REPLAN_KEYS if ticket.get(k) not in (None, "", [], {})}
+    if ticket.get("gate_exemptions"):
+        args["gate_exemptions"] = ticket["gate_exemptions"]
     args["role"] = ticket.get("role")
     if ticket.get("repo_root"):
         args["repo_path"] = ticket["repo_root"]
@@ -1960,7 +2017,7 @@ def build_escalation_plan(ticket, failure, summary="", fail_log_path="", prev_fi
             "the edit from the RCA result (dispatch_verify on the RCA returns resume_plan_args; failed models are deprioritized)."
         ),
         "next_plan_args": _replan_args(
-            ticket, mode="read_only", role="DEEP_RCA", allow_globs=None, verify_cmds=None, parallel=None,
+            ticket, mode="read_only", role="DEEP_RCA", allow_globs=None, verify_cmds=None, parallel=None, gate_exemptions=None,
             goal=(
                 f"Root-cause why {attempt} attempts failed ({why}).{shift_note}{log_hint}\n"
                 f"Do not edit files; report the root cause with path:line evidence.\n\nOriginal goal: {ticket['goal']}"
@@ -1989,8 +2046,9 @@ def append_review_verdict(sdir, ticket, verdict, notes="", now_dt=None):
     }
     path = os.path.join(sdir, "telemetry", "reviews.jsonl")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    with state_lock(sdir, ".ledger.lock"):
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     return rec
 
 
@@ -2306,9 +2364,9 @@ def plan_batch(task_kwargs_list, sync_capabilities=None, state_dir=None, t3_sett
     plans = []
     for idx, raw_kw in enumerate(task_kwargs_list):
         kw = {k: v for k, v in raw_kw.items() if k not in ("sync_capabilities", "supersedes")}
-        rpath = str(kw.get("repo_path") or "")
+        rpath = str(kw.get("repo_path") or "").strip()
         if rpath not in baselines_by_repo:
-            baselines_by_repo[rpath] = capture_repo_baseline(rpath or ".")
+            baselines_by_repo[rpath] = capture_repo_baseline(rpath or ".", strict=bool(rpath))
         extra_deny = auto_deny_by_idx.get(idx) or []
         if extra_deny:
             merged_deny = list(kw.get("deny_globs") or [])
@@ -2397,6 +2455,38 @@ def _resolve_user_pinned_model(raw, models_list):
     return runnable[0], ""
 
 
+VALID_SHORTCUT_EXEMPTIONS = ("test_skip", "type_suppress", "lint_suppress", "test_backdoor")
+
+
+def normalize_gate_exemptions(raw):
+    """Validate and canonicalize optional Stage-1 verify-diff exemptions locked on a ticket."""
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("gate_exemptions must be an object")
+    out = {}
+    for bkey in ("allow_empty_diff", "allow_assertion_drop", "allow_protected_configs"):
+        if raw.get(bkey):
+            out[bkey] = True
+    sc_raw = raw.get("allow_shortcuts") or []
+    if isinstance(sc_raw, str):
+        sc_raw = [sc_raw]
+    shortcuts = []
+    for item in sc_raw:
+        sv = str(item or "").strip().lower()
+        if not sv:
+            continue
+        if sv not in VALID_SHORTCUT_EXEMPTIONS:
+            raise ValueError(
+                f"Invalid gate_exemptions.allow_shortcuts '{sv}' (valid: {', '.join(VALID_SHORTCUT_EXEMPTIONS)})"
+            )
+        if sv not in shortcuts:
+            shortcuts.append(sv)
+    if shortcuts:
+        out["allow_shortcuts"] = shortcuts
+    return out
+
+
 def _plan_and_lock_task_impl(
     goal,
     caller_model="",
@@ -2410,6 +2500,7 @@ def _plan_and_lock_task_impl(
     acceptance_criteria=None,
     non_goals=None,
     verify_cmds=None,
+    gate_exemptions=None,
     parallel=False,
     preferred_model="",
     sync_capabilities=None,
@@ -2804,8 +2895,13 @@ def _plan_and_lock_task_impl(
         isolation="worktree" if use_worktree else "",
     )
 
+    norm_exemptions = normalize_gate_exemptions(gate_exemptions)
+    raw_repo_arg = str(repo_path or "").strip()
+
     # Lock the diff baseline now: reroutes inherit the original one so partial edits stay attributable.
-    repo_baseline = baseline if baseline is not None else capture_repo_baseline(repo_path or ".")
+    repo_baseline = (
+        baseline if baseline is not None else capture_repo_baseline(raw_repo_arg or ".", strict=bool(raw_repo_arg))
+    )
     dirty_anchors = (
         _find_dirty_anchors(repo_baseline.get("pre_dirty"), anchors, allow_globs)
         if use_worktree else []
@@ -2847,6 +2943,8 @@ def _plan_and_lock_task_impl(
         "failure_fingerprints": chain["failure_fingerprints"],
         "resume_edit": chain["resume_edit"],
     }
+    if norm_exemptions:
+        ticket["gate_exemptions"] = norm_exemptions
     if ud:
         ticket["user_directive"] = ud
         ticket["user_override"] = user_override
@@ -2888,6 +2986,13 @@ def _plan_and_lock_task_impl(
         **({"batch_id": batch_id} if batch_id else {}),
         "delegate_task_args": delegate_args,
     }
+    if norm_exemptions:
+        res_out["gate_exemptions"] = norm_exemptions
+    if not raw_repo_arg and mode == "edit":
+        res_out["repo_path_warning"] = (
+            "Advisory: repo_path was omitted (fell back to MCP server cwd). "
+            "Pass an explicit absolute repo_path in multi-window sessions to avoid cross-repo baseline drift."
+        )
     if dirty_anchors:
         res_out["worktree_dirty_anchors"] = dirty_anchors
         res_out["worktree_warning"] = (
@@ -2927,7 +3032,7 @@ def _plan_and_lock_task_impl(
 
 def verify_locked_task(
     task_id,
-    repo_path=".",
+    repo_path="",
     base_ref="",
     turns=0,
     ctx_k=0,
@@ -2955,6 +3060,8 @@ def verify_locked_task(
 
     with open(ticket_path, "r", encoding="utf-8") as f:
         ticket = json.load(f)
+
+    repo_path = str(repo_path or "").strip() or str(ticket.get("repo_root") or "").strip() or "."
 
     # Branch R: record the cross-family reviewer's verdict (no re-run of the Stage-1 gate).
     verdict = str(review_verdict or "").strip().lower()
@@ -3027,6 +3134,7 @@ def verify_locked_task(
             acceptance_criteria=ticket.get("acceptance_criteria") or [],
             non_goals=ticket.get("non_goals") or [],
             verify_cmds=ticket.get("verify_cmds") or [],
+            gate_exemptions=ticket.get("gate_exemptions") or None,
             parallel=bool(ticket.get("parallel", False)),
             baseline={
                 "repo_root": ticket.get("repo_root", ""),
@@ -3113,6 +3221,15 @@ def verify_locked_task(
     if ticket["mode"] == "read_only":
         cmd.append("--read-only")
     else:
+        gex = normalize_gate_exemptions(ticket.get("gate_exemptions"))
+        if gex.get("allow_empty_diff"):
+            cmd.append("--allow-empty")
+        if gex.get("allow_protected_configs"):
+            cmd.append("--no-protect-configs")
+        if gex.get("allow_assertion_drop"):
+            cmd.append("--allow-assertion-drop")
+        for sc_cat in gex.get("allow_shortcuts", []):
+            cmd.extend(["--allow-shortcut", sc_cat])
         if ticket.get("allow_globs"):
             cmd.extend(["--allow", ",".join(ticket["allow_globs"])])
         if ticket.get("deny_globs"):
@@ -3221,6 +3338,10 @@ def verify_locked_task(
 
         # Inject Locked Task Contract (Goal / Acceptance Criteria / Non-Goals) for Spec-Compliance review!
         contract_sec = format_review_contract_section(ticket)
+        if ticket.get("gate_exemptions"):
+            contract_sec += (
+                f"- **Authorized Stage-1 Gate Exemptions**: `{json.dumps(ticket['gate_exemptions'], ensure_ascii=False)}`\n\n"
+            )
         if "## 1. Stage-1 Deterministic Gate Certificate" in bundle_md:
             bundle_md = bundle_md.replace(
                 "## 1. Stage-1 Deterministic Gate Certificate",
@@ -3273,81 +3394,140 @@ def verify_locked_task(
 # ---------------------------------------------------------------------------
 # 8. Personalized Model Prompt & Channel Persistence Writers (TOML)
 # ---------------------------------------------------------------------------
+def _extract_toml_comments(path, table_header):
+    """Extract top-of-file preamble comments and per-block preceding `#` comments keyed by block `id`."""
+    if not os.path.isfile(path):
+        return [], {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw_lines = [ln.rstrip("\r\n") for ln in f]
+    except OSError:
+        return [], {}
+
+    preamble = []
+    block_comments = {}
+    pending_comments = []
+    in_preamble = True
+    cur_block_comments = None
+    cur_id = None
+    hdr_token = f"[[{table_header}]]"
+
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if stripped == hdr_token:
+            if cur_id and cur_block_comments:
+                block_comments[cur_id] = cur_block_comments
+            if in_preamble:
+                # Any comments separated from preamble by a blank line belong to the first block
+                in_preamble = False
+            cur_block_comments = list(pending_comments)
+            pending_comments = []
+            cur_id = None
+            continue
+        if stripped.startswith("#"):
+            if in_preamble:
+                preamble.append(ln)
+            else:
+                pending_comments.append(ln)
+            continue
+        if not stripped:
+            if in_preamble and preamble:
+                in_preamble = False
+            elif pending_comments:
+                pending_comments = []
+            continue
+        in_preamble = False
+        pending_comments = []
+        m_id = re.match(r'^id\s*=\s*["\']([^"\']+)["\']', stripped)
+        if m_id and cur_id is None:
+            cur_id = m_id.group(1)
+
+    if cur_id and cur_block_comments:
+        block_comments[cur_id] = cur_block_comments
+    return preamble, block_comments
+
+
 def upsert_model_prompt(entry, state_dir=None, runtime_dir=None):
     sdir = state_dir or get_state_dir()
-    cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
-    prompts = list(cfgs["prompts_doc"].get("prompts", []))
+    with state_lock(sdir):
+        cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
+        prompts = list(cfgs["prompts_doc"].get("prompts", []))
 
-    target = str(entry.get("target") or "").strip()
-    if not target:
-        raise ValueError("'target' (e.g. 'claudex:gpt-6.2' or '*:gpt-6.2*') is required.")
+        target = str(entry.get("target") or "").strip()
+        if not target:
+            raise ValueError("'target' (e.g. 'claudex:gpt-6.2' or '*:gpt-6.2*') is required.")
 
-    pid = str(entry.get("id") or re.sub(r"[^a-zA-Z0-9_-]+", "-", target).strip("-").lower() or "custom-prompt")
-    ep = str(entry.get("edit_prompt") or "").strip()
-    rp = str(entry.get("review_prompt") or "").strip()
+        pid = str(entry.get("id") or re.sub(r"[^a-zA-Z0-9_-]+", "-", target).strip("-").lower() or "custom-prompt")
+        ep = str(entry.get("edit_prompt") or "").strip()
+        rp = str(entry.get("review_prompt") or "").strip()
 
-    if len(ep.split()) > 120 or len(rp.split()) > 120:
-        raise ValueError(f"Prompt exceeds 120-word budget (edit={len(ep.split())}w, review={len(rp.split())}w).")
+        if len(ep.split()) > 120 or len(rp.split()) > 120:
+            raise ValueError(f"Prompt exceeds 120-word budget (edit={len(ep.split())}w, review={len(rp.split())}w).")
 
-    clean_obj = {
-        "id": pid,
-        "target": target,
-        "status": str(entry.get("status") or "active").lower(),
-        "ttl_days": int(entry.get("ttl_days") or (14 if str(entry.get("status", "")).lower() == "trial" else 90)),
-        "created_at": str(entry.get("created_at") or utc_now().strftime("%Y-%m-%d")),
-        "edit_prompt": ep,
-        "review_prompt": rp,
-        "preferred_domains": [str(x).strip() for x in entry.get("preferred_domains", []) if str(x).strip()],
-        "avoid_domains": [str(x).strip() for x in entry.get("avoid_domains", []) if str(x).strip()],
-        "default_effort": str(entry.get("default_effort") or "").strip(),
-        "banned_efforts": [str(x).strip().lower() for x in entry.get("banned_efforts", []) if str(x).strip()],
-        "notes": str(entry.get("notes") or "").strip(),
-    }
+        clean_obj = {
+            "id": pid,
+            "target": target,
+            "status": str(entry.get("status") or "active").lower(),
+            "ttl_days": int(entry.get("ttl_days") or (14 if str(entry.get("status", "")).lower() == "trial" else 90)),
+            "created_at": str(entry.get("created_at") or utc_now().strftime("%Y-%m-%d")),
+            "edit_prompt": ep,
+            "review_prompt": rp,
+            "preferred_domains": [str(x).strip() for x in entry.get("preferred_domains", []) if str(x).strip()],
+            "avoid_domains": [str(x).strip() for x in entry.get("avoid_domains", []) if str(x).strip()],
+            "default_effort": str(entry.get("default_effort") or "").strip(),
+            "banned_efforts": [str(x).strip().lower() for x in entry.get("banned_efforts", []) if str(x).strip()],
+            "notes": str(entry.get("notes") or "").strip(),
+        }
 
-    replaced = False
-    for i, existing in enumerate(prompts):
-        if existing.get("id") == pid or existing.get("target") == target:
-            clean_obj["id"] = existing.get("id") or pid
-            prompts[i] = clean_obj
-            replaced = True
-            break
-    if not replaced:
-        prompts.append(clean_obj)
+        replaced = False
+        for i, existing in enumerate(prompts):
+            if existing.get("id") == pid or existing.get("target") == target:
+                clean_obj["id"] = existing.get("id") or pid
+                prompts[i] = clean_obj
+                replaced = True
+                break
+        if not replaced:
+            prompts.append(clean_obj)
 
-    for m in cfgs["routing_doc"].get("models", []):
-        mid = str(m.get("id") or "")
-        t3p = normalize_driver(m.get("t3_provider") or "codex")
-        fam = str(m.get("family") or infer_family(mid, t3p))
-        prof = resolve_personalized_profile(t3p, t3p, fam, mid, m, prompts, cfgs["quirks"])
-        if not prof["budget_ok"]:
-            raise ValueError(
-                f"Budget overflow on model '{mid}': edit={len(prof['edit_rules'])}/4 rules ({prof['edit_word_count']}/120w), "
-                f"review={len(prof['review_rules'])}/4 rules ({prof['review_word_count']}/120w)."
-            )
+        for m in cfgs["routing_doc"].get("models", []):
+            mid = str(m.get("id") or "")
+            t3p = normalize_driver(m.get("t3_provider") or "codex")
+            fam = str(m.get("family") or infer_family(mid, t3p))
+            prof = resolve_personalized_profile(t3p, t3p, fam, mid, m, prompts, cfgs["quirks"])
+            if not prof["budget_ok"]:
+                raise ValueError(
+                    f"Budget overflow on model '{mid}': edit={len(prof['edit_rules'])}/4 rules ({prof['edit_word_count']}/120w), "
+                    f"review={len(prof['review_rules'])}/4 rules ({prof['review_word_count']}/120w)."
+                )
 
-    _write_prompts_toml(os.path.join(sdir, "model-prompts.toml"), prompts)
+        _write_prompts_toml(os.path.join(sdir, "model-prompts.toml"), prompts)
     return clean_obj
 
 
 def delete_model_prompt(prompt_id_or_target, state_dir=None, runtime_dir=None):
     sdir = state_dir or get_state_dir()
-    cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
-    prompts = [
-        p for p in cfgs["prompts_doc"].get("prompts", [])
-        if p.get("id") != prompt_id_or_target and p.get("target") != prompt_id_or_target
-    ]
-    _write_prompts_toml(os.path.join(sdir, "model-prompts.toml"), prompts)
+    with state_lock(sdir):
+        cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
+        prompts = [
+            p for p in cfgs["prompts_doc"].get("prompts", [])
+            if p.get("id") != prompt_id_or_target and p.get("target") != prompt_id_or_target
+        ]
+        _write_prompts_toml(os.path.join(sdir, "model-prompts.toml"), prompts)
     return len(prompts)
 
 
 def _write_prompts_toml(path, prompts):
-    lines = ["# T3 Code Personalized Per-Instance & Per-Model Prompts (Managed by t3-dispatch)\n"]
+    preamble, block_comments = _extract_toml_comments(path, "prompts")
+    lines = list(preamble) if preamble else ["# T3 Code Personalized Per-Instance & Per-Model Prompts (Managed by t3-dispatch)"]
+    lines.append("")
     fields = (
         "id", "target", "status", "ttl_days", "created_at",
         "edit_prompt", "review_prompt", "preferred_domains",
         "avoid_domains", "default_effort", "banned_efforts", "notes"
     )
     for p in prompts:
+        for c_ln in block_comments.get(str(p.get("id") or ""), []):
+            lines.append(c_ln)
         lines.append("[[prompts]]")
         for k in fields:
             v = p.get(k)
@@ -3363,55 +3543,57 @@ def _write_prompts_toml(path, prompts):
 
 def upsert_channel(entry, state_dir=None, runtime_dir=None):
     sdir = state_dir or get_state_dir()
-    cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
-    ch_doc = cfgs["channels_doc"]
-    watch_pat = str(ch_doc.get("watch_pattern") or "(gemini-(?:[345]|helium)|gpt-[567]|o[345]|codex|claude-(?:sonnet|opus|haiku|fable|[345])|deepseek|qwen|glm|kimi|minimax|grok|neon|carbon|helium|hydrogen|astra|sol|terra)")
-    channels = list(ch_doc.get("channels", []))
+    ch_path = os.path.join(sdir, "channels.toml")
+    with state_lock(sdir):
+        preamble, block_comments = _extract_toml_comments(ch_path, "channels")
+        cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
+        ch_doc = cfgs["channels_doc"]
+        watch_pat = str(ch_doc.get("watch_pattern") or "(gemini-(?:[345]|helium)|gpt-[567]|o[345]|codex|claude-(?:sonnet|opus|haiku|fable|[345])|deepseek|qwen|glm|kimi|minimax|grok|neon|carbon|helium|hydrogen|astra|sol|terra)")
+        channels = list(ch_doc.get("channels", []))
 
-    cid = str(entry.get("id") or "").strip()
-    if not cid:
-        raise ValueError("Channel 'id' is required.")
+        cid = str(entry.get("id") or "").strip()
+        if not cid:
+            raise ValueError("Channel 'id' is required.")
 
-    replaced = False
-    for i, c in enumerate(channels):
-        if c.get("id") == cid:
-            merged = dict(c)
-            for k in ("provider_family", "status", "cost_multiplier", "priority", "expires_at", "cooldown_until", "catalog_url", "auth_env", "notes"):
-                if k in entry and entry[k] is not None:
-                    merged[k] = entry[k]
-            merged["cost_multiplier"] = float(merged.get("cost_multiplier", 1.0))
-            merged["priority"] = int(merged.get("priority", 10))
-            channels[i] = merged
-            replaced = True
-            break
+        replaced = False
+        for i, c in enumerate(channels):
+            if c.get("id") == cid:
+                merged = dict(c)
+                for k in ("provider_family", "status", "cost_multiplier", "priority", "expires_at", "cooldown_until", "catalog_url", "auth_env", "notes"):
+                    if k in entry and entry[k] is not None:
+                        merged[k] = entry[k]
+                merged["cost_multiplier"] = float(merged.get("cost_multiplier", 1.0))
+                merged["priority"] = int(merged.get("priority", 10))
+                channels[i] = merged
+                replaced = True
+                break
 
-    if not replaced:
-        channels.append({
-            "id": cid,
-            "provider_family": str(entry.get("provider_family") or "mixed"),
-            "status": str(entry.get("status") or "healthy"),
-            "cost_multiplier": float(entry.get("cost_multiplier", 1.0)),
-            "priority": int(entry.get("priority", len(channels) + 1)),
-            "expires_at": str(entry.get("expires_at") or ""),
-            "cooldown_until": str(entry.get("cooldown_until") or ""),
-            "catalog_url": str(entry.get("catalog_url") or ""),
-            "auth_env": str(entry.get("auth_env") or ""),
-            "notes": str(entry.get("notes") or ""),
-        })
+        if not replaced:
+            channels.append({
+                "id": cid,
+                "provider_family": str(entry.get("provider_family") or "mixed"),
+                "status": str(entry.get("status") or "healthy"),
+                "cost_multiplier": float(entry.get("cost_multiplier", 1.0)),
+                "priority": int(entry.get("priority", len(channels) + 1)),
+                "expires_at": str(entry.get("expires_at") or ""),
+                "cooldown_until": str(entry.get("cooldown_until") or ""),
+                "catalog_url": str(entry.get("catalog_url") or ""),
+                "auth_env": str(entry.get("auth_env") or ""),
+                "notes": str(entry.get("notes") or ""),
+            })
 
-    lines = [
-        "# T3 Code Dynamic Provider & Relay Channel Registry (Managed by t3-dispatch)",
-        f"watch_pattern = {toml_quote(watch_pat)}",
-        "",
-    ]
-    ch_fields = ("id", "provider_family", "catalog_url", "auth_env", "status", "cost_multiplier", "priority", "expires_at", "cooldown_until", "allowed_roles", "notes")
-    for c in channels:
-        lines.append("[[channels]]")
-        for k in ch_fields:
-            if k in c and c[k] is not None and (c[k] != "" or k in ("id", "status")):
-                lines.append(f"{k} = {toml_quote(c[k])}")
-        lines.append("")
-    atomic_write_text(os.path.join(sdir, "channels.toml"), "\n".join(lines))
+        lines = list(preamble) if preamble else ["# T3 Code Dynamic Provider & Relay Channel Registry (Managed by t3-dispatch)"]
+        lines.extend([f"watch_pattern = {toml_quote(watch_pat)}", ""])
+        ch_fields = ("id", "provider_family", "catalog_url", "auth_env", "status", "cost_multiplier", "priority", "expires_at", "cooldown_until", "allowed_roles", "notes")
+        for c in channels:
+            for c_ln in block_comments.get(str(c.get("id") or ""), []):
+                lines.append(c_ln)
+            lines.append("[[channels]]")
+            for k in ch_fields:
+                if k in c and c[k] is not None and (c[k] != "" or k in ("id", "status")):
+                    lines.append(f"{k} = {toml_quote(c[k])}")
+            lines.append("")
+        atomic_write_text(ch_path, "\n".join(lines))
     return next(c for c in channels if c["id"] == cid)
 
 
@@ -3778,6 +3960,8 @@ def apply_proposal(
         res["status"] = "DRY_RUN_OK"
         return res
 
+    state_lock_ctx = state_lock(sdir)
+    state_lock_ctx.__enter__()
     ts = now_dt.strftime("%Y%m%d-%H%M%S")
     bdir = os.path.join(sdir, "backups")
     os.makedirs(bdir, exist_ok=True)
@@ -3808,24 +3992,201 @@ def apply_proposal(
     except Exception as exc:  # noqa: BLE001 - any failure must roll back
         rc, out = 1, f"apply aborted: {exc}"
     res["compile"] = out
-    if rc != 0:
-        _rollback()
-        res["status"] = "ROLLED_BACK"
-        res["errors"].append("compile.sh failed after write; live state restored from backups")
-        return res
+    try:
+        if rc != 0:
+            _rollback()
+            res["status"] = "ROLLED_BACK"
+            res["errors"].append("compile.sh failed after write; live state restored from backups")
+            return res
 
-    res["status"] = "APPLIED"
-    if proposal_md:
-        pm = os.path.abspath(os.path.expanduser(proposal_md))
-        summary = [
-            "", f"## Applied {now_dt.strftime('%Y-%m-%d %H:%MZ')}",
-            f"- Files: {', '.join(res['changed'])}",
-            f"- Backups: {', '.join(os.path.basename(b) for b in res['backups']) or '(new files only)'}",
-            f"- Overrides added: {', '.join(res['overrides_added']) or '-'}; lifted: {', '.join(res['overrides_lifted']) or '-'}",
-            f"- compile.sh: {out.splitlines()[-1] if out else 'OK'}",
-        ]
-        with open(pm, "a", encoding="utf-8") as f:
-            f.write("\n".join(summary) + "\n")
-        res["proposal_md"] = pm
-    shutil.rmtree(staged_dir, ignore_errors=True)
-    return res
+        res["status"] = "APPLIED"
+        if proposal_md:
+            pm = os.path.abspath(os.path.expanduser(proposal_md))
+            summary = [
+                "", f"## Applied {now_dt.strftime('%Y-%m-%d %H:%MZ')}",
+                f"- Files: {', '.join(res['changed'])}",
+                f"- Backups: {', '.join(os.path.basename(b) for b in res['backups']) or '(new files only)'}",
+                f"- Overrides added: {', '.join(res['overrides_added']) or '-'}; lifted: {', '.join(res['overrides_lifted']) or '-'}",
+                f"- compile.sh: {out.splitlines()[-1] if out else 'OK'}",
+            ]
+            with open(pm, "a", encoding="utf-8") as f:
+                f.write("\n".join(summary) + "\n")
+            res["proposal_md"] = pm
+        shutil.rmtree(staged_dir, ignore_errors=True)
+        return res
+    finally:
+        state_lock_ctx.__exit__(None, None, None)
+
+
+# ---------------------------------------------------------------------------
+# 10. Doctor Inventory Alignment, Recent Tickets Feed & State Garbage Collection
+# ---------------------------------------------------------------------------
+def check_routing_inventory_alignment(state_dir=None, runtime_dir=None, t3_settings_path=None):
+    """Verify required routing.toml role slots have at least one locally backed T3 model."""
+    t3_info = inspect_t3_settings_readonly(t3_settings_path)
+    if not (t3_info["exists"] and t3_info["valid_json"] and t3_info["instances"]):
+        return {"checked": False, "unbacked_slots": [], "backed_slots": []}
+
+    reg = build_registered_models_catalog(
+        state_dir=state_dir, runtime_dir=runtime_dir, t3_settings_path=t3_settings_path
+    )
+    local_sources = {"t3:settings.json", "t3:capabilities", "t3:customModels"}
+    locally_backed_ids = {
+        m["model_id"]
+        for m in reg["models"]
+        if m["enabled"] and m["can_delegate"] and (set(m.get("sources") or []) & local_sources)
+    }
+
+    required_slots = ("SCANNER", "MAPPER", "BUILDER", "DEEP_RCA")
+    roles_by_slot = {str(r.get("slot") or "").upper(): r for r in reg.get("roles", [])}
+    backed, unbacked = [], []
+    for slot in required_slots:
+        rcfg = roles_by_slot.get(slot) or {}
+        cands = [str(rcfg.get("primary") or "").strip(), str(rcfg.get("fallback") or "").strip()]
+        cands = [c for c in cands if c]
+        if any(c in locally_backed_ids for c in cands):
+            backed.append(slot)
+        else:
+            unbacked.append({"slot": slot, "configured": cands})
+    return {"checked": True, "backed_slots": backed, "unbacked_slots": unbacked}
+
+
+def list_recent_tickets(state_dir=None, limit=40):
+    """Return recent locked tickets merged with Stage-1 outcomes, Stage-2 reviews, and inbox/proposal counts."""
+    sdir = state_dir or get_state_dir()
+    tdir = os.path.join(sdir, "tickets")
+    outcomes_by_tid = {}
+    ledger_p = os.environ.get("T3_DISPATCH_LEDGER") or os.path.join(sdir, "telemetry", "outcomes.jsonl")
+    if os.path.isfile(ledger_p):
+        try:
+            with open(ledger_p, "r", encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        row = json.loads(ln)
+                        tid = str(row.get("task_id") or "")
+                        if tid:
+                            outcomes_by_tid[tid] = row
+                    except ValueError:
+                        continue
+        except OSError:
+            pass
+
+    reviews_by_tid = {}
+    rev_p = os.path.join(sdir, "telemetry", "reviews.jsonl")
+    if os.path.isfile(rev_p):
+        try:
+            with open(rev_p, "r", encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        row = json.loads(ln)
+                        tid = str(row.get("task_id") or "")
+                        if tid:
+                            reviews_by_tid[tid] = row
+                    except ValueError:
+                        continue
+        except OSError:
+            pass
+
+    ticket_files = sorted(glob.glob(os.path.join(tdir, "*.json")), reverse=True)[: max(1, int(limit or 40))]
+    items = []
+    for tp in ticket_files:
+        try:
+            with open(tp, "r", encoding="utf-8") as f:
+                t = json.load(f)
+        except (OSError, ValueError):
+            continue
+        tid = str(t.get("task_id") or os.path.splitext(os.path.basename(tp))[0])
+        oc = outcomes_by_tid.get(tid) or {}
+        rv = reviews_by_tid.get(tid) or {}
+        status = str(oc.get("stage1") or t.get("outcome") or ("SUPERSEDED" if t.get("superseded_by") else "LOCKED"))
+        items.append({
+            "task_id": tid,
+            "created_at": t.get("created_at", ""),
+            "role": t.get("role", "AUTO"),
+            "mode": t.get("mode", "edit"),
+            "domain": t.get("domain", "general"),
+            "caller_model": t.get("caller_model", ""),
+            "worker": f"{t.get('instance_id', '')}:{t.get('model_id', '')}".strip(":"),
+            "effort": t.get("effort", ""),
+            "attempt": int(t.get("attempt") or 1),
+            "root_task_id": t.get("root_task_id") or tid,
+            "stage1_status": status,
+            "detail": str(oc.get("detail") or ""),
+            "files_changed": oc.get("files_changed", 0),
+            "lines_added": oc.get("lines_added", 0),
+            "lines_deleted": oc.get("lines_deleted", 0),
+            "duration_s": oc.get("duration_s", 0),
+            "needs_alt_review": bool(oc.get("needs_alt_review", False)),
+            "review_verdict": str(rv.get("verdict") or t.get("review_verdict") or ""),
+            "review_notes": str(rv.get("notes") or ""),
+            "reviewer": str(rv.get("reviewer") or t.get("alt_reviewer") or ""),
+            "gate_exemptions": t.get("gate_exemptions") or {},
+            "user_directive": t.get("user_directive") or {},
+            "goal": str(t.get("goal") or "").splitlines()[0][:160] if t.get("goal") else "",
+        })
+
+    inbox_dir = os.path.join(sdir, "inbox")
+    inbox_notes = [
+        os.path.basename(p)
+        for p in sorted(glob.glob(os.path.join(inbox_dir, "*.md")))
+        if os.path.basename(p).lower() != "readme.md"
+    ]
+    prop_dir = os.path.join(sdir, "proposals")
+    staged_dirs = [os.path.basename(p) for p in sorted(glob.glob(os.path.join(prop_dir, "staged-*"))) if os.path.isdir(p)]
+    return {
+        "tickets": items,
+        "unprocessed_inbox": inbox_notes,
+        "staged_proposals": staged_dirs,
+    }
+
+
+def prune_stale_state(state_dir=None, keep_days=30, bundle_keep_days=14, dry_run=False, now_dt=None):
+    """Garbage-collect expired ticket snapshots, temporary bundles, and abandoned staged-* dirs."""
+    sdir = state_dir or get_state_dir()
+    now_dt = now_dt or utc_now()
+    ticket_cutoff = now_dt.timestamp() - max(1, int(keep_days)) * 86400
+    bundle_cutoff = now_dt.timestamp() - max(1, int(bundle_keep_days)) * 86400
+
+    removed = {"tickets": 0, "bundles": 0, "staged_dirs": 0}
+    with state_lock(sdir):
+        for tp in glob.glob(os.path.join(sdir, "tickets", "t3d-*.json")):
+            try:
+                stale = os.path.getmtime(tp) < ticket_cutoff
+                if not stale:
+                    with open(tp, "r", encoding="utf-8") as f:
+                        tdoc = json.load(f)
+                    cdt = parse_iso_utc(str(tdoc.get("created_at") or ""))
+                    if cdt is not None and cdt.timestamp() < ticket_cutoff:
+                        stale = True
+                if stale:
+                    if not dry_run:
+                        os.unlink(tp)
+                    removed["tickets"] += 1
+            except (OSError, ValueError):
+                continue
+
+        for bp in glob.glob(os.path.join(sdir, "cache", "bundles", "*")):
+            try:
+                if os.path.isfile(bp) and os.path.getmtime(bp) < bundle_cutoff:
+                    if not dry_run:
+                        os.unlink(bp)
+                    removed["bundles"] += 1
+            except OSError:
+                continue
+
+        for sp in glob.glob(os.path.join(sdir, "proposals", "staged-*")):
+            try:
+                if os.path.isdir(sp) and os.path.getmtime(sp) < bundle_cutoff:
+                    if not dry_run:
+                        shutil.rmtree(sp, ignore_errors=True)
+                    removed["staged_dirs"] += 1
+            except OSError:
+                continue
+
+    return {"dry_run": bool(dry_run), "keep_days": int(keep_days), "bundle_keep_days": int(bundle_keep_days), **removed}

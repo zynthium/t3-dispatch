@@ -242,6 +242,30 @@ PYEOF
   sync|compile)
     exec env -u BASH_ENV bash "$ROOT_DIR/scripts/compile.sh" "$@"
     ;;
+  gc)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import argparse, json, sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+ap = argparse.ArgumentParser(prog="t3-dispatch gc", description="Prune expired ticket snapshots, temp bundles & stale staged-* dirs")
+ap.add_argument("--keep-days", type=int, default=30, help="Retention days for tickets/*.json (default: 30)")
+ap.add_argument("--bundle-days", type=int, default=14, help="Retention days for cache/bundles & staged-* (default: 14)")
+ap.add_argument("--dry-run", action="store_true", help="Preview counts without deleting files")
+ap.add_argument("--json", action="store_true")
+ns = ap.parse_args(sys.argv[2:])
+
+res = core.prune_stale_state(keep_days=ns.keep_days, bundle_keep_days=ns.bundle_days, dry_run=ns.dry_run)
+if ns.json:
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+else:
+    mode_lbl = "dry-run" if res["dry_run"] else "pruned"
+    print(
+        f"==> t3-dispatch gc ({mode_lbl}): tickets={res['tickets']} "
+        f"bundles={res['bundles']} staged_dirs={res['staged_dirs']}"
+    )
+PYEOF
+    ;;
   audit-snapshot)
     exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
 import json, sys
@@ -336,6 +360,8 @@ Commands:
   weekly                                          Generate 7-day empirical win-rate, TTL & inbox digest
   verify [verify-diff flags]                      Run Stage-1 deterministic verification gate directly
   sync                                            Recompile thin trigger SKILL.md
+  gc [--keep-days 30] [--bundle-days 14] [--dry-run]
+                                                  Garbage-collect expired tickets, temp review bundles & abandoned staged-* dirs
   audit-snapshot [--json]                         Compact routing state for audits (roles, USER-OVERRIDEs, expiring TTLs, inbox)
   stage [topic]                                   Copy live TOML state into proposals/staged-<date>-<topic>/ for editing
   apply-proposal <dir> [--dry-run] [--lift-override SLOT] [--proposal md]

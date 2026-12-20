@@ -165,6 +165,7 @@
 
     <div class="tabs">
       <button type="button" class="tab active" data-tab="models" onclick="switchTab('models')">T3 实例水位、配额挂起与模型提示</button>
+      <button type="button" class="tab" data-tab="tickets" onclick="switchTab('tickets'); loadTickets()">近期派单与门禁流水</button>
       <button type="button" class="tab" data-tab="rules" onclick="switchTab('rules')">全部提示词条目 (model-prompts.toml)</button>
       <button type="button" class="tab" data-tab="channels" onclick="switchTab('channels')">来源渠道折扣与熔断 (channels.toml)</button>
       <button type="button" class="tab" data-tab="digest" onclick="switchTab('digest')">脉冲与周审输出</button>
@@ -273,6 +274,40 @@
             </tr>
           </thead>
           <tbody id="tbody-channels"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="panel-tickets" class="panel">
+      <div class="card">
+        <div class="card-hd">
+          <div>
+            <div class="card-hd-title">近期派单 Ticket、门禁拦截与跨家族终验流水</div>
+            <div class="card-hd-sub" id="tickets-sub">汇总 tickets/*.json、outcomes.jsonl 与 reviews.jsonl 最近 50 条记录</div>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <select id="q-ticket-status" onchange="renderTickets()">
+              <option value="">全部状态</option>
+              <option value="PASS">已通过 (PASS)</option>
+              <option value="FAIL">门禁拦截 (FAIL_*)</option>
+              <option value="UNAVAILABLE_QUOTA">限额绕行 (QUOTA)</option>
+              <option value="REJECT">终验驳回 (REJECT)</option>
+              <option value="LOCKED">执行中/待验 (LOCKED)</option>
+            </select>
+            <button type="button" class="sm" onclick="loadTickets()">刷新流水</button>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Ticket / 时间</th>
+              <th>角色 · 领域</th>
+              <th>主控 → 执行模型</th>
+              <th>门禁与终验状态</th>
+              <th>改动统计 / 诊断摘要</th>
+            </tr>
+          </thead>
+          <tbody id="tbody-tickets"></tbody>
         </table>
       </div>
     </div>
@@ -1150,6 +1185,61 @@
       }
     }
 
+    let TICKETS_FEED = null;
+
+    async function loadTickets() {
+      try {
+        const r = await fetch("/api/tickets");
+        const j = await r.json();
+        if (j.ok) {
+          TICKETS_FEED = j.data;
+          renderTickets();
+        }
+      } catch (e) {
+        toast("加载派单流水失败: " + e.message);
+      }
+    }
+
+    function renderTickets() {
+      const tb = document.getElementById("tbody-tickets");
+      if (!tb || !TICKETS_FEED) return;
+      const filt = (document.getElementById("q-ticket-status") || {}).value || "";
+      const inboxCnt = (TICKETS_FEED.unprocessed_inbox || []).length;
+      const stagedCnt = (TICKETS_FEED.staged_proposals || []).length;
+      const subEl = document.getElementById("tickets-sub");
+      if (subEl) {
+        subEl.textContent = `最近 ${(TICKETS_FEED.tickets || []).length} 条派单 · 待处理 inbox 笔记: ${inboxCnt} · 待确认 staged 提案: ${stagedCnt}`;
+      }
+      const list = (TICKETS_FEED.tickets || []).filter(t => {
+        if (!filt) return true;
+        if (filt === "FAIL") return String(t.stage1_status || "").startsWith("FAIL_");
+        if (filt === "REJECT") return t.review_verdict === "reject";
+        return t.stage1_status === filt;
+      });
+      const rows = list.map(t => {
+        const st = t.stage1_status || "LOCKED";
+        const cls = st === "PASS" ? "b-ok" : (st.startsWith("FAIL_") ? "b-err" : (st === "UNAVAILABLE_QUOTA" ? "b-warn" : "b-neutral"));
+        const revHtml = t.review_verdict
+          ? `<span class="badge ${t.review_verdict === 'approve' ? 'b-ok' : 'b-err'}">终验:${esc(t.review_verdict)}</span>`
+          : (t.needs_alt_review ? `<span class="badge b-info">待跨家族终验</span>` : "");
+        const udBadge = (t.user_directive && t.user_directive.model) ? `<span class="badge b-info">用户点名</span>` : "";
+        const gexKeys = Object.keys(t.gate_exemptions || {});
+        const gexBadge = gexKeys.length ? `<span class="badge b-warn" title="${esc(gexKeys.join(','))}">门禁豁免</span>` : "";
+        const diffSummary = t.files_changed
+          ? `${t.files_changed} 文件 (+${t.lines_added}/-${t.lines_deleted}) · ${t.duration_s || 0}s`
+          : (t.mode === "read_only" ? "只读任务" : "—");
+        const noteText = [t.detail, t.review_notes].filter(Boolean).join(" | ");
+        return `<tr>
+          <td><div class="mono"><strong>${esc(t.task_id)}</strong></div><div style="font-size:11.5px;color:var(--muted);">${esc(t.created_at)} · #${t.attempt}</div></td>
+          <td><span class="badge b-neutral">${esc(t.role)}</span><span class="badge b-neutral">${esc(t.mode)}</span><div style="font-size:11.5px;color:var(--muted);margin-top:3px;">${esc(t.domain)}</div></td>
+          <td><div class="mono">${esc(t.worker)} (${esc(t.effort)})</div><div style="font-size:11.5px;color:var(--muted);">主控: ${esc(t.caller_model || '—')}</div></td>
+          <td><span class="badge ${cls}">${esc(st)}</span>${revHtml}${udBadge}${gexBadge}</td>
+          <td style="max-width:340px;"><div>${esc(t.goal)}</div><div class="mono" style="font-size:11.5px;color:var(--muted);margin-top:2px;">${esc(diffSummary)}${noteText ? ' · ' + esc(noteText) : ''}</div></td>
+        </tr>`;
+      });
+      tb.innerHTML = rows.join("") || `<tr><td colspan="5" style="color:var(--muted);">暂无匹配的派单记录</td></tr>`;
+    }
+
     async function runPulse(mode) {
       switchTab("digest");
       document.getElementById("digest-box").textContent = "正在执行 collect-diff.sh --" + mode + " ...";
@@ -1162,6 +1252,7 @@
     }
 
     loadState();
+    loadTickets();
   </script>
 </body>
 </html>

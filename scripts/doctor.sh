@@ -157,19 +157,26 @@ verify_provider_exposure "T3 Claude (~/.claude)" "$HOME/.claude/skills/t3-dispat
 # 7. T3 Code Read-Only Workbench Checks (~/.t3/userdata/settings.json, agy, orphan worktrees)
 T3_SETTINGS="${T3_SETTINGS_PATH:-$HOME/.t3/userdata/settings.json}"
 if [[ -f "$T3_SETTINGS" ]]; then
-  if t3_summary="$(python3 - "$RUNTIME_DIR/lib" "$T3_SETTINGS" <<'PYEOF'
+  if t3_summary="$(python3 - "$RUNTIME_DIR/lib" "$T3_SETTINGS" "$STATE_DIR" "$RUNTIME_DIR" <<'PYEOF'
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import t3_dispatch_core as core
 info = core.inspect_t3_settings_readonly(sys.argv[2])
 if not info["valid_json"]:
     sys.exit(1)
-raw = json.load(open(sys.argv[2]))
 custom_cnt = sum(len(v.get("custom_models", [])) for v in info["instances"].values())
-print(f"instances={len(info['instances'])} customModels={custom_cnt}")
+align = core.check_routing_inventory_alignment(state_dir=sys.argv[3], runtime_dir=sys.argv[4], t3_settings_path=sys.argv[2])
+unbacked = ",".join(x["slot"] for x in align.get("unbacked_slots", []))
+print(f"instances={len(info['instances'])} customModels={custom_cnt}|{unbacked}")
 PYEOF
   2>/dev/null)"; then
-    ok "T3 settings.json read-only discovery OK ($t3_summary)"
+    unbacked_slots="${t3_summary#*|}"
+    ok "T3 settings.json read-only discovery OK (${t3_summary%%|*})"
+    if [[ -n "$unbacked_slots" ]]; then
+      warn "Role slot(s) [$unbacked_slots] have no active local T3 instance in settings.json/capabilities — run t3-dispatch-audit bootstrap in T3 chat"
+    else
+      ok "Required role slots (SCANNER/MAPPER/BUILDER/DEEP_RCA) aligned with local T3 instances"
+    fi
   else
     warn "T3 settings.json at $T3_SETTINGS failed JSON parse (do NOT edit programmatically)"
   fi
