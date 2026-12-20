@@ -99,7 +99,8 @@ doc_out="$(HOME="$H1" T3_DISPATCH_HOME="$H1/.local/share/t3-dispatch" \
   AGY_CLI_AUTO_COMPACT_OVERRIDE=300K \
   "$H1/.local/bin/t3-dispatch" doctor)"
 echo "$doc_out" | grep -q "WARN=0 FAIL=0" || die "doctor failed: $doc_out"
-echo "$doc_out" | grep -q "customModels=2 mcpRegistered=True" || die "doctor missed T3 customModels discovery: $doc_out"
+echo "$doc_out" | grep -q "customModels=2" || die "doctor missed T3 customModels discovery: $doc_out"
+echo "$doc_out" | grep -q "mcpRegistered=True via settings.json" || die "doctor missed legacy settings.json MCP registration: $doc_out"
 pass "Install, thin SKILL.md (${skill_bytes}B), physical isolation & doctor MCP handshake verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
@@ -1067,6 +1068,29 @@ broken = call("dispatch_plan", {"caller_model": T3W, "goal": "Explain a", "mode"
 assert broken["delegation_blocked"] is False and broken["capabilities_stale"] is True and broken["task_id"], broken
 noenv = call("dispatch_customize", {"action": "sync_capabilities"})
 assert noenv["synced"] == 0 and noenv["self_sync"] in ("disabled", "no_acp_env"), noenv
+
+# 10. MCP registration lives in T3's registry (t3_mcp_servers_read via ACP), not settings.json.
+nolegacy = os.path.join(tmp, "settings-nomcp.json")
+json.dump({"providerInstances": {}}, open(nolegacy, "w"))
+os.environ.pop("T3_DISPATCH_NO_SELF_SYNC", None)
+for k in ("T3_ACP_MCP_NODE", "T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_AUTHORIZATION", "T3_ACP_MCP_ENTRYPOINT", "T3_ACP_MCP_CALL"):
+    os.environ.pop(k, None)
+assert core.mcp_registration_status(nolegacy) == {"registered": None, "source": "unverified:no_acp_env"}
+os.environ.update({k: v for k, v in acp.items() if k != "T3_DISPATCH_NO_SELF_SYNC"})
+def fake_registry(servers):
+    with open(fake, "w") as f:
+        f.write("#!/usr/bin/env python3\nimport json, sys\nassert sys.argv[1:3] == ['acp-mcp-call', 't3_mcp_servers_read']\n"
+                f"print(json.dumps({{'content': [], 'isError': False, 'structuredContent': {{'servers': {servers!r}}}}}))\n")
+fake_registry({})
+assert core.mcp_registration_status(nolegacy) == {"registered": False, "source": "t3-registry"}
+fake_registry({"t3-dispatch": {"enabled": True, "command": "/x/t3-dispatch-mcp"}})
+assert core.mcp_registration_status(nolegacy) == {"registered": True, "source": "t3-registry"}
+fake_registry({"t3-dispatch": {"enabled": False}})
+assert core.mcp_registration_status(nolegacy)["registered"] is False
+disabled_cfg = os.path.join(tmp, "settings-mcp-off.json")
+json.dump({"mcpServers": {"t3-dispatch": {"enabled": False, "transport": {"type": "stdio", "command": "/x"}}}}, open(disabled_cfg, "w"))
+assert core.mcp_registration_status(disabled_cfg) == {"registered": False, "source": "settings.json (disabled)"}
+os.environ["T3_DISPATCH_NO_SELF_SYNC"] = "1"
 PYEOF
 pass "user_directive precedence (uphill/caller/allowlist/snooze bypass, pinned retries, quota ask_user), batch plan, advisory staleness & ACP self-sync verified"
 PASS_SUITES=$((PASS_SUITES + 1))

@@ -1846,18 +1846,19 @@ def capabilities_status(state_dir=None, t3_settings_path=None, now_dt=None):
 ACP_SELF_SYNC_ENV = ("T3_ACP_MCP_NODE", "T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_AUTHORIZATION")
 
 
-def fetch_capabilities_via_acp(timeout=8):
-    """Fetch orchestrator_capabilities through T3's documented `acp-mcp-call` fast path.
+def acp_mcp_call(tool, arguments=None, timeout=8):
+    """Call a T3 MCP tool through T3's documented `acp-mcp-call` fast path.
 
     Only works when T3 injected its per-session ACP MCP env into this process (ACP drivers such as
-    antigravity); Codex/Claude/OpenCode children do not get it. Returns (payload|None, reason).
+    antigravity); Codex/Claude/OpenCode children do not get it. Returns (structured_result|None, reason).
     Never logs env values (the authorization token is a per-session secret).
     """
     if os.environ.get("T3_DISPATCH_NO_SELF_SYNC"):
         return None, "disabled"
+    args_json = json.dumps(arguments or {})
     call_bin = os.environ.get("T3_ACP_MCP_CALL", "")
     if call_bin:  # Windows launcher: reads the JSON args from stdin
-        cmd, stdin_txt = [call_bin, "orchestrator_capabilities", "-"], "{}"
+        cmd, stdin_txt = [call_bin, tool, "-"], args_json
     else:
         if any(not os.environ.get(k) for k in ACP_SELF_SYNC_ENV):
             return None, "no_acp_env"
@@ -1865,7 +1866,7 @@ def fetch_capabilities_via_acp(timeout=8):
         if not os.path.isfile(node):
             return None, "acp_node_missing"
         entry = os.environ.get("T3_ACP_MCP_ENTRYPOINT", "")
-        cmd, stdin_txt = [node] + ([entry] if entry else []) + ["acp-mcp-call", "orchestrator_capabilities", "{}"], None
+        cmd, stdin_txt = [node] + ([entry] if entry else []) + ["acp-mcp-call", tool, args_json], None
     env = dict(os.environ)
     env["ELECTRON_RUN_AS_NODE"] = "1"
     try:
@@ -1882,10 +1883,47 @@ def fetch_capabilities_via_acp(timeout=8):
         return None, "bad_json"
     if isinstance(data, dict) and data.get("isError"):
         return None, "tool_error"
-    payload = unwrap_capabilities_payload(data)
+    return unwrap_capabilities_payload(data), "ok"
+
+
+def fetch_capabilities_via_acp(timeout=8):
+    """orchestrator_capabilities via acp_mcp_call; (payload|None, reason)."""
+    payload, why = acp_mcp_call("orchestrator_capabilities", {}, timeout=timeout)
+    if payload is None:
+        return None, why
     if not isinstance(payload, dict) or not isinstance(payload.get("providers"), list):
         return None, "unexpected_shape"
     return payload, "ok"
+
+
+MCP_SERVER_NAMES = ("t3-dispatch", "t3-dispatch-mcp")
+
+
+def mcp_registration_status(settings_path=None):
+    """Where t3-dispatch-mcp is registered for T3 agents.
+
+    T3 persists its MCP registry in settings.json `mcpServers` (written by T3 itself, `transport` schema);
+    under an ACP session the live registry is also readable via t3_mcp_servers_read. Returns
+    {'registered': True|False|None, 'source': ...}; None = cannot verify from this process.
+    """
+    try:
+        with open(settings_path or get_t3_settings_path(), "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        reg = raw.get("mcpServers") if isinstance(raw, dict) else None
+        hit = next((reg[n] for n in MCP_SERVER_NAMES if n in reg), None) if isinstance(reg, dict) else None
+        if hit is not None:
+            enabled = not isinstance(hit, dict) or hit.get("enabled", True) is not False
+            return {"registered": enabled, "source": "settings.json" + ("" if enabled else " (disabled)")}
+    except (OSError, ValueError):
+        pass
+    res, why = acp_mcp_call("t3_mcp_servers_read", {})
+    if isinstance(res, dict) and isinstance(res.get("servers"), dict):
+        hit = next((res["servers"][n] for n in MCP_SERVER_NAMES if n in res["servers"]), None)
+        if hit is None:
+            return {"registered": False, "source": "t3-registry"}
+        enabled = not isinstance(hit, dict) or hit.get("enabled", True) is not False
+        return {"registered": enabled, "source": "t3-registry" + ("" if enabled else " (disabled)")}
+    return {"registered": None, "source": f"unverified:{why}"}
 
 
 def ensure_fresh_capabilities(sync_capabilities=None, state_dir=None, t3_settings_path=None, now_dt=None):

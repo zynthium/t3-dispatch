@@ -307,9 +307,10 @@ fi
 
 echo ""
 echo "Done! Next steps:"
-echo "  1. Add t3-dispatch-mcp in T3 Code (Settings -> Tools -> + Add server -> Command):"
-echo "       Command: $BIN_DIR/t3-dispatch-mcp"
-echo "     (Or merge into ~/.t3/userdata/settings.json under \"mcpServers\": { \"t3-dispatch\": { \"command\": \"$BIN_DIR/t3-dispatch-mcp\" } })"
+echo "  1. Register t3-dispatch-mcp for ALL T3 agents (once per machine):"
+echo "       T3 Code -> Settings -> Tools -> + Add server -> Name: t3-dispatch, Command: $BIN_DIR/t3-dispatch-mcp"
+echo "     Or ask any T3 agent: \"call t3_mcp_server_update name=t3-dispatch command=$BIN_DIR/t3-dispatch-mcp\"."
+echo "     Do NOT hand-edit settings.json: T3 writes mcpServers itself with its own transport schema."
 echo "  2. Launch the visual model-prompt & win-rate UI anytime:"
 echo "       $BIN_DIR/t3-dispatch ui"
 echo "  3. Run health & MCP handshake check:"

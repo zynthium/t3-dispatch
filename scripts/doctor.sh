@@ -165,9 +165,8 @@ info = core.inspect_t3_settings_readonly(sys.argv[2])
 if not info["valid_json"]:
     sys.exit(1)
 raw = json.load(open(sys.argv[2]))
-has_mcp = isinstance(raw.get("mcpServers"), dict) and ("t3-dispatch" in raw["mcpServers"] or "t3-dispatch-mcp" in raw["mcpServers"])
 custom_cnt = sum(len(v.get("custom_models", [])) for v in info["instances"].values())
-print(f"instances={len(info['instances'])} customModels={custom_cnt} mcpRegistered={has_mcp}")
+print(f"instances={len(info['instances'])} customModels={custom_cnt}")
 PYEOF
   2>/dev/null)"; then
     ok "T3 settings.json read-only discovery OK ($t3_summary)"
@@ -177,6 +176,22 @@ PYEOF
 else
   echo "[INFO] $T3_SETTINGS not found in current HOME (skipping T3 userdata discovery check)"
 fi
+
+# 7b. MCP registration: T3 keeps agent MCP servers in its own registry (Settings -> Tools), not settings.json.
+mcp_reg="$(python3 - "$RUNTIME_DIR/lib" "$T3_SETTINGS" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+st = core.mcp_registration_status(sys.argv[2])
+print(f"{st['registered']}|{st['source']}")
+PYEOF
+)" || mcp_reg="None|error"
+MCP_FIX="register it in T3 Settings -> Tools -> + Add server (name t3-dispatch, command $BIN_DIR/t3-dispatch-mcp), or ask a T3 agent to call t3_mcp_server_update; never edit settings.json"
+case "${mcp_reg%%|*}" in
+  True)  ok "t3-dispatch-mcp registered for T3 agents (mcpRegistered=True via ${mcp_reg#*|})" ;;
+  False) warn "t3-dispatch-mcp NOT registered (mcpRegistered=False via ${mcp_reg#*|}): $MCP_FIX" ;;
+  *)     warn "t3-dispatch-mcp registration unverified (${mcp_reg#*|}; needs a T3 ACP session such as an Antigravity terminal): if T3 agents lack dispatch_plan, $MCP_FIX" ;;
+esac
 
 if command -v agy >/dev/null 2>&1; then
   agy_ver="$(agy --version 2>/dev/null || echo 'unknown')"
