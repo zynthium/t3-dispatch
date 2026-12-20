@@ -24,44 +24,36 @@ DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 TOOLS_MANIFEST = [
     {
         "name": "dispatch_plan",
-        "description": "Top-level T3 orchestrator ONLY. Verifies caller_model is an approved orchestrator, blocks uphill write-delegation to stronger models, picks best non-snoozed worker from the can_delegate pool, injects personalized prompts, locks scope ticket, and returns delegate_task args (or delegation_blocked=true). An explicit user instruction (user_directive) overrides every routing gate. Pass `tasks` to plan a parallel fan-out in ONE call. capabilities_stale is advisory: never re-plan just to sync.",
+        "description": "Top-level orchestrator ONLY. Gate caller/tier, select non-snoozed worker, lock scope ticket, return delegate_task_args (or delegation_blocked). user_directive overrides gates; pass tasks for batch fan-out; capabilities_stale is advisory.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "caller_model": {
                     "type": "string",
-                    "description": "Active top-level orchestrator model ID or <instance>:<model> (e.g. 'codex:gpt-6.3-astra' or 'gemini-4-carbon'). Required for orchestrator eligibility & anti-uphill tier verification.",
+                    "description": "Active orchestrator model ID or instance:model.",
                 },
-                "goal": {"type": "string", "description": "Task goal and acceptance criteria (required unless `tasks` is given)."},
+                "goal": {"type": "string", "description": "Task goal (required unless tasks set)."},
                 "mode": {"type": "string", "enum": ["edit", "read_only"], "default": "edit"},
                 "role": {"type": "string", "enum": ["AUTO", "SCANNER", "MAPPER", "BUILDER", "DEEP_RCA", "VISUAL_DATA"], "default": "AUTO"},
-                "domain": {"type": "string", "description": "Domain tag (e.g. ts-frontend, sql-migration, rust-async)."},
+                "domain": {"type": "string", "description": "e.g. ts-frontend."},
                 "anchors": {"type": "array", "items": {"type": "string"}},
                 "allow_globs": {"type": "array", "items": {"type": "string"}},
                 "deny_globs": {"type": "array", "items": {"type": "string"}},
                 "frozen_globs": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Shared interface/contract files kept read-only (added to anchors and deny_globs across parallel workers).",
+                    "description": "Read-only contract globs (added to anchors + deny_globs).",
                 },
-                "acceptance_criteria": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Concrete verifiable acceptance criteria locked on the ticket and checked by Stage-2 spec-compliance review.",
-                },
-                "non_goals": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Explicit out-of-scope items the worker must not modify or invent.",
-                },
+                "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                "non_goals": {"type": "array", "items": {"type": "string"}},
                 "artifact_out": {
                     "type": "boolean",
-                    "description": "Allocate a .git/t3-dispatch/artifacts/<task_id>.md file for read-only output handoff (default: true for MAPPER/DEEP_RCA).",
+                    "description": "Allocate handoff artifact (default true for MAPPER/DEEP_RCA).",
                 },
                 "verify_cmds": {"type": "array", "items": {"type": "string"}},
                 "gate_exemptions": {
                     "type": "object",
-                    "description": "Explicit Stage-1 verify-diff exemptions for legitimate refactors (e.g. deleting obsolete assertions, editing lint/TS configs, or allowing empty diff).",
+                    "description": "Stage-1 diff-gate exemptions.",
                     "properties": {
                         "allow_empty_diff": {"type": "boolean"},
                         "allow_assertion_drop": {"type": "boolean"},
@@ -72,58 +64,58 @@ TOOLS_MANIFEST = [
                         },
                     },
                 },
-                "parallel": {"type": "boolean", "default": False},
-                "preferred_model": {"type": "string", "description": "Orchestrator's own soft preference; still subject to every gate. For a model the USER named, use user_directive.model."},
+                "parallel": {"type": "boolean"},
+                "preferred_model": {"type": "string", "description": "Soft hint (gated; user-named model uses user_directive.model)."},
                 "user_directive": {
                     "type": "object",
-                    "description": "ONLY what the user explicitly asked for in chat. model: pins the worker and bypasses caller/allowlist/uphill/snooze gates (kept on retries; quota stop asks the user instead of rerouting). effort: used as-is (nearest T3-legal value). isolation: worktree|shared.",
+                    "description": "Explicit user chat asks ONLY; bypasses routing gates.",
                     "properties": {
-                        "model": {"type": "string", "description": "<instance>:<model> or bare model id."},
+                        "model": {"type": "string"},
                         "effort": {"type": "string"},
                         "isolation": {"type": "string", "enum": ["worktree", "shared"]},
-                        "reason": {"type": "string", "description": "Short quote of the user's instruction."},
+                        "reason": {"type": "string"},
                     },
                 },
                 "tasks": {
                     "type": "array",
-                    "description": "Batch fan-out (<=20): each item takes per-task fields (goal, mode, role, domain, anchors, allow_globs, deny_globs, frozen_globs, acceptance_criteria, non_goals, artifact_out, verify_cmds, preferred_model, user_directive, parallel, repo_path); top-level fields are shared defaults. Edit batches with >1 edit task default to parallel worktrees with automatic collision checks & mutual exclusion.",
+                    "description": "Batch fan-out (max 20); inherits top-level fields (multi-edit auto-uses worktrees).",
                     "items": {"type": "object"},
                 },
-                "supersedes": {"type": "string", "description": "task_id of an undispatched plan this one replaces (e.g. delegate_task rejected the model); marks it SUPERSEDED."},
-                "repo_path": {"type": "string", "description": "Absolute repo path; locks base commit + pre-existing dirty files for dispatch_verify (default: server cwd)."},
-                "retry_of": {"type": "string", "description": "task_id of the failed attempt this plan retries (set automatically in escalation_plan.next_plan_args)."},
-                "sync_capabilities": {"description": "orchestrator_capabilities output (raw or MCP envelope). Send only when it is already in this thread's context AND a previous dispatch_plan returned capabilities_stale=true, or after delegate_task rejected a model."},
+                "supersedes": {"type": "string", "description": "Replaced undispatched task_id."},
+                "repo_path": {"type": "string"},
+                "retry_of": {"type": "string"},
+                "sync_capabilities": {"description": "orchestrator_capabilities payload (only if stale or model rejected)."},
             },
             "required": ["caller_model"],
         },
     },
     {
         "name": "dispatch_verify",
-        "description": "Top-level T3 orchestrator ONLY. Verifies completed subagent against locked ticket, OR if quota_exhausted=true, parks the instance via Quota Snooze (0% win-rate penalty) and returns an instant rerouted_plan.",
+        "description": "Top-level orchestrator ONLY. Verify subagent diff against ticket, record alt-review verdict, or snooze + reroute when quota_exhausted=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task_id": {"type": "string", "description": "Ticket ID returned by dispatch_plan."},
-                "repo_path": {"type": "string", "description": "Git repository or child worktree path (defaults to repo_root locked at dispatch_plan)."},
-                "base_ref": {"type": "string", "description": "Override diff base (default: base commit locked at dispatch_plan, else HEAD)."},
-                "turns": {"type": "integer", "default": 0},
-                "ctx_k": {"type": "integer", "default": 0},
-                "http_429": {"type": "integer", "default": 0},
-                "quota_exhausted": {"type": "boolean", "default": False, "description": "Set true if task stopped due to subscription/quota limit rather than code failure."},
-                "reset_in": {"type": "string", "default": "5h", "description": "Quota snooze duration (e.g. '5h', '24h', '30m')."},
-                "reset_at": {"type": "string", "description": "Optional explicit ISO-8601 UTC quota reset time."},
+                "task_id": {"type": "string"},
+                "repo_path": {"type": "string", "description": "Repo or child worktree path."},
+                "base_ref": {"type": "string"},
+                "turns": {"type": "integer"},
+                "ctx_k": {"type": "integer"},
+                "http_429": {"type": "integer"},
+                "quota_exhausted": {"type": "boolean", "description": "Quota stop (0% win-rate penalty)."},
+                "reset_in": {"type": "string", "default": "5h", "description": "Snooze duration (e.g. 5h, 24h, 30m)."},
+                "reset_at": {"type": "string", "description": "ISO-8601 UTC reset time."},
                 "snooze_scope": {"type": "string", "enum": ["instance", "model"], "default": "instance"},
                 "quota_reason": {"type": "string"},
-                "inline_bundle": {"type": "boolean", "default": False, "description": "Inline the full review diff in alt_review_delegate_task_args (only for reviewers on another machine; default passes a file path)."},
-                "review_verdict": {"type": "string", "enum": ["approve", "reject"], "description": "Record the alt reviewer's verdict for task_id (skips the gate; reject returns escalation_plan)."},
-                "review_notes": {"type": "string", "description": "Short reviewer evidence (path:line) stored with the verdict."},
+                "inline_bundle": {"type": "boolean", "description": "Inline diff for remote-machine reviewer."},
+                "review_verdict": {"type": "string", "enum": ["approve", "reject"], "description": "Alt-reviewer verdict (skips Stage-1 gate)."},
+                "review_notes": {"type": "string", "description": "Reviewer evidence (path:line)."},
             },
             "required": ["task_id"],
         },
     },
     {
         "name": "dispatch_customize",
-        "description": "List T3 models/roles/win-rates/snoozes, configure orchestrator/worker checkboxes & capability tiers ('set_role_policy'/'set_global_policy'), set Quota Snooze ('snooze_quota'/'clear_snooze'), set subscription tier ('set_subscription'), or edit personalized prompts/channels.",
+        "description": "Manage models, role/global policies, quota snooze, subscriptions, prompts, channels, inbox, or weekly digest. Pass action args in params (or top-level); action=help returns action schemas.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -133,45 +125,77 @@ TOOLS_MANIFEST = [
                         "list_models", "set_role_policy", "set_global_policy",
                         "snooze_quota", "clear_snooze", "set_subscription",
                         "set_prompt", "remove_prompt", "set_channel",
-                        "add_inbox_note", "sync_capabilities", "weekly_digest"
+                        "add_inbox_note", "sync_capabilities", "weekly_digest", "help"
                     ],
                 },
-                "target": {"type": "string", "description": "Instance ID (e.g. 'codex'), <instance>:<model>, *:<model_glob>, or 'all'."},
-                "can_orchestrate": {"type": "boolean", "description": "Allow model to act as top-level orchestrator (set_role_policy)."},
-                "can_delegate": {"type": "boolean", "description": "Allow model to be dispatched as subagent/reviewer worker (set_role_policy)."},
-                "capability_tier": {"type": "integer", "enum": [1, 2, 3], "description": "1=T1 lightweight, 2=T2 workhorse, 3=T3 flagship (set_role_policy)."},
-                "reset_default": {"type": "boolean", "description": "Reset role policy override back to smart defaults (set_role_policy)."},
-                "forbid_uphill_edit": {"type": "boolean", "description": "Block weaker orchestrators from dispatching stronger workers on edit tasks (set_global_policy)."},
-                "allow_t2_readonly_t3": {"type": "boolean", "description": "Allow T2 orchestrators to consult T3 models on read-only DEEP_RCA/review (set_global_policy)."},
-                "block_unknown_caller": {"type": "boolean", "description": "Block dispatch_plan when caller_model is missing or unknown (set_global_policy)."},
-                "subscription_tier": {"type": "string", "enum": ["minimal", "standard", "premium", "metered"]},
-                "reset_in": {"type": "string", "description": "Snooze duration (e.g. '5h', '24h') for snooze_quota."},
-                "reset_at": {"type": "string", "description": "Explicit ISO-8601 UTC reset timestamp for snooze_quota."},
-                "edit_prompt": {"type": "string"},
-                "review_prompt": {"type": "string"},
-                "preferred_domains": {"type": "array", "items": {"type": "string"}},
-                "avoid_domains": {"type": "array", "items": {"type": "string"}},
-                "default_effort": {"type": "string"},
-                "banned_efforts": {"type": "array", "items": {"type": "string"}},
-                "status": {"type": "string", "enum": ["active", "trial", "disabled"]},
-                "ttl_days": {"type": "integer"},
-                "notes": {"type": "string", "description": "Human notes, or note body when action='add_inbox_note'."},
-                "urgent": {"type": "boolean", "description": "Prefix [URGENT] on line 1 when action='add_inbox_note'."},
-                "channel_id": {"type": "string"},
-                "cost_multiplier": {"type": "number"},
-                "channel_status": {"type": "string", "enum": ["healthy", "throttled", "cooldown", "down", "disabled"]},
-                "expires_at": {"type": "string"},
-                "cooldown_until": {"type": "string"},
-                "capabilities": {"description": "Raw orchestrator_capabilities payload."},
+                "target": {"type": "string", "description": "instance, instance:model, *:glob, all, inbox topic, or action name for help."},
+                "params": {
+                    "type": "object",
+                    "description": "role:{can_orchestrate,can_delegate,capability_tier:1|2|3,reset_default}; global:{forbid_uphill_edit,allow_t2_readonly_t3,block_unknown_caller}; snooze:{reset_in,reset_at,notes}; sub:{subscription_tier:minimal|standard|premium|metered}; prompt:{edit_prompt,review_prompt,preferred_domains,avoid_domains,default_effort,banned_efforts,status:active|trial|disabled,ttl_days,notes}; channel:{channel_id,channel_status:healthy|throttled|cooldown|down|disabled,cost_multiplier,expires_at,cooldown_until,notes}; inbox:{notes,urgent}; sync:{capabilities}.",
+                },
             },
             "required": ["action"],
         },
     },
 ]
 
+CUSTOMIZE_ACTION_SCHEMAS = {
+    "list_models": {"params": {"capabilities?": "object"}},
+    "set_role_policy": {
+        "target": "instance|instance:model|all",
+        "params": {"can_orchestrate?": "bool", "can_delegate?": "bool", "capability_tier?": "1|2|3", "reset_default?": "bool"},
+    },
+    "set_global_policy": {
+        "params": {"forbid_uphill_edit?": "bool", "allow_t2_readonly_t3?": "bool", "block_unknown_caller?": "bool"},
+    },
+    "snooze_quota": {
+        "target": "instance|instance:model",
+        "params": {"reset_in?": "str (default 5h)", "reset_at?": "ISO-8601 UTC", "notes?": "str"},
+    },
+    "clear_snooze": {"target?": "instance|instance:model|all (default all)"},
+    "set_subscription": {
+        "target": "instance",
+        "params": {"subscription_tier": "minimal|standard|premium|metered"},
+    },
+    "set_prompt": {
+        "target": "instance:model|*:model_glob",
+        "params": {
+            "edit_prompt?": "str", "review_prompt?": "str",
+            "preferred_domains?": "str[]", "avoid_domains?": "str[]",
+            "default_effort?": "str", "banned_efforts?": "str[]",
+            "status?": "active|trial|disabled", "ttl_days?": "int", "notes?": "str",
+        },
+    },
+    "remove_prompt": {"target": "instance:model|*:model_glob"},
+    "set_channel": {
+        "target?": "channel_id",
+        "params": {
+            "channel_id?": "str", "channel_status?": "healthy|throttled|cooldown|down|disabled",
+            "cost_multiplier?": "number", "expires_at?": "ISO-8601", "cooldown_until?": "ISO-8601", "notes?": "str",
+        },
+    },
+    "add_inbox_note": {"target?": "topic_slug", "params": {"notes": "str", "urgent?": "bool"}},
+    "sync_capabilities": {"params": {"capabilities?": "object (omit for ACP self-sync)"}},
+    "weekly_digest": {},
+}
 
-def _handle_customize(args):
+
+def _handle_customize(raw_args):
+    nested = raw_args.get("params") if isinstance(raw_args.get("params"), dict) else {}
+    args = dict(nested)
+    for k, v in raw_args.items():
+        if k == "params":
+            continue
+        if v is not None and not (k == "target" and v == "" and nested.get("target")):
+            args[k] = v
     act = str(args.get("action") or "list_models")
+    if act == "help":
+        topic = str(args.get("target") or args.get("topic") or "").strip()
+        if topic:
+            if topic not in CUSTOMIZE_ACTION_SCHEMAS:
+                raise ValueError(f"Unknown customize action '{topic}'. Valid: {', '.join(CUSTOMIZE_ACTION_SCHEMAS)}")
+            return {"action": topic, "schema": CUSTOMIZE_ACTION_SCHEMAS[topic]}
+        return {"actions": CUSTOMIZE_ACTION_SCHEMAS, "note": "Pass action-specific keys in `params` (top-level keys also accepted)."}
     if act == "sync_capabilities":
         payload = args.get("capabilities")
         source = "caller"
@@ -420,7 +444,7 @@ def handle_rpc_message(msg):
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}],
                     "isError": False,
                 },
             }
@@ -431,7 +455,7 @@ def handle_rpc_message(msg):
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
+                    "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False, separators=(",", ":"))}],
                     "isError": True,
                 },
             }

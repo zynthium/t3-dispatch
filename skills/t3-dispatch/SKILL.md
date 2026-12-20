@@ -3,7 +3,7 @@ name: t3-dispatch
 description: Use before any delegate_task or subagent fan-out in T3 Code (delegate, parallelize, hand off to another model, cross-review). Routes model and effort, locks scope, verifies the diff. Top-level orchestrator only; never inside a delegated worker.
 ---
 
-# T3 Dispatch Thin Trigger Skill (`2026-12-20 09:29Z`)
+# T3 Dispatch Thin Trigger Skill (`2026-12-20 14:24Z`)
 
 Routing, guardrails, Quota Snooze, prompts and Stage-1 verification run inside **`t3-dispatch-mcp`**. **Do NOT read `~/.config/t3-dispatch/*` in chat.**
 
@@ -17,4 +17,4 @@ Routing, guardrails, Quota Snooze, prompts and Stage-1 verification run inside *
    - Quota stop: `dispatch_verify(task_id, quota_exhausted=true, reset_in="5h")`, then `rerouted_plan.delegate_task_args`; `action: ask_user` means stop.
    - Else `dispatch_verify(task_id, repo_path)` (CLI: `"/opt/t3-dispatch/skills/t3-dispatch/scripts/verify-diff.sh"`). `passed: false`: `escalation_plan.next_plan_args` → `dispatch_plan` (inspect `fail_log_path` / `doom_loop_detected`); `ask_user` = stop; after RCA use `resume_plan_args` (auto-links `artifact_path`).
    - `needs_alt_review`: run `alt_review_delegate_task_args` (checks spec compliance + semantics), then `dispatch_verify(task_id, review_verdict, review_notes)`. Merge worktrees sequentially (`merge_guidance`) and prune post-merge.
-4. **Customize**: `dispatch_customize` (`list_models | set_role_policy | set_global_policy | snooze_quota | clear_snooze | set_subscription | set_prompt | set_channel | sync_capabilities | weekly_digest`) or `t3-dispatch ui`. Never mutate `~/.t3/userdata/settings.json`. Audit notes: `~/.config/t3-dispatch/inbox/YYYY-MM-DD-<topic>.md` (`[URGENT]` line 1 if urgent).
+4. **Customize**: `dispatch_customize(action, target?, params?)` (`list_models | set_role_policy | set_global_policy | snooze_quota | clear_snooze | set_subscription | set_prompt | remove_prompt | set_channel | add_inbox_note | sync_capabilities | weekly_digest | help`) or `t3-dispatch ui`. Never mutate `~/.t3/userdata/settings.json`. Audit notes: `add_inbox_note` or `~/.config/t3-dispatch/inbox/YYYY-MM-DD-<topic>.md` (`[URGENT]` line 1).

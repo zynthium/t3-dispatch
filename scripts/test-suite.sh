@@ -158,12 +158,32 @@ def rpc_content_length(req_id, method, params):
     body = proc.stdout.read(n).decode("utf-8")
     return json.loads(body)
 
-# 1. Initialize via NDJSON + list tools via Content-Length framing
+# 1. Initialize via NDJSON + list tools via Content-Length framing (+ <=2000-token schema budget & zero Go HTML-escape bloat)
 init_r = rpc_ndjson(1, "initialize", {"protocolVersion": "2024-11-05"})
 assert init_r["result"]["serverInfo"]["name"] == "t3-dispatch-mcp"
 tools_r = rpc_content_length(2, "tools/list", {})
-tool_names = [t["name"] for t in tools_r["result"]["tools"]]
+tools_list = tools_r["result"]["tools"]
+tool_names = [t["name"] for t in tools_list]
 assert tool_names == ["dispatch_plan", "dispatch_verify", "dispatch_customize"], tool_names
+go_marshaled = []
+for t in tools_list:
+    s = json.dumps({"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]},
+                   ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    for ch in ("&", "<", ">"):
+        assert ch not in s, f"Avoid '{ch}' in {t['name']} schema (expands to \\u00xx in Go hosts): {s}"
+    go_marshaled.append(s)
+total_schema_bytes = sum(len(s.encode("utf-8")) for s in go_marshaled)
+assert total_schema_bytes <= 5200, f"MCP 3-tool schema exceeded compact budget: {total_schema_bytes}B"
+
+# 1b. Verify dispatch_customize action='help' introspection & compact single-line RPC payload serialization
+help_all = rpc_ndjson(201, "tools/call", {"name": "dispatch_customize", "arguments": {"action": "help"}})
+help_txt = help_all["result"]["content"][0]["text"]
+assert "\n  " not in help_txt, f"Expected compact JSON tool output without indent=2 bloat: {help_txt[:120]}"
+assert "set_prompt" in json.loads(help_txt)["actions"]
+help_one = json.loads(rpc_ndjson(202, "tools/call", {
+    "name": "dispatch_customize", "arguments": {"action": "help", "target": "set_prompt"}
+})["result"]["content"][0]["text"])
+assert help_one["action"] == "set_prompt" and "edit_prompt?" in help_one["schema"]["params"], help_one
 
 # 2. List registered T3 models -> verify claudex:deepseek-v4.1 discovered & T1 hydrogen disabled as orchestrator by default
 cust_r = rpc_ndjson(3, "tools/call", {"name": "dispatch_customize", "arguments": {"action": "list_models"}})
@@ -176,16 +196,18 @@ assert by_key["antigravity:gemini-4-hydrogen"]["can_orchestrate"] is False
 assert by_key["antigravity:gemini-4-hydrogen"]["can_delegate"] is True
 assert by_key["codex:gpt-6.3-astra"]["can_orchestrate"] is True
 
-# 3. Customize instance-specific prompt on claudex:deepseek-v4.1 & reviewer prompt on antigravity:gemini-4-neon
+# 3. Customize instance-specific prompt via new `params` bag AND legacy flat top-level keys (dual-compat)
 set_r = rpc_ndjson(4, "tools/call", {
     "name": "dispatch_customize",
     "arguments": {
         "action": "set_prompt",
         "target": "claudex:deepseek-v4.1",
-        "status": "trial",
-        "ttl_days": 14,
-        "edit_prompt": "CUSTOM_DEEPSEEK_AUTH_GUARDRAIL_MARKER: keep auth pure and add whitespace unit test.",
-        "preferred_domains": ["ts-auth-custom"],
+        "params": {
+            "status": "trial",
+            "ttl_days": 14,
+            "edit_prompt": "CUSTOM_DEEPSEEK_AUTH_GUARDRAIL_MARKER: keep auth pure and add whitespace unit test.",
+            "preferred_domains": ["ts-auth-custom"],
+        },
     }
 })
 assert json.loads(set_r["result"]["content"][0]["text"])["status"] == "saved"
