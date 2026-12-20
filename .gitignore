@@ -1,11 +1,35 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
 # OS & editor junk
 .DS_Store
 Thumbs.db
 *.swp
 *.swo
 *~
+.vscode/
+.idea/
 
-# Backups & local scratch
+# Backups, logs & local scratch
+*.bak
 *.bak.*
+*.orig
+*.log
+*.tmp
+
+# Environment & secrets
 .env
-.env.local
+.env.*
+!.env.example
+
+# Local t3-dispatch runtime artifacts
+ui-server.json
+ui-server.log
+t3_capabilities.json
