@@ -42,7 +42,9 @@ TOOLS_MANIFEST = [
                 "verify_cmds": {"type": "array", "items": {"type": "string"}},
                 "parallel": {"type": "boolean", "default": False},
                 "preferred_model": {"type": "string"},
-                "sync_capabilities": {"description": "Optional raw orchestrator_capabilities output on first call."},
+                "repo_path": {"type": "string", "description": "Absolute repo path; locks base commit + pre-existing dirty files for dispatch_verify (default: server cwd)."},
+                "retry_of": {"type": "string", "description": "task_id of the failed attempt this plan retries (set automatically in escalation_plan.next_plan_args)."},
+                "sync_capabilities": {"description": "Raw orchestrator_capabilities output; send only when a previous dispatch_plan returned capabilities_stale=true."},
             },
             "required": ["caller_model", "goal"],
         },
@@ -55,7 +57,7 @@ TOOLS_MANIFEST = [
             "properties": {
                 "task_id": {"type": "string", "description": "Ticket ID returned by dispatch_plan."},
                 "repo_path": {"type": "string", "default": ".", "description": "Git repository or child worktree path."},
-                "base_ref": {"type": "string", "default": "HEAD"},
+                "base_ref": {"type": "string", "description": "Override diff base (default: base commit locked at dispatch_plan, else HEAD)."},
                 "turns": {"type": "integer", "default": 0},
                 "ctx_k": {"type": "integer", "default": 0},
                 "http_429": {"type": "integer", "default": 0},
@@ -64,6 +66,9 @@ TOOLS_MANIFEST = [
                 "reset_at": {"type": "string", "description": "Optional explicit ISO-8601 UTC quota reset time."},
                 "snooze_scope": {"type": "string", "enum": ["instance", "model"], "default": "instance"},
                 "quota_reason": {"type": "string"},
+                "inline_bundle": {"type": "boolean", "default": False, "description": "Inline the full review diff in alt_review_delegate_task_args (only for reviewers on another machine; default passes a file path)."},
+                "review_verdict": {"type": "string", "enum": ["approve", "reject"], "description": "Record the alt reviewer's verdict for task_id (skips the gate; reject returns escalation_plan)."},
+                "review_notes": {"type": "string", "description": "Short reviewer evidence (path:line) stored with the verdict."},
             },
             "required": ["task_id"],
         },
@@ -182,6 +187,8 @@ def _handle_customize(args):
                 "runs_7d": t7["runs"],
                 "quality_runs_7d": t7["runs"],
                 "quota_events_7d": t7["quota_events"],
+                "review_rejects_7d": t7.get("review_rejects", 0),
+                "review_approves_7d": t7.get("review_approves", 0),
                 "edit_prompt_words": p["edit_word_count"],
                 "edit_rules": p["edit_rules"],
                 "review_rules": p["review_rules"],
@@ -250,12 +257,14 @@ def dispatch_tool_call(name, arguments):
             parallel=bool(args.get("parallel", False)),
             preferred_model=str(args.get("preferred_model") or ""),
             sync_capabilities=args.get("sync_capabilities"),
+            repo_path=str(args.get("repo_path") or ""),
+            retry_of=str(args.get("retry_of") or ""),
         )
     if name == "dispatch_verify":
         return core.verify_locked_task(
             task_id=str(args["task_id"]),
             repo_path=str(args.get("repo_path") or "."),
-            base_ref=str(args.get("base_ref") or "HEAD"),
+            base_ref=str(args.get("base_ref") or ""),
             turns=int(args.get("turns") or 0),
             ctx_k=int(args.get("ctx_k") or 0),
             http_429=int(args.get("http_429") or 0),
@@ -264,6 +273,9 @@ def dispatch_tool_call(name, arguments):
             reset_at=str(args.get("reset_at") or ""),
             snooze_scope=str(args.get("snooze_scope") or "instance"),
             quota_reason=str(args.get("quota_reason") or ""),
+            inline_bundle=bool(args.get("inline_bundle", False)),
+            review_verdict=str(args.get("review_verdict") or ""),
+            review_notes=str(args.get("review_notes") or ""),
         )
     if name == "dispatch_customize":
         return _handle_customize(args)

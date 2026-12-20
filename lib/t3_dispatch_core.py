@@ -699,6 +699,184 @@ def normalize_driver(raw_driver):
     return DRIVER_TO_PROVIDER.get(key, str(raw_driver or "opencode").lower())
 
 
+# Reasoning-effort option ids differ per T3 driver (see orchestrator_capabilities models[].options[].id).
+EFFORT_OPTION_IDS = ("reasoningEffort", "thought_level", "effort", "reasoning_effort", "thinkingLevel")
+# Fallback used only when no live capabilities snapshot describes the model.
+DEFAULT_EFFORT_OPTION_BY_PROVIDER = {"codex": "reasoningEffort", "antigravity": "thought_level", "claude": "effort"}
+EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+# T3 delegate_task `role` enum mapping for t3-dispatch ticket modes.
+T3_TASK_ROLE_BY_MODE = {"edit": "implementation", "read_only": "research", "review": "review"}
+
+
+def pick_effort_option(options):
+    """Return (option_id, values) of the reasoning-effort option in a capabilities `options` payload."""
+    if isinstance(options, list):
+        for opt in options:
+            if isinstance(opt, dict) and str(opt.get("id") or "") in EFFORT_OPTION_IDS:
+                vals = [str(v) for v in (opt.get("values") or []) if isinstance(v, (str, int))]
+                return str(opt["id"]), vals
+    elif isinstance(options, dict):
+        for oid in EFFORT_OPTION_IDS:
+            if oid in options:
+                raw = options[oid]
+                return oid, [str(v) for v in raw] if isinstance(raw, list) else []
+    return "", []
+
+
+def nearest_legal_effort(want, legal):
+    """Pick `want` if legal, else the closest legal effort (ties resolve to the cheaper one)."""
+    want = str(want or "medium").lower()
+    if want in legal or not legal:
+        return want
+
+    def rank(e):
+        return EFFORT_ORDER.index(e) if e in EFFORT_ORDER else EFFORT_ORDER.index("medium")
+
+    w = rank(want)
+    return min(legal, key=lambda e: (abs(rank(e) - w), rank(e)))
+
+
+def build_delegate_task_args(entry, effort, task_text, title, task_role, client_request_id, isolation=""):
+    """Build arguments that match the T3 Code `delegate_task` schema verbatim."""
+    target = {"providerInstanceId": entry["instance_id"], "model": entry["model_id"]}
+    oid = entry.get("effort_option_id")
+    if oid is None:  # not described by a live capabilities snapshot
+        oid = DEFAULT_EFFORT_OPTION_BY_PROVIDER.get(str(entry.get("t3_provider") or ""), "")
+    if oid and effort:
+        target["options"] = {oid: effort}
+    args = {
+        "task": task_text,
+        "title": str(title or "").strip()[:80] or "t3-dispatch task",
+        "role": task_role,
+        "mode": "async",
+        "clientRequestId": client_request_id,
+        "target": target,
+    }
+    if isolation:
+        args["isolation"] = isolation
+    return args
+
+
+# ---------------------------------------------------------------------------
+# Repo baseline capture (locks base commit + pre-existing dirty files per ticket)
+# ---------------------------------------------------------------------------
+MAX_PRE_DIRTY_FILES = 2000
+
+
+def _git(repo, *args, input_text=None):
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, *args], capture_output=True, text=True, input=input_text, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def hash_worktree_paths(root, paths):
+    """Map repo-relative paths to their current blob hash ('<deleted>' when absent)."""
+    out = {}
+    existing = []
+    for p in paths:
+        if os.path.isfile(os.path.join(root, p)):
+            existing.append(p)
+        else:
+            out[p] = "<deleted>"
+    if existing:
+        res = _git(root, "hash-object", "--stdin-paths", input_text="\n".join(existing) + "\n")
+        hashes = (res or "").split()
+        if len(hashes) == len(existing):
+            out.update(zip(existing, hashes))
+        else:
+            out.update({p: "<unknown>" for p in existing})
+    return out
+
+
+def capture_repo_baseline(repo_path):
+    """Record HEAD and pre-existing dirty files so dispatch_verify judges only the worker's diff."""
+    root = (_git(repo_path or ".", "rev-parse", "--show-toplevel") or "").strip()
+    if not root:
+        return {}
+    base_sha = (_git(root, "rev-parse", "--verify", "HEAD^{commit}") or "").strip()
+    fields = (_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all") or "").split("\0")
+    paths = []
+    i = 0
+    while i < len(fields):
+        rec = fields[i]
+        i += 1
+        if len(rec) < 4:
+            continue
+        code, path = rec[:2], rec[3:]
+        paths.append(path)
+        if "R" in code or "C" in code:  # -z rename/copy records carry the source path next
+            if i < len(fields) and fields[i]:
+                paths.append(fields[i])
+            i += 1
+    truncated = len(paths) > MAX_PRE_DIRTY_FILES
+    paths = paths[:MAX_PRE_DIRTY_FILES]
+    return {
+        "repo_root": root,
+        "base_sha": base_sha,
+        "pre_dirty": hash_worktree_paths(root, paths),
+        "pre_dirty_truncated": truncated,
+    }
+
+
+def resolve_verify_baseline(ticket, repo_path, base_ref=""):
+    """Return (base_ref_used, ignore_paths) for verify-diff.sh from a locked ticket."""
+    root = (_git(repo_path or ".", "rev-parse", "--show-toplevel") or "").strip()
+    used = str(base_ref or "").strip()
+    if not used:
+        bsha = str(ticket.get("base_sha") or "")
+        if bsha and root and _git(root, "cat-file", "-e", f"{bsha}^{{commit}}") is not None:
+            used = bsha
+        else:
+            used = "HEAD"
+    ignore = []
+    pre = ticket.get("pre_dirty") or {}
+    t_root = str(ticket.get("repo_root") or "")
+    if pre and root and t_root and os.path.realpath(root) == os.path.realpath(t_root):
+        now_h = hash_worktree_paths(root, list(pre.keys()))
+        ignore = sorted(p for p, h in pre.items() if h != "<unknown>" and now_h.get(p) == h)
+    return used, ignore
+
+
+REVIEW_BUNDLE_KEEP_DAYS = 14
+
+
+def publish_review_bundle(repo_path, task_id, bundle_md):
+    """Write the review bundle inside the repo's git dir so a sandboxed reviewer in the same checkout
+    can read it. Returns the absolute path, or '' when the repo has no git dir (caller inlines)."""
+    git_dir = (_git(repo_path or ".", "rev-parse", "--path-format=absolute", "--git-common-dir") or "").strip()
+    if not git_dir or not os.path.isdir(git_dir):
+        return ""
+    out_dir = os.path.join(git_dir, "t3-dispatch")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        cutoff = utc_now().timestamp() - REVIEW_BUNDLE_KEEP_DAYS * 86400
+        for old in glob.glob(os.path.join(out_dir, "review-*.md")):
+            if os.path.getmtime(old) < cutoff:
+                os.unlink(old)
+        path = os.path.join(out_dir, f"review-{task_id}.md")
+        atomic_write_text(path, bundle_md)
+    except OSError:
+        return ""
+    return path
+
+
+def build_review_pointer_task(bundle_path):
+    """Short delegate_task body that points the reviewer at the on-disk bundle."""
+    return (
+        "[Role: T3 Delegated Subagent — Cross-Family Read-Only Semantic Reviewer | Complete in ONE turn. "
+        "Do NOT load t3-dispatch. Do NOT modify files or call delegate_task.]\n\n"
+        f"Read the review bundle first: `{bundle_path}`\n"
+        "It contains the Stage-1 gate certificate (already verified, do not re-run), the semantic audit mandate, "
+        "any personalized reviewer guardrails, the touched-files manifest and the U15 diff. "
+        "Follow its mandate; open other repo files only to confirm a suspected defect.\n\n"
+        "Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence."
+    )
+
+
 def infer_family(model_id, t3_provider=""):
     m = str(model_id or "").lower()
     if any(k in m for k in ("gemini", "neon", "carbon", "helium", "hydrogen", "argon")):
@@ -856,10 +1034,17 @@ def save_capabilities_snapshot(capabilities_payload, state_dir=None):
         if not isinstance(item, dict):
             continue
         if isinstance(item.get("models"), list):
-            inst_id = str(item.get("instanceId") or item.get("id") or item.get("provider") or "default")
-            t3p = normalize_driver(item.get("driver") or item.get("provider") or inst_id)
-            enabled = bool(item.get("enabled", True))
-            can_child = bool(item.get("canRunChildTasks", item.get("canDelegate", True)))
+            inst_id = str(
+                item.get("providerInstanceId") or item.get("instanceId") or item.get("id")
+                or item.get("provider") or "default"
+            )
+            t3p = normalize_driver(item.get("driverKind") or item.get("driver") or item.get("provider") or inst_id)
+            constraints = item.get("constraints") if isinstance(item.get("constraints"), list) else []
+            disabled_by_constraint = any("disabled" in str(c).lower() for c in constraints)
+            enabled = bool(item.get("enabled", True)) and not disabled_by_constraint
+            can_child = bool(
+                item.get("canRunChildTask", item.get("canRunChildTasks", item.get("canDelegate", True)))
+            )
             for m in item["models"]:
                 if isinstance(m, str):
                     entries.append({
@@ -874,9 +1059,8 @@ def save_capabilities_snapshot(capabilities_payload, state_dir=None):
                     mid = str(m.get("id") or m.get("model") or m.get("slug") or "").strip()
                     if not mid:
                         continue
-                    effs = m.get("efforts") or m.get("reasoningEfforts") or (
-                        m.get("options", {}).get("reasoningEffort") if isinstance(m.get("options"), dict) else None
-                    ) or ["low", "medium", "high"]
+                    opt_id, opt_vals = pick_effort_option(m.get("options"))
+                    effs = m.get("efforts") or m.get("reasoningEfforts") or opt_vals or ["low", "medium", "high"]
                     ctx_v = m.get("contextWindow") or m.get("max_input_k") or 0
                     try:
                         ctx_v = int(ctx_v)
@@ -892,6 +1076,7 @@ def save_capabilities_snapshot(capabilities_payload, state_dir=None):
                         "enabled": enabled and bool(m.get("enabled", True)),
                         "can_delegate": can_child and bool(m.get("canRunChildTasks", True)),
                         "efforts": [str(e) for e in effs] if isinstance(effs, list) else ["low", "medium", "high"],
+                        "effort_option_id": opt_id,
                         "max_input_k": ctx_v,
                     })
         else:
@@ -1052,6 +1237,28 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
             "avg_turns": round(st["turns_sum"] / r, 1) if r else 0.0,
             "domain_win": {d: {"passes": p, "runs": tot} for d, (p, tot) in st["domains"].items()},
         }
+
+    # Stage-2 cross-family review verdicts live in a separate ledger so they never skew Stage-1 win-rates.
+    reviews_path = os.path.join(os.path.dirname(os.path.abspath(ledger)), "reviews.jsonl")
+    if os.path.isfile(reviews_path):
+        with open(reviews_path, "r", encoding="utf-8") as f:
+            for raw in f:
+                try:
+                    rec = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                dt = parse_iso_utc(rec.get("ts", ""))
+                if not dt or dt < cutoff:
+                    continue
+                ms = model_summary.setdefault(str(rec.get("model") or "unknown"), {
+                    "runs": 0, "passes": 0, "win_rate_pct": None, "shortcut_fails": 0, "scope_fails": 0,
+                    "cmd_fails": 0, "quota_events": 0, "http_429": 0, "avg_turns": 0.0, "domain_win": {},
+                })
+                key = "review_rejects" if rec.get("verdict") == "reject" else "review_approves"
+                ms[key] = ms.get(key, 0) + 1
+    for ms in model_summary.values():
+        ms.setdefault("review_approves", 0)
+        ms.setdefault("review_rejects", 0)
     return {
         "total_runs": total_quality_runs,
         "total_quota_events": total_quota_events,
@@ -1222,6 +1429,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
                 "allowed_efforts": [str(e) for e in mcfg.get("allowed_efforts", ["low", "medium", "high"])],
                 "disqualified_from_review": bool(mcfg.get("disqualified_from_review", False)),
                 "preferred_channel": str(mcfg.get("preferred_channel") or "t3-subscriptions"),
+                "effort_option_id": None,
                 "_base_cfg": mcfg,
             }
 
@@ -1255,6 +1463,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
                     "allowed_efforts": cm.get("efforts") or ["low", "medium", "high"],
                     "disqualified_from_review": bool(base_cfg.get("disqualified_from_review", False)),
                     "preferred_channel": str(base_cfg.get("preferred_channel") or "t3-subscriptions"),
+                    "effort_option_id": None,
                     "_base_cfg": base_cfg,
                 }
 
@@ -1277,6 +1486,8 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
                 catalog[key]["allowed_efforts"] = [str(e) for e in cap_m["efforts"]]
             if cap_m.get("max_input_k"):
                 catalog[key]["max_input_k"] = int(cap_m["max_input_k"])
+            if "effort_option_id" in cap_m:
+                catalog[key]["effort_option_id"] = str(cap_m.get("effort_option_id") or "")
         else:
             catalog[key] = {
                 "key": key,
@@ -1294,6 +1505,9 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
                 "allowed_efforts": [str(e) for e in cap_m.get("efforts", ["low", "medium", "high"])],
                 "disqualified_from_review": bool(base_cfg.get("disqualified_from_review", False)),
                 "preferred_channel": str(base_cfg.get("preferred_channel") or "t3-subscriptions"),
+                "effort_option_id": (
+                    str(cap_m.get("effort_option_id") or "") if "effort_option_id" in cap_m else None
+                ),
                 "_base_cfg": base_cfg,
             }
 
@@ -1327,7 +1541,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
         t_stats = telemetry["models"].get(entry["model_id"], {
             "runs": 0, "passes": 0, "win_rate_pct": None, "shortcut_fails": 0,
             "scope_fails": 0, "cmd_fails": 0, "quota_events": 0, "http_429": 0,
-            "avg_turns": 0.0, "domain_win": {}
+            "avg_turns": 0.0, "domain_win": {}, "review_approves": 0, "review_rejects": 0,
         })
         entry["capability_tier"] = eff_role["capability_tier"]
         entry["capability_tier_label"] = eff_role["capability_tier_label"]
@@ -1449,7 +1663,151 @@ def _resolve_caller_entry(caller_raw, models_list):
     return None
 
 
-def plan_and_lock_task(
+# ---------------------------------------------------------------------------
+# Retry chains, failure escalation & review verdicts (removes LLM bookkeeping)
+# ---------------------------------------------------------------------------
+MAX_EDIT_ATTEMPTS = 4
+REPLAN_KEYS = ("goal", "caller_model", "mode", "domain", "anchors", "allow_globs", "deny_globs", "verify_cmds", "parallel")
+
+
+def load_ticket(sdir, task_id):
+    path = os.path.join(sdir, "tickets", f"{task_id}.json")
+    if not task_id or not os.path.isfile(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_ticket(sdir, ticket):
+    atomic_write_text(os.path.join(sdir, "tickets", f"{ticket['task_id']}.json"), json.dumps(ticket, indent=2) + "\n")
+
+
+def ticket_failed(ticket):
+    outcome = str(ticket.get("outcome") or "")
+    return (outcome not in ("", "PASS", "UNAVAILABLE_QUOTA")) or ticket.get("review_verdict") == "reject"
+
+
+def resolve_retry_chain(sdir, retry_of, new_mode="edit"):
+    """Attempt number, root id and failed models inherited from a parent ticket (retry_of)."""
+    chain = {"attempt": 1, "root_task_id": "", "parent_task_id": "", "failed_models": [], "resume_edit": None}
+    parent = load_ticket(sdir, str(retry_of or "").strip())
+    if not parent:
+        return chain
+    failed = list(parent.get("failed_models") or [])
+    pkey = f"{parent.get('instance_id')}:{parent.get('model_id')}"
+    if ticket_failed(parent) and pkey not in failed:
+        failed.append(pkey)
+    resume = parent.get("resume_edit")
+    if parent.get("mode") == "edit" and new_mode == "read_only":
+        resume = {k: parent.get(k) for k in REPLAN_KEYS}
+        resume["role"] = parent.get("role")
+        resume["repo_path"] = parent.get("repo_root") or ""
+    chain.update(
+        attempt=int(parent.get("attempt") or 1) + 1,
+        root_task_id=parent.get("root_task_id") or parent["task_id"],
+        parent_task_id=parent["task_id"],
+        failed_models=failed,
+        resume_edit=resume,
+    )
+    return chain
+
+
+def _replan_args(ticket, **overrides):
+    args = {k: ticket.get(k) for k in REPLAN_KEYS if ticket.get(k) not in (None, "", [])}
+    args["role"] = ticket.get("role")
+    if ticket.get("repo_root"):
+        args["repo_path"] = ticket["repo_root"]
+    args["retry_of"] = ticket["task_id"]
+    for k, v in overrides.items():  # None drops the key (e.g. allow_globs for a read-only RCA)
+        if v is None:
+            args.pop(k, None)
+        else:
+            args[k] = v
+    return args
+
+
+def build_escalation_plan(ticket, failure, summary=""):
+    """Deterministic next step after a failed attempt (Stage-1 failure or reviewer REJECT)."""
+    attempt = int(ticket.get("attempt") or 1)
+    slot = str(ticket.get("role") or "").upper()
+    why = f"{failure}: {str(summary or '').strip()[:300]}".strip()
+    if attempt >= MAX_EDIT_ATTEMPTS - 1 or (attempt >= 2 and slot == "DEEP_RCA"):
+        return {
+            "attempt": attempt, "action": "ask_user",
+            "message": f"{attempt} attempts in this chain failed ({why}). Stop delegating; report to the user with the evidence.",
+        }
+    if attempt == 1 and slot == "SCANNER":
+        return {
+            "attempt": attempt, "action": "replan_role",
+            "message": "SCANNER missed once: re-plan as BUILDER with the gate feedback.",
+            "next_plan_args": _replan_args(ticket, role="BUILDER", goal=f"{ticket['goal']}\n\nPrevious attempt failed ({why}). Fix the root cause."),
+        }
+    if attempt == 1:
+        return {
+            "attempt": attempt, "action": "retry",
+            "message": "First failure: retry the same slot once with the gate feedback in the goal.",
+            "next_plan_args": _replan_args(ticket, goal=f"{ticket['goal']}\n\nPrevious attempt failed ({why}). Fix the root cause."),
+        }
+    return {
+        "attempt": attempt, "action": "cancel_and_rca",
+        "message": (
+            "Two stalls in this chain: task_cancel any still-running child, run a read-only DEEP_RCA first, then re-plan "
+            "the edit from the RCA result (dispatch_verify on the RCA returns resume_plan_args; failed models are deprioritized)."
+        ),
+        "next_plan_args": _replan_args(
+            ticket, mode="read_only", role="DEEP_RCA", allow_globs=None, verify_cmds=None, parallel=None,
+            goal=f"Root-cause why {attempt} attempts failed ({why}). Do not edit files; report the root cause with path:line evidence.\n\nOriginal goal: {ticket['goal']}",
+        ),
+    }
+
+
+def append_review_verdict(sdir, ticket, verdict, notes="", now_dt=None):
+    now_dt = now_dt or utc_now()
+    rec = {
+        "ts": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "task_id": ticket["task_id"],
+        "root_task_id": ticket.get("root_task_id") or ticket["task_id"],
+        "model": ticket.get("model_id"),
+        "author": f"{ticket.get('instance_id')}:{ticket.get('model_id')}",
+        "reviewer": ticket.get("alt_reviewer") or "",
+        "domain": ticket.get("domain"),
+        "verdict": verdict,
+        "notes": str(notes or "")[:500],
+    }
+    path = os.path.join(sdir, "telemetry", "reviews.jsonl")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return rec
+
+
+CAPABILITIES_MAX_AGE_HOURS = 24
+
+
+def capabilities_snapshot_age_hours(state_dir=None, now_dt=None):
+    """Age of the machine-wide orchestrator_capabilities snapshot in hours (None when missing)."""
+    path = os.path.join(state_dir or get_state_dir(), "cache", "t3_capabilities.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            synced = parse_iso_utc(str(json.load(f).get("synced_at") or ""))
+    except (OSError, ValueError):
+        return None
+    if synced is None:
+        return None
+    return round(((now_dt or utc_now()) - synced).total_seconds() / 3600.0, 1)
+
+
+def plan_and_lock_task(*args, **kwargs):
+    """Plan + lock a ticket; flags `capabilities_stale` so callers re-sync at most once per day
+    instead of pasting the full orchestrator_capabilities payload in every thread."""
+    res = _plan_and_lock_task_impl(*args, **kwargs)
+    if isinstance(res, dict):
+        age = capabilities_snapshot_age_hours(kwargs.get("state_dir"), kwargs.get("now_dt"))
+        res["capabilities_stale"] = age is None or age > CAPABILITIES_MAX_AGE_HOURS
+    return res
+
+
+def _plan_and_lock_task_impl(
     goal,
     caller_model="",
     mode="edit",
@@ -1462,6 +1820,9 @@ def plan_and_lock_task(
     parallel=False,
     preferred_model="",
     sync_capabilities=None,
+    repo_path="",
+    baseline=None,
+    retry_of="",
     state_dir=None,
     runtime_dir=None,
     t3_settings_path=None,
@@ -1473,6 +1834,12 @@ def plan_and_lock_task(
 
     if sync_capabilities:
         save_capabilities_snapshot(sync_capabilities, state_dir=sdir)
+
+    chain = resolve_retry_chain(sdir, retry_of, mode)
+    avoid_counts = defaultdict(int)
+    if chain["attempt"] >= 3:  # two stalls already: deprioritize every model that failed in this chain
+        for k in chain["failed_models"]:
+            avoid_counts[k] += 1
 
     reg = build_registered_models_catalog(
         state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3_settings_path, now_dt=now_dt
@@ -1662,6 +2029,8 @@ def plan_and_lock_task(
             sc += ((t7["win_rate_pct"] - 70.0) / 30.0) * 20.0
         if t7["http_429"] >= 3:
             sc -= 20.0
+        sc -= 80.0 * avoid_counts.get(m["key"], 0)
+        sc -= min(30.0, 10.0 * t7.get("review_rejects", 0))  # Stage-2 reviewer REJECTs in the last 7 days
         return sc
 
     ranked = sorted(candidates, key=_score_candidate, reverse=True)
@@ -1672,7 +2041,7 @@ def plan_and_lock_task(
     allowed_effs = [e.lower() for e in chosen["allowed_efforts"]]
     banned_effs = set(prof["banned_efforts"])
     legal_effs = [e for e in allowed_effs if e not in banned_effs] or allowed_effs or ["medium"]
-    effort = want_eff.lower() if want_eff.lower() in legal_effs else legal_effs[-1]
+    effort = nearest_legal_effort(want_eff, legal_effs)
 
     ch_id = chosen["preferred_channel"]
     ch_obj = channels_by_id.get(ch_id)
@@ -1721,20 +2090,21 @@ def plan_and_lock_task(
     assembled_brief = "\n".join(brief_lines)
 
     use_worktree = bool(mode == "edit" and parallel)
-    delegate_args = {
-        "mode": "async",
-        "target": {
-            "provider": chosen["t3_provider"],
-            "providerInstanceId": chosen["instance_id"],
-            "model": chosen["model_id"],
-            "options": {"reasoningEffort": effort},
-        },
-        "prompt": assembled_brief,
-    }
-    if use_worktree:
-        delegate_args["isolation"] = "worktree"
-
     task_id = f"t3d-{now_dt.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    goal_head = (goal.strip().splitlines() or ["task"])[0]
+    delegate_args = build_delegate_task_args(
+        chosen,
+        effort,
+        assembled_brief,
+        title=f"{slot}: {goal_head}",
+        task_role=T3_TASK_ROLE_BY_MODE.get(mode, "general"),
+        client_request_id=task_id,
+        isolation="worktree" if use_worktree else "",
+    )
+
+    # Lock the diff baseline now: reroutes inherit the original one so partial edits stay attributable.
+    repo_baseline = baseline if baseline is not None else capture_repo_baseline(repo_path or ".")
+
     ticket = {
         "task_id": task_id,
         "created_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1754,6 +2124,15 @@ def plan_and_lock_task(
         "allow_globs": allow_globs,
         "deny_globs": deny_globs,
         "verify_cmds": verify_cmds,
+        "repo_root": repo_baseline.get("repo_root", ""),
+        "base_sha": repo_baseline.get("base_sha", ""),
+        "pre_dirty": repo_baseline.get("pre_dirty", {}),
+        "pre_dirty_truncated": bool(repo_baseline.get("pre_dirty_truncated", False)),
+        "attempt": chain["attempt"],
+        "root_task_id": chain["root_task_id"] or task_id,
+        "parent_task_id": chain["parent_task_id"],
+        "failed_models": chain["failed_models"],
+        "resume_edit": chain["resume_edit"],
     }
     tickets_dir = os.path.join(sdir, "tickets")
     atomic_write_text(os.path.join(tickets_dir, f"{task_id}.json"), json.dumps(ticket, indent=2) + "\n")
@@ -1761,9 +2140,14 @@ def plan_and_lock_task(
     return {
         "delegation_blocked": False,
         "task_id": task_id,
+        "attempt": chain["attempt"],
         "caller_model": caller_entry["key"] if caller_entry else caller_raw,
         "caller_capability_tier": caller_entry["capability_tier"] if caller_entry else None,
         "role_slot": slot,
+        "baseline": {
+            "base_sha": repo_baseline.get("base_sha", ""),
+            "pre_dirty_files": len(repo_baseline.get("pre_dirty") or {}),
+        },
         "selected": {
             "key": chosen["key"],
             "instance_id": chosen["instance_id"],
@@ -1790,7 +2174,7 @@ def plan_and_lock_task(
 def verify_locked_task(
     task_id,
     repo_path=".",
-    base_ref="HEAD",
+    base_ref="",
     turns=0,
     ctx_k=0,
     http_429=0,
@@ -1799,6 +2183,9 @@ def verify_locked_task(
     reset_at="",
     snooze_scope="instance",
     quota_reason="",
+    inline_bundle=False,
+    review_verdict="",
+    review_notes="",
     state_dir=None,
     runtime_dir=None,
     t3_settings_path=None,
@@ -1814,6 +2201,19 @@ def verify_locked_task(
 
     with open(ticket_path, "r", encoding="utf-8") as f:
         ticket = json.load(f)
+
+    # Branch R: record the cross-family reviewer's verdict (no re-run of the Stage-1 gate).
+    verdict = str(review_verdict or "").strip().lower()
+    if verdict:
+        if verdict not in ("approve", "reject"):
+            raise ValueError("review_verdict must be 'approve' or 'reject'")
+        rec = append_review_verdict(sdir, ticket, verdict, review_notes, now_dt=now_dt)
+        ticket["review_verdict"] = verdict
+        save_ticket(sdir, ticket)
+        out = {"task_id": task_id, "review_recorded": True, "verdict": verdict, "reviewer": rec["reviewer"]}
+        if verdict == "reject":
+            out["escalation_plan"] = build_escalation_plan(ticket, "REVIEW_REJECT", review_notes)
+        return out
 
     # Branch A: Out-of-Quota / Usage-Limit Abort -> Park via Quota Snooze, 0% Quality Penalty, Auto-Reroute!
     if quota_exhausted:
@@ -1851,11 +2251,26 @@ def verify_locked_task(
             deny_globs=ticket.get("deny_globs") or [],
             verify_cmds=ticket.get("verify_cmds") or [],
             parallel=bool(ticket.get("parallel", False)),
+            baseline={
+                "repo_root": ticket.get("repo_root", ""),
+                "base_sha": ticket.get("base_sha", ""),
+                "pre_dirty": ticket.get("pre_dirty") or {},
+                "pre_dirty_truncated": bool(ticket.get("pre_dirty_truncated", False)),
+            },
             state_dir=sdir,
             runtime_dir=rdir,
             t3_settings_path=t3_settings_path,
             now_dt=now_dt,
         )
+        # A quota stop is not a quality failure: the rerouted ticket keeps this attempt's chain position.
+        new_t = load_ticket(sdir, rerouted.get("task_id", "")) if isinstance(rerouted, dict) else None
+        if new_t:
+            for k in ("attempt", "root_task_id", "parent_task_id", "failed_models", "resume_edit"):
+                new_t[k] = ticket.get(k, new_t.get(k))
+            new_t["root_task_id"] = new_t.get("root_task_id") or task_id
+            save_ticket(sdir, new_t)
+        ticket["outcome"] = "UNAVAILABLE_QUOTA"
+        save_ticket(sdir, ticket)
         return {
             "task_id": task_id,
             "passed": False,
@@ -1886,10 +2301,12 @@ def verify_locked_task(
     if os.path.exists(bundle_path):
         os.unlink(bundle_path)
 
+    base_used, ignore_paths = resolve_verify_baseline(ticket, repo_path, base_ref)
+
     cmd = [
         "bash", verify_script,
         "--repo", os.path.abspath(repo_path),
-        "--base", base_ref,
+        "--base", base_used,
         "--state-dir", sdir,
         "--task-id", task_id,
         "--model", ticket["model_id"],
@@ -1900,6 +2317,10 @@ def verify_locked_task(
         "--ctx-k", str(int(ctx_k or 0)),
         "--http-429", str(int(http_429 or 0)),
     ]
+    if ignore_paths:
+        ignore_file = os.path.join(bundle_dir, f"ignore-{task_id}.txt")
+        atomic_write_text(ignore_file, "\n".join(ignore_paths) + "\n")
+        cmd.extend(["--ignore-paths-file", ignore_file])
 
     if ticket["mode"] == "read_only":
         cmd.append("--read-only")
@@ -1938,7 +2359,19 @@ def verify_locked_task(
         "summary": stdout_txt or stderr_txt,
         "needs_alt_review": needs_alt,
         "daily_pulse_alert": daily_pulse_alert,
+        "base_ref_used": base_used,
+        "ignored_preexisting_files": len(ignore_paths),
     }
+
+    ticket["outcome"] = resp["stage1_status"]
+    if not passed:
+        resp["escalation_plan"] = build_escalation_plan(ticket, resp["stage1_status"], stdout_txt or stderr_txt)
+    elif ticket.get("mode") == "read_only" and ticket.get("resume_edit"):
+        resume = dict(ticket["resume_edit"])
+        resume["retry_of"] = task_id
+        resume["goal"] = f"{resume.get('goal', '')}\n\nRoot cause (from RCA task {task_id}): <paste the RCA findings here>"
+        resp["resume_plan_args"] = {k: v for k, v in resume.items() if v not in (None, "", [])}
+    save_ticket(sdir, ticket)
 
     if passed and needs_alt:
         reg = build_registered_models_catalog(
@@ -1969,12 +2402,22 @@ def verify_locked_task(
             bundle_md = bf.read()
 
         if reviewer:
+            rev_banned = set(reviewer["personalization"].get("banned_efforts") or [])
+            rev_legal = [str(e).lower() for e in reviewer["allowed_efforts"] if str(e).lower() not in rev_banned]
+            rev_eff = nearest_legal_effort(rev_eff, rev_legal)
             rev_rules = reviewer["personalization"]["review_rules"]
             if rev_rules:
                 extra_sec = "\n## Personalized Reviewer Guardrails (`" + reviewer["key"] + "`)\n" + "\n".join(
                     f"{i}. {r}" for i, r in enumerate(rev_rules[:4], 1)
                 ) + "\n"
                 bundle_md = bundle_md.replace("## 3. Touched Files Manifest", extra_sec + "\n## 3. Touched Files Manifest", 1)
+
+            # Token economy: hand the reviewer a file path instead of echoing the diff through the
+            # orchestrator twice (MCP result in + delegate_task arg out). Inline only for remote reviewers.
+            published = "" if inline_bundle else publish_review_bundle(repo_path, task_id, bundle_md)
+            resp["review_bundle_path"] = published or bundle_path
+            resp["review_bundle_bytes"] = len(bundle_md.encode("utf-8"))
+            review_task = bundle_md if not published else build_review_pointer_task(published)
 
             resp["alt_reviewer"] = {
                 "key": reviewer["key"],
@@ -1984,16 +2427,16 @@ def verify_locked_task(
                 "family": reviewer["family"],
                 "reasoning_effort": rev_eff,
             }
-            resp["alt_review_delegate_task_args"] = {
-                "mode": "async",
-                "target": {
-                    "provider": reviewer["t3_provider"],
-                    "providerInstanceId": reviewer["instance_id"],
-                    "model": reviewer["model_id"],
-                    "options": {"reasoningEffort": rev_eff},
-                },
-                "prompt": bundle_md,
-            }
+            resp["alt_review_delegate_task_args"] = build_delegate_task_args(
+                reviewer,
+                rev_eff,
+                review_task,
+                title=f"review: {task_id}",
+                task_role=T3_TASK_ROLE_BY_MODE["review"],
+                client_request_id=f"{task_id}-review",
+            )
+            ticket["alt_reviewer"] = reviewer["key"]
+            save_ticket(sdir, ticket)
 
     return resp
 
@@ -2141,3 +2584,419 @@ def upsert_channel(entry, state_dir=None, runtime_dir=None):
         lines.append("")
     atomic_write_text(os.path.join(sdir, "channels.toml"), "\n".join(lines))
     return next(c for c in channels if c["id"] == cid)
+
+
+# ---------------------------------------------------------------------------
+# 9. Audit Snapshot & Transactional Proposal Apply (t3-dispatch-audit helpers)
+# ---------------------------------------------------------------------------
+USER_OVERRIDE_RE = re.compile(r"#\s*\[USER-OVERRIDE(?::\s*([^\]]*))?\]")
+PROPOSAL_STATE_FILES = ("routing.toml", "channels.toml", "model-prompts.toml", "quirks.toml")
+EXPIRY_HORIZON_DAYS = 7
+
+
+def parse_user_overrides(routing_text):
+    """Find `# [USER-OVERRIDE: reason]` markers and bind each to a TOML table.
+
+    A marker binds to the next table header when only blank/comment lines sit between them,
+    otherwise to the table that contains it. Keys: `roles:<SLOT>` for [[roles]], else the table name.
+    """
+    lines = (routing_text or "").splitlines()
+    headers = []  # (line_idx, table_name, is_array)
+    for i, raw in enumerate(lines):
+        s = raw.strip()
+        if s.startswith("[[") and "]]" in s:
+            headers.append((i, s[2:s.index("]]")].strip(), True))
+        elif s.startswith("[") and "]" in s and not s.startswith("[["):
+            headers.append((i, s[1:s.index("]")].strip(), False))
+
+    def block_key(h_idx):
+        start, name, is_arr = headers[h_idx]
+        end = headers[h_idx + 1][0] if h_idx + 1 < len(headers) else len(lines)
+        if name == "roles" and is_arr:
+            for raw in lines[start + 1:end]:
+                m = re.match(r'\s*slot\s*=\s*"([^"]*)"', raw)
+                if m:
+                    return f"roles:{m.group(1).strip().upper()}"
+            return f"roles:#{start + 1}"
+        return name
+
+    out = {}
+    for i, raw in enumerate(lines):
+        m = USER_OVERRIDE_RE.search(raw)
+        if not m:
+            continue
+        target = None
+        if raw.strip().startswith("#"):
+            j = i + 1
+            while j < len(lines) and (not lines[j].strip() or lines[j].strip().startswith("#")):
+                j += 1
+            target = next((k for k, h in enumerate(headers) if h[0] == j), None)
+        if target is None:
+            target = max((k for k, h in enumerate(headers) if h[0] <= i), default=None)
+        if target is None:
+            continue
+        out[block_key(target)] = {"reason": (m.group(1) or "").strip(), "line": i + 1}
+    return out
+
+
+def _override_block_values(routing_doc, key):
+    if key.startswith("roles:"):
+        slot = key.split(":", 1)[1]
+        return next((r for r in routing_doc.get("roles", []) if str(r.get("slot", "")).upper() == slot), None)
+    return routing_doc.get(key)
+
+
+def _state_file_list(base_dir):
+    """Relative paths of proposal-managed TOML files present under base_dir."""
+    rels = [f for f in PROPOSAL_STATE_FILES if os.path.isfile(os.path.join(base_dir, f))]
+    qdir = os.path.join(base_dir, "quirks")
+    if os.path.isdir(qdir):
+        rels.extend(f"quirks/{os.path.basename(p)}" for p in sorted(glob.glob(os.path.join(qdir, "*.toml"))))
+    return rels
+
+
+def _latest_audit_date(sdir):
+    dates = []
+    for p in glob.glob(os.path.join(sdir, "proposals", "*.md")):
+        m = re.match(r"(\d{4}-\d{2}-\d{2})-", os.path.basename(p))
+        if m:
+            dates.append(m.group(1))
+    return max(dates) if dates else ""
+
+
+def build_audit_snapshot(state_dir=None, runtime_dir=None, t3_settings_path=None, now_dt=None):
+    """Compact, comment-aware view of mutable routing state for the audit skill (replaces raw TOML reads)."""
+    sdir = state_dir or get_state_dir()
+    rdir = runtime_dir or get_runtime_dir()
+    now_dt = now_dt or utc_now()
+    reg = build_registered_models_catalog(state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3_settings_path, now_dt=now_dt)
+    cfgs = load_state_configs(state_dir=sdir, runtime_dir=rdir)
+    horizon = now_dt + datetime.timedelta(days=EXPIRY_HORIZON_DAYS)
+
+    models = []
+    for m in reg["models"]:
+        if m.get("hidden_in_t3") and not m.get("role_customized"):
+            continue
+        p = m["personalization"]
+        t = m["telemetry_7d"]
+        models.append({
+            "key": m["key"],
+            "tier": m.get("capability_tier_label", "T2"),
+            "roles": ("O" if m.get("can_orchestrate") else "-") + ("W" if m.get("can_delegate") else "-"),
+            "enabled": bool(m.get("enabled")),
+            "efforts": [e for e in m.get("allowed_efforts", []) if e not in set(p.get("banned_efforts") or [])],
+            "sub": m.get("subscription_tier", "standard"),
+            "snoozed": bool(m.get("quota_snoozed")),
+            "win7d": (f"{t['passes']}/{t['runs']}" if t.get("runs") else "") + (
+                f" review {t.get('review_approves', 0)}A/{t.get('review_rejects', 0)}R"
+                if (t.get("review_approves") or t.get("review_rejects")) else ""
+            ),
+            "rules": f"edit {len(p['edit_rules'])}r/{p['edit_word_count']}w, review {len(p['review_rules'])}r/{p['review_word_count']}w",
+            "budget_ok": bool(p.get("budget_ok", True)),
+        })
+
+    routing_path = os.path.join(sdir, "routing.toml")
+    routing_text = ""
+    if os.path.isfile(routing_path):
+        with open(routing_path, "r", encoding="utf-8") as f:
+            routing_text = f.read()
+    overrides = parse_user_overrides(routing_text)
+
+    roles = []
+    for r in cfgs["routing_doc"].get("roles", []):
+        slot = str(r.get("slot", "")).upper()
+        ov = overrides.get(f"roles:{slot}")
+        roles.append({
+            "slot": slot,
+            "primary": r.get("primary", ""),
+            "fallback": r.get("fallback", ""),
+            "effort": r.get("default_effort", ""),
+            "user_override": ov["reason"] if ov else None,
+        })
+
+    expiring = []
+
+    def _track(kind, entry, ident):
+        st = str(entry.get("status") or "active").lower()
+        if st in ("disabled", "rejected"):
+            return
+        expired, exp_dt = is_entry_expired(entry, now_dt)
+        if exp_dt is not None and (expired or exp_dt <= horizon):
+            expiring.append({
+                "kind": kind, "id": ident, "status": st,
+                "expires_at": exp_dt.strftime("%Y-%m-%d"), "expired": bool(expired),
+            })
+
+    for p in cfgs["prompts_doc"].get("prompts", []):
+        _track("prompt", p, str(p.get("id") or p.get("target") or "?"))
+    for q in cfgs["quirks"]:
+        _track("quirk", q, str(q.get("id") or "?"))
+    channels = []
+    for c in cfgs["channels_doc"].get("channels", []):
+        _track("channel", c, str(c.get("id") or "?"))
+        channels.append({
+            k: c.get(k) for k in ("id", "status", "cost_multiplier", "expires_at", "cooldown_until") if c.get(k) not in (None, "")
+        })
+
+    inbox = []
+    idir = os.path.join(sdir, "inbox")
+    for p in sorted(glob.glob(os.path.join(idir, "*.md"))):
+        if os.path.basename(p).lower() == "readme.md":
+            continue
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                first = next((ln.strip() for ln in f if ln.strip()), "")
+        except OSError:
+            first = ""
+        inbox.append({"file": os.path.basename(p), "title": first[:120], "urgent": first.startswith("[URGENT]")})
+
+    last = _latest_audit_date(sdir)
+    last_dt = parse_iso_utc(last) if last else None
+    cap_age = capabilities_snapshot_age_hours(sdir, now_dt)
+    tel = summarize_telemetry(state_dir=sdir, now_dt=now_dt)
+    return {
+        "generated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "state_dir": sdir,
+        "last_audit": last,
+        "research_window_days": max(1, min(14, (now_dt - last_dt).days)) if last_dt else 14,
+        "capabilities_age_h": cap_age,
+        "telemetry_7d": {"runs": tel["total_runs"], "quota_events": tel["total_quota_events"]},
+        "models": models,
+        "roles": roles,
+        "reviewers": cfgs["routing_doc"].get("reviewers", {}),
+        "user_overrides": [{"key": k, **v} for k, v in sorted(overrides.items())],
+        "budget_overflows": [m["key"] for m in models if not m["budget_ok"]],
+        "expiring_7d": expiring,
+        "channels": channels,
+        "inbox": inbox,
+        "state_files": _state_file_list(sdir),
+    }
+
+
+def format_audit_snapshot(snap):
+    """Human/LLM-friendly compact text (roughly 1/4 the size of the raw TOML files)."""
+    out = [
+        f"# t3-dispatch audit snapshot ({snap['generated_at']})",
+        f"last_audit={snap['last_audit'] or 'never'} research_window={snap['research_window_days']}d "
+        f"capabilities_age_h={snap['capabilities_age_h'] if snap['capabilities_age_h'] is not None else 'missing'} "
+        f"7d_runs={snap['telemetry_7d']['runs']} quota_events={snap['telemetry_7d']['quota_events']}",
+        "",
+        "## models (key | tier | O/W | sub | efforts | win7d | brief budget)",
+    ]
+    for m in snap["models"]:
+        flags = ("" if m["enabled"] else " DISABLED") + (" SNOOZED" if m["snoozed"] else "") + ("" if m["budget_ok"] else " OVER-BUDGET")
+        out.append(f"- {m['key']} | {m['tier']} | {m['roles']} | {m['sub']} | {','.join(m['efforts'])} | {m['win7d'] or '-'} | {m['rules']}{flags}")
+    out.append("\n## roles (slot: primary -> fallback @effort)")
+    for r in snap["roles"]:
+        ov = f"  [USER-OVERRIDE: {r['user_override']}]" if r["user_override"] is not None else ""
+        out.append(f"- {r['slot']}: {r['primary']} -> {r['fallback'] or '-'} @{r['effort'] or '-'}{ov}")
+    out.append("\n## reviewers")
+    out.append("- " + ", ".join(f"{k}={v}" for k, v in sorted(snap["reviewers"].items())) if snap["reviewers"] else "- (none)")
+    out.append(f"\n## user overrides ({len(snap['user_overrides'])}) — never change without explicit user approval")
+    out.extend(f"- {o['key']} (routing.toml:{o['line']}): {o['reason'] or '(no reason)'}" for o in snap["user_overrides"])
+    out.append(f"\n## expiring within {EXPIRY_HORIZON_DAYS}d ({len(snap['expiring_7d'])})")
+    out.extend(f"- {e['kind']} {e['id']} [{e['status']}] {'EXPIRED' if e['expired'] else 'expires'} {e['expires_at']}" for e in snap["expiring_7d"])
+    out.append("\n## channels")
+    out.extend("- " + " ".join(f"{k}={v}" for k, v in c.items()) for c in snap["channels"])
+    out.append(f"\n## inbox ({len(snap['inbox'])} unprocessed)")
+    out.extend(f"- {n['file']}: {n['title']}" for n in snap["inbox"])
+    if snap["budget_overflows"]:
+        out.append(f"\n!! budget overflow: {', '.join(snap['budget_overflows'])}")
+    return "\n".join(out) + "\n"
+
+
+def stage_proposal(topic="routing", state_dir=None, now_dt=None):
+    """Copy current proposal-managed TOML files into proposals/staged-<date>-<topic>/ for editing."""
+    sdir = state_dir or get_state_dir()
+    now_dt = now_dt or utc_now()
+    slug = re.sub(r"[^a-z0-9-]+", "-", str(topic or "routing").lower()).strip("-") or "routing"
+    dest = os.path.join(sdir, "proposals", f"staged-{now_dt.strftime('%Y-%m-%d')}-{slug}")
+    if os.path.exists(dest):
+        raise ValueError(f"Staging dir already exists: {dest} (edit it, apply it, or delete it first)")
+    files = _state_file_list(sdir)
+    for rel in files:
+        src = os.path.join(sdir, rel)
+        with open(src, "r", encoding="utf-8") as f:
+            atomic_write_text(os.path.join(dest, rel), f.read())
+    os.makedirs(dest, exist_ok=True)
+    return {"staged_dir": dest, "files": files}
+
+
+def _run_compile(rdir, sdir, check_only, allow_same_family=False):
+    script = os.path.join(rdir, "scripts", "compile.sh")
+    cmd = ["bash", script, "--state-dir", sdir]
+    if check_only:
+        cmd.append("--check")
+    if allow_same_family:
+        cmd.append("--allow-same-family")
+    env = dict(os.environ)
+    env.pop("BASH_ENV", None)
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def apply_proposal(
+    staged_dir,
+    dry_run=False,
+    lift_overrides=None,
+    proposal_md="",
+    allow_same_family=False,
+    state_dir=None,
+    runtime_dir=None,
+    now_dt=None,
+):
+    """Validate and atomically apply a staged proposal.
+
+    Steps: diff staged vs live -> dry-run compile against a merged temp state -> USER-OVERRIDE guard
+    -> (unless dry_run) timestamped backups -> write -> real compile -> automatic rollback on failure.
+    """
+    import difflib
+    import shutil
+
+    sdir = state_dir or get_state_dir()
+    rdir = runtime_dir or get_runtime_dir()
+    now_dt = now_dt or utc_now()
+    staged_dir = os.path.abspath(os.path.expanduser(staged_dir))
+    lift = {str(x).strip() for x in (lift_overrides or []) if str(x).strip()}
+    lift |= {f"roles:{x.upper()}" for x in list(lift) if ":" not in x}  # bare slot name, e.g. BUILDER
+    res = {"staged_dir": staged_dir, "dry_run": bool(dry_run), "status": "", "changed": [], "errors": []}
+
+    if not os.path.isdir(staged_dir):
+        res.update(status="ERROR", errors=[f"Staged dir not found: {staged_dir}"])
+        return res
+
+    staged_files = _state_file_list(staged_dir)
+    extra = sorted(
+        os.path.relpath(p, staged_dir)
+        for p in glob.glob(os.path.join(staged_dir, "**", "*"), recursive=True)
+        if os.path.isfile(p) and os.path.relpath(p, staged_dir) not in staged_files
+    )
+    if extra:
+        res["errors"].append(f"Unsupported files in staged dir (only {', '.join(PROPOSAL_STATE_FILES)} and quirks/*.toml): {extra}")
+
+    diffs = []
+    for rel in staged_files:
+        with open(os.path.join(staged_dir, rel), "r", encoding="utf-8") as f:
+            new_txt = f.read()
+        live_p = os.path.join(sdir, rel)
+        old_txt = ""
+        if os.path.isfile(live_p):
+            with open(live_p, "r", encoding="utf-8") as f:
+                old_txt = f.read()
+        if new_txt == old_txt:
+            continue
+        try:
+            load_toml_file(os.path.join(staged_dir, rel))
+        except Exception as exc:  # noqa: BLE001 - surface any parser failure verbatim
+            res["errors"].append(f"{rel}: TOML parse error: {exc}")
+        res["changed"].append(rel)
+        diffs.append("".join(difflib.unified_diff(
+            old_txt.splitlines(True), new_txt.splitlines(True), fromfile=f"live/{rel}", tofile=f"staged/{rel}", n=1
+        )))
+    res["diff"] = "\n".join(diffs)
+
+    # USER-OVERRIDE guard: every existing override block must survive byte-for-byte in values + marker.
+    def _read(p):
+        if not os.path.isfile(p):
+            return ""
+        with open(p, "r", encoding="utf-8") as f:
+            return f.read()
+
+    live_rt = _read(os.path.join(sdir, "routing.toml"))
+    staged_rt_path = os.path.join(staged_dir, "routing.toml")
+    staged_rt = _read(staged_rt_path) if os.path.isfile(staged_rt_path) else live_rt
+    live_ov, staged_ov = parse_user_overrides(live_rt), parse_user_overrides(staged_rt)
+    live_doc = load_toml_file(os.path.join(sdir, "routing.toml")) if live_rt else {}
+    staged_doc = load_toml_file(staged_rt_path) if os.path.isfile(staged_rt_path) else live_doc
+    violations = []
+    for key in sorted(live_ov):
+        if key in lift:
+            continue
+        if key not in staged_ov:
+            violations.append(f"{key}: USER-OVERRIDE marker removed")
+        elif _override_block_values(live_doc, key) != _override_block_values(staged_doc, key):
+            violations.append(f"{key}: values of a USER-OVERRIDE block changed")
+    res["override_violations"] = violations
+    res["overrides_added"] = sorted(set(staged_ov) - set(live_ov))
+    res["overrides_lifted"] = sorted(k for k in live_ov if k in lift)
+    if violations:
+        res["errors"].append("USER-OVERRIDE guard failed (pass --lift-override <SLOT|table> only with explicit user approval)")
+
+    if not res["changed"] and not res["errors"]:
+        res["status"] = "NOOP"
+        return res
+
+    # Dry-run compile against live state overlaid with staged files.
+    tmp_state = tempfile.mkdtemp(prefix="t3d-proposal-")
+    try:
+        for rel in _state_file_list(sdir):
+            os.makedirs(os.path.dirname(os.path.join(tmp_state, rel)), exist_ok=True)
+            shutil.copy2(os.path.join(sdir, rel), os.path.join(tmp_state, rel))
+        for rel in staged_files:
+            os.makedirs(os.path.dirname(os.path.join(tmp_state, rel)), exist_ok=True)
+            shutil.copy2(os.path.join(staged_dir, rel), os.path.join(tmp_state, rel))
+        rc, out = _run_compile(rdir, tmp_state, check_only=True, allow_same_family=allow_same_family)
+    finally:
+        shutil.rmtree(tmp_state, ignore_errors=True)
+    res["compile_check"] = out
+    if rc != 0:
+        res["errors"].append("compile.sh --check failed on the staged state")
+
+    if res["errors"]:
+        res["status"] = "REJECTED"
+        return res
+    if dry_run:
+        res["status"] = "DRY_RUN_OK"
+        return res
+
+    ts = now_dt.strftime("%Y%m%d-%H%M%S")
+    bdir = os.path.join(sdir, "backups")
+    os.makedirs(bdir, exist_ok=True)
+    backups, created = {}, []
+    for rel in res["changed"]:
+        live_p = os.path.join(sdir, rel)
+        if os.path.isfile(live_p):
+            bpath = os.path.join(bdir, f"{rel.replace('/', '__')}.bak.{ts}")
+            shutil.copy2(live_p, bpath)
+            backups[rel] = bpath
+        else:
+            created.append(rel)
+    res["backups"] = sorted(backups.values())
+
+    def _rollback():
+        for rel, bpath in backups.items():
+            shutil.copy2(bpath, os.path.join(sdir, rel))
+        for rel in created:
+            p = os.path.join(sdir, rel)
+            if os.path.isfile(p):
+                os.unlink(p)
+
+    try:
+        for rel in res["changed"]:
+            with open(os.path.join(staged_dir, rel), "r", encoding="utf-8") as f:
+                atomic_write_text(os.path.join(sdir, rel), f.read())
+        rc, out = _run_compile(rdir, sdir, check_only=False, allow_same_family=allow_same_family)
+    except Exception as exc:  # noqa: BLE001 - any failure must roll back
+        rc, out = 1, f"apply aborted: {exc}"
+    res["compile"] = out
+    if rc != 0:
+        _rollback()
+        res["status"] = "ROLLED_BACK"
+        res["errors"].append("compile.sh failed after write; live state restored from backups")
+        return res
+
+    res["status"] = "APPLIED"
+    if proposal_md:
+        pm = os.path.abspath(os.path.expanduser(proposal_md))
+        summary = [
+            "", f"## Applied {now_dt.strftime('%Y-%m-%d %H:%MZ')}",
+            f"- Files: {', '.join(res['changed'])}",
+            f"- Backups: {', '.join(os.path.basename(b) for b in res['backups']) or '(new files only)'}",
+            f"- Overrides added: {', '.join(res['overrides_added']) or '-'}; lifted: {', '.join(res['overrides_lifted']) or '-'}",
+            f"- compile.sh: {out.splitlines()[-1] if out else 'OK'}",
+        ]
+        with open(pm, "a", encoding="utf-8") as f:
+            f.write("\n".join(summary) + "\n")
+        res["proposal_md"] = pm
+    shutil.rmtree(staged_dir, ignore_errors=True)
+    return res

@@ -46,6 +46,9 @@
 ~/.local/bin/t3-dispatch snooze <实例或实例:模型> 5h "原因"      # 挂起限流账号（到点自动恢复）
 ~/.local/bin/t3-dispatch sub <实例ID> minimal                   # 设置订阅档位
 ~/.local/bin/t3-dispatch doctor                                # 运行环境与 MCP 体检
+~/.local/bin/t3-dispatch audit-snapshot                        # 精简查看路由状态、USER-OVERRIDE 与即将过期的规则
+~/.local/bin/t3-dispatch stage <主题>                           # 把配置复制到 proposals/staged-*/ 供修改
+~/.local/bin/t3-dispatch apply-proposal <目录> [--dry-run]      # 校验、备份、应用，失败自动回滚
 ```
 
 > 个人配置保存在 `~/.config/t3-dispatch/`，升级代码重跑 `./scripts/install.sh` 不会覆盖你的配置。

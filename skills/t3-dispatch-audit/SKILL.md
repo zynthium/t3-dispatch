@@ -1,11 +1,11 @@
 ---
 name: t3-dispatch-audit
-description: On-demand & weekly model capability research, first-time local-model bootstrap, comprehensive routing recommendations, conflict analysis against personal cost/quota overrides, and 2-Phase HITL config updates for t3-dispatch. Use when initializing routing for a user's local T3 models, evaluating a newly released model, overhauling role assignments/reviewers, or running weekly routing audits. NOT for routine coding delegation; never load inside a delegated worker thread.
+description: Routing audit for t3-dispatch. Bootstrap config for local models, evaluate a new model, overhaul roles/reviewers, or run the weekly audit, with a confirm-then-apply flow. Not for routine delegation; never inside a delegated worker.
 ---
 
 # T3 Dispatch Audit & Model Evolution Skill (2-Phase HITL)
 
-> **Hard Boundaries**: Never load inside a delegated subagent. Never touch `~/.t3/userdata/settings.json`. Never modify `~/.config/t3-dispatch/*.toml` or `role-policy.json` in Phase 1 before receiving explicit user confirmation. Never mutate the source repo's `references/model-baseline.md` unless the user explicitly asks to update the shared open-source baseline.
+> **Hard Boundaries**: Never load inside a delegated subagent. Never touch `~/.t3/userdata/settings.json`. In Phase 1, write only under `~/.config/t3-dispatch/proposals/` (digest, proposal, `staged-*` copies); never modify live `~/.config/t3-dispatch/*.toml` or `role-policy.json` before explicit user confirmation. Never mutate the source repo's `references/model-baseline.md` unless the user explicitly asks to update the shared open-source baseline.
 
 ## Trigger Modes (Auto-Detect)
 - **Mode 0 — First-Time Bootstrap / Local Inventory Alignment** (e.g. `"用 t3-dispatch-audit 按我本机可用模型初始化路由配置"`): Inspect the user's real enabled models from T3 `settings.json` & `orchestrator_capabilities`, reuse matching objective profiles from `references/model-baseline.md` as dated starting hints, research any uncataloged local models, ask whether the user prefers performance-first vs. cost-conserving routing, and generate a tailored `~/.config/t3-dispatch/` proposal (using `--allow-same-family` if the user only has one model family).
@@ -18,18 +18,16 @@ description: On-demand & weekly model capability research, first-time local-mode
 ## Phase 1: Telemetry, External Research, Conflict Analysis & Recommendation (Read-Only)
 
 ### 1. Inspect Local Baseline & Real Availability
-- Run `~/.local/share/t3-dispatch/scripts/collect-diff.sh --weekly --out ~/.config/t3-dispatch/proposals/$(date +%F)-weekly-digest.md` (for Mode 0/A/B when a quick check suffices, still read it for 7-day win-rate & catalog context).
-- Read current mutable state in `~/.config/t3-dispatch/`:
-  - `routing.toml`, `channels.toml`, `quirks.toml`, `model-prompts.toml`
-  - `quota-state.json` and `role-policy.json` (if present)
-  - Unprocessed notes in `inbox/*.md` (ignore `README.md` and `processed/`)
-- Call `orchestrator_capabilities` once (if available in session) and check `~/.local/bin/t3-dispatch models` to inspect the user's real enabled providers and models.
+- Run `~/.local/bin/t3-dispatch audit-snapshot` first. It prints a compact view of models (tier, O/W, efforts, 7d win-rate, brief budget), role slots, reviewers, every `# [USER-OVERRIDE]` block, entries expiring within 7 days, channels, unprocessed `inbox/` titles, and `research_window` (days since the last audit). **Do not read the raw `~/.config/t3-dispatch/*.toml` files**; open one only to inspect a specific block you intend to change.
+- For Mode C (or when 7-day win-rate detail matters), also run `~/.local/share/t3-dispatch/scripts/collect-diff.sh --weekly --out ~/.config/t3-dispatch/proposals/$(date +%F)-weekly-digest.md` and read the digest.
+- Call `orchestrator_capabilities` once (if available in session) to inspect the user's real enabled providers and models.
 - Optionally consult this skill's `references/model-baseline.md` as a dated empirical reference for any matching models in the user's inventory (never treat it as mandatory or up-to-date without live verification).
 
 ### 2. Noise-Filtered External Capability Research
+- **Delegate the web survey (do not browse in the main thread)**: call `dispatch_plan(caller_model, mode="read_only", role="SCANNER", domain="model-research", goal=<brief>)` and pass `delegate_task_args` to `delegate_task`. The brief names the target models, the `research_window` days, the sources and mode focus below, and the 3-Gate filter, and demands **only** a JSON array (max 15 items, gate failures dropped): `{model, claim, condition, mechanism, channel_isolated, source_url, date, verified}`. Read just that JSON, then open the sources of the 1–3 claims that would actually change routing to confirm them yourself. Finish with `dispatch_verify(task_id)`. If delegation is blocked or unavailable, research in-thread but cap it at ~8 sources.
 - **Target / Baseline Survey**:
   - Check public catalog metadata (e.g. `https://openrouter.ai/api/v1/models`) for pricing, context window, and release slugs.
-  - Search official release notes + the last 14 days of **Artificial Analysis Coding/Agent**, **Terminal-Bench**, **FrontierCode**, and **HN/Reddit** engineering threads:
+  - Search official release notes + the last `research_window` days (from `audit-snapshot`, max 14) of **Artificial Analysis Coding/Agent**, **Terminal-Bench**, **FrontierCode**, and **HN/Reddit** engineering threads:
     - **Mode 0**: Research any local models not covered by `references/model-baseline.md` and verify whether baseline notes for matched models are still current.
     - **Mode A**: Focus deeply on the target model's coding accuracy, agentic tool-use stability, TTFT/latency, context-window sweet spot & decay, pricing, and direct head-to-head comparisons against the incumbent slot model(s).
     - **Mode C**: Run all Section 5 targeted queries from the weekly digest **plus** a baseline 14-day scan across **the model families actually enabled in the user's `routing.toml` / `orchestrator_capabilities`** (plus notable new coding-model competitors—never limit scans to a hardcoded vendor subset).
@@ -48,8 +46,10 @@ Route validated recommendations to **0-token levers first**:
 3. **Lever 3 (`quirks.toml` `lever="gate"`)**: Deterministic banned diff regexes for `verify-diff.sh`.
 4. **Lever 4 (`quirks.toml` `lever="brief"` / `model-prompts.toml`)**: In-flight trajectory habits only (`<=25w`, `status="trial"`, `ttl_days=14`, strict budget `<=4` rules and `<=120` words/model across both edit & review).
 
-### 4. Write Proposal, Deliver Comprehensive Recommendation & Pause
-- Save the full research notes, conflict analysis, and proposed TOML diffs to:
+### 4. Stage & Validate the Diff, Write Proposal, Deliver Recommendation & Pause
+- Run `~/.local/bin/t3-dispatch stage <topic>`; it copies the live TOML files into `~/.config/t3-dispatch/proposals/staged-<date>-<topic>/`. Make the proposed TOML edits **only in those staged copies** (targeted edits, never full rewrites).
+- Run `~/.local/bin/t3-dispatch apply-proposal <staged_dir> --dry-run`. It runs `compile.sh --check` on the merged state and the `# [USER-OVERRIDE]` guard, and prints the diff. Fix the staged copies until it reports `DRY_RUN_OK`; if the only failure is the override guard, keep the change and list it as a conflict in section C.
+- Save the full research notes, conflict analysis, and the dry-run diff to:
   `~/.config/t3-dispatch/proposals/$(date +%F)-<topic>-proposal.md`
 - Pin the thread via `t3_thread_organize` if available (especially in Mode C).
 - **Reply concisely in chat and STOP waiting for user confirmation** with 4 clear sections:
@@ -67,13 +67,13 @@ Route validated recommendations to **0-token levers first**:
 
 ## Phase 2: Apply, Validate (`compile.sh`) & Archive (After User Confirms)
 
-1. **On `skip` / `暂不改动`**: Leave all config files untouched, unpin thread if pinned, and confirm skipped.
+1. **On `skip` / `暂不改动`**: Leave all config files untouched, delete the `staged-*` dir, unpin thread if pinned, and confirm skipped.
 2. **On approval**:
-   - Back up every `~/.config/t3-dispatch/*.toml` file being modified into `~/.config/t3-dispatch/backups/<file>.bak.<YYYYMMDD-HHMMSS>`.
+   - Adjust the staged copies to the user's reply first (user-stated private costs and preferences beat public benchmarks).
    - **Strict Write-Destination Split (Objective Findings vs. Personal Overrides)**:
-     - **Objective model capability findings** (context caps, domain strengths, objective effort bans, verified model quirks) → write ONLY to `~/.config/t3-dispatch/routing.toml` (`[[models]]`) and `~/.config/t3-dispatch/quirks.toml` (with factual `evidence`), archiving full notes in `~/.config/t3-dispatch/proposals/`. **Never edit the repo's `references/model-baseline.md`** unless the user explicitly asks to update the shared baseline.
-     - **User personal costs & preferences** → write relay/channel pricing to `channels.toml`, subscription tiers via `~/.local/bin/t3-dispatch sub ...` (`quota-state.json`), orchestrator/worker eligibility via `~/.local/bin/t3-dispatch role ...` (`role-policy.json`), and personalized instructions to `model-prompts.toml`.
-     - **`# [USER-OVERRIDE]` protection**: Tag any cost/preference-driven `[[roles]]` override in `routing.toml` with `# [USER-OVERRIDE: <reason>]`. Never silently overwrite or remove an existing `# [USER-OVERRIDE]` block unless the user explicitly instructs to lift or change it.
-   - **Mandatory Deterministic Gate**: Run `~/.local/share/t3-dispatch/scripts/compile.sh` to validate schemas, cross-family reviewer rules, banned efforts, and `<=4` rules / `<=120w` budgets, and regenerate thin `SKILL.md`. Fix any validation failure before reporting done.
+     - **Objective model capability findings** (context caps, domain strengths, objective effort bans, verified model quirks) → `routing.toml` (`[[models]]`) and `quirks.toml` (with factual `evidence`), archiving full notes in `~/.config/t3-dispatch/proposals/`. **Never edit the repo's `references/model-baseline.md`** unless the user explicitly asks to update the shared baseline.
+     - **User personal costs & preferences** → relay/channel pricing in `channels.toml`, subscription tiers via `~/.local/bin/t3-dispatch sub ...` (`quota-state.json`), orchestrator/worker eligibility via `~/.local/bin/t3-dispatch role ...` (`role-policy.json`), and personalized instructions in `model-prompts.toml`.
+     - **`# [USER-OVERRIDE]` protection**: Tag any cost/preference-driven `[[roles]]` override in `routing.toml` with `# [USER-OVERRIDE: <reason>]`. `apply-proposal` rejects any change to an existing override block; pass `--lift-override <SLOT>` only when the user explicitly said to lift or change that override.
+   - **Transactional apply**: run `~/.local/bin/t3-dispatch apply-proposal <staged_dir> --proposal <proposal.md>`. It backs up each changed file to `backups/<file>.bak.<YYYYMMDD-HHMMSS>`, writes, runs `compile.sh` (schemas, cross-family reviewers, banned efforts, `<=4` rules / `<=120w` budgets) and **rolls back automatically** if compile fails (`ROLLED_BACK`, exit 3). Never hand-edit live TOML files as a workaround.
    - If Mode C (weekly), move digested `~/.config/t3-dispatch/inbox/*.md` notes into `inbox/processed/` and run `~/.local/share/t3-dispatch/scripts/collect-diff.sh --ack-snapshot`.
-   - Append the applied change summary to the proposal file, unpin/archive if Mode C, and report a concise Diff summary (modified files + key changes + `compile.sh` PASS output).
+   - Unpin/archive if Mode C, and report a concise Diff summary (status line, changed files, key changes, backups).

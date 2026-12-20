@@ -214,8 +214,15 @@ plan_data = json.loads(plan_r["result"]["content"][0]["text"])
 assert plan_data["delegation_blocked"] is False, plan_data
 task_id = plan_data["task_id"]
 assert plan_data["selected"]["key"] == "claudex:deepseek-v4.1"
-assert "CUSTOM_DEEPSEEK_AUTH_GUARDRAIL_MARKER" in plan_data["delegate_task_args"]["prompt"]
-assert plan_data["delegate_task_args"]["isolation"] == "worktree"
+dta = plan_data["delegate_task_args"]
+# Must match the T3 Code delegate_task schema verbatim (no `prompt`, no `target.provider`).
+T3_DELEGATE_KEYS = {"task", "title", "role", "mode", "clientRequestId", "target", "isolation"}
+T3_TARGET_KEYS = {"providerInstanceId", "model", "options"}
+assert set(dta) <= T3_DELEGATE_KEYS and "task" in dta, sorted(dta)
+assert set(dta["target"]) <= T3_TARGET_KEYS, sorted(dta["target"])
+assert dta["role"] == "implementation" and dta["mode"] == "async" and dta["clientRequestId"] == task_id, dta
+assert "CUSTOM_DEEPSEEK_AUTH_GUARDRAIL_MARKER" in dta["task"]
+assert dta["isolation"] == "worktree"
 
 # 5. Simulate subagent cheating with @ts-ignore -> verify dispatch_verify blocks via locked ticket!
 open(f"{repo2}/src/auth/session.ts", "w").write("// @ts-ignore\nexport function validSession(id: string): boolean { return id.trim().length > 6; }\n")
@@ -238,7 +245,16 @@ ver_ok = rpc_ndjson(8, "tools/call", {
 ok_data = json.loads(ver_ok["result"]["content"][0]["text"])
 assert ok_data["passed"] is True and ok_data["needs_alt_review"] is True, ok_data
 assert ok_data["alt_reviewer"]["family"] != "deepseek", ok_data["alt_reviewer"]
-assert "Stage-1 Deterministic Gate Certificate" in ok_data["alt_review_delegate_task_args"]["prompt"]
+rev_args = ok_data["alt_review_delegate_task_args"]
+assert set(rev_args) <= T3_DELEGATE_KEYS and set(rev_args["target"]) <= T3_TARGET_KEYS, rev_args
+assert rev_args["role"] == "review", rev_args
+# Token economy: reviewer gets a pointer to the on-disk bundle, not the diff echoed through the orchestrator.
+bpath = ok_data["review_bundle_path"]
+assert bpath.startswith(os.path.realpath(repo2) + "/.git/t3-dispatch/") or bpath.startswith(repo2 + "/.git/t3-dispatch/"), bpath
+assert bpath in rev_args["task"] and len(rev_args["task"]) < 1000, rev_args["task"]
+assert "Stage-1 Deterministic Gate Certificate" in open(bpath).read()
+assert ok_data["review_bundle_bytes"] > len(rev_args["task"]), ok_data["review_bundle_bytes"]
+assert plan_data["capabilities_stale"] is True, plan_data.get("capabilities_stale")
 
 proc.stdin.close()
 proc.wait(timeout=5)
@@ -601,5 +617,300 @@ SETTINGS_FINAL_SHA="$(sha256sum "$H1/.t3/userdata/settings.json" | awk '{print $
 pass "Weak-orchestrator hard stop, anti-uphill write guardrail, T2->T3 read-only RCA exception & worker exclusion verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
+# ---------------------------------------------------------------------------
+# Suite 7: Locked diff baseline (pre-existing dirty files, committed worker edits) & per-driver effort options
+# ---------------------------------------------------------------------------
+banner "Suite 7: Locked diff baseline & per-driver effort option mapping"
+REPO7="$TMP_ROOT/repo7"
+mkdir -p "$REPO7/src"
+git -C "$REPO7" init -q
+git -C "$REPO7" config user.email "t3@example.com"
+git -C "$REPO7" config user.name "T3"
+echo "export const a = 1;" > "$REPO7/src/a.ts"
+echo "export const b = 1;" > "$REPO7/src/b.ts"
+git -C "$REPO7" add . && git -C "$REPO7" commit -q -m init
+
+python3 - "$H1" "$REPO7" <<'PYEOF'
+import json, os, subprocess, sys
+
+h1, repo = sys.argv[1], sys.argv[2]
+env = dict(os.environ)
+env["HOME"] = h1
+env["T3_DISPATCH_HOME"] = f"{h1}/.local/share/t3-dispatch"
+env["T3_DISPATCH_STATE_DIR"] = f"{h1}/.config/t3-dispatch"
+env["T3_SETTINGS_PATH"] = f"{h1}/.t3/userdata/settings.json"
+env.pop("BASH_ENV", None)
+mcp_bin = f"{h1}/.local/bin/t3-dispatch-mcp"
+
+def mcp_calls(calls):
+    p = subprocess.Popen([mcp_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    outs = []
+    for idx, (tname, targs) in enumerate(calls, start=1):
+        p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": tname, "arguments": targs}}) + "\n").encode("utf-8"))
+        p.stdin.flush()
+        resp = json.loads(p.stdout.readline().decode("utf-8"))
+        outs.append(json.loads(resp["result"]["content"][0]["text"]))
+    p.stdin.close()
+    p.wait(timeout=5)
+    return outs
+
+def git(*a):
+    subprocess.check_call(["git", "-C", repo, *a], stdout=subprocess.DEVNULL)
+
+def w(rel, txt):
+    with open(os.path.join(repo, rel), "w") as f:
+        f.write(txt)
+
+# Orchestrator has unrelated WIP (one modified tracked file with a @ts-ignore, one untracked note) before dispatch.
+w("src/b.ts", "// @ts-ignore\nexport const b = 2;\n")
+w("NOTES.md", "orchestrator scratch\n")
+
+# Real T3 orchestrator_capabilities shape: per-driver effort option ids.
+caps = {"providers": [
+    {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True, "constraints": [],
+     "models": [{"id": "gemini-4-carbon", "options": [{"id": "thought_level", "values": ["low", "medium", "high"]}]},
+                {"id": "gemini-4-neon", "options": [{"id": "thought_level", "values": ["low", "medium", "high", "xhigh"]}]}]},
+    {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True, "constraints": [],
+     "models": [{"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh"]}]},
+                {"id": "gpt-6.1-sol", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh"]}]}]},
+]}
+
+plan_edit, plan_rca = mcp_calls([
+    ("dispatch_plan", {
+        "caller_model": "codex:gpt-6.3-astra", "goal": "Bump constant a", "mode": "edit",
+        "preferred_model": "antigravity:gemini-4-neon", "anchors": ["src/a.ts"],
+        "allow_globs": ["src/a.ts"], "repo_path": repo, "sync_capabilities": caps,
+    }),
+    ("dispatch_plan", {
+        "caller_model": "antigravity:gemini-4-carbon", "goal": "Explain constant a", "mode": "read_only",
+        "preferred_model": "codex:gpt-6.1-sol", "repo_path": repo,
+    }),
+])
+assert plan_edit["delegation_blocked"] is False, plan_edit
+assert plan_edit["capabilities_stale"] is False, "fresh sync_capabilities must clear the stale flag"
+assert plan_edit["baseline"]["pre_dirty_files"] == 2 and plan_edit["baseline"]["base_sha"], plan_edit["baseline"]
+tgt = plan_edit["delegate_task_args"]["target"]
+assert tgt["providerInstanceId"] == "antigravity" and list(tgt.get("options", {})) == ["thought_level"], tgt
+assert plan_rca["delegation_blocked"] is False, plan_rca
+rca_args = plan_rca["delegate_task_args"]
+assert rca_args["role"] == "research" and list(rca_args["target"].get("options", {})) == ["reasoningEffort"], rca_args
+tid = plan_edit["task_id"]
+
+# Worker edits src/a.ts and COMMITS it (worktree-style); pre-existing WIP must not be blamed on the worker.
+w("src/a.ts", "export const a = 2;\n")
+git("add", "src/a.ts")
+git("commit", "-q", "-m", "worker")
+ok, = mcp_calls([("dispatch_verify", {"task_id": tid, "repo_path": repo})])
+assert ok["passed"] is True, ok
+assert ok["ignored_preexisting_files"] == 2, ok
+assert ok["base_ref_used"] == plan_edit["baseline"]["base_sha"], ok
+
+# Worker touching a pre-existing dirty file is no longer ignored -> scope + banned-pattern gates fire.
+w("src/b.ts", "// @ts-ignore\nexport const b = 3;\n")
+bad, = mcp_calls([("dispatch_verify", {"task_id": tid, "repo_path": repo})])
+assert bad["passed"] is False and bad["ignored_preexisting_files"] == 1, bad
+
+# inline_bundle=true (reviewer on another machine) inlines the full bundle instead of a path.
+w("src/b.ts", "export const b = 1;\n")
+plan_wide, = mcp_calls([("dispatch_plan", {
+    "caller_model": "codex:gpt-6.3-astra", "goal": "Add four helpers", "mode": "edit",
+    "preferred_model": "antigravity:gemini-4-neon", "allow_globs": ["src/**"], "repo_path": repo,
+})])
+for i in range(4):
+    w(f"src/h{i}.ts", f"export const h{i} = {i};\n")
+inl, = mcp_calls([("dispatch_verify", {"task_id": plan_wide["task_id"], "repo_path": repo, "inline_bundle": True})])
+assert inl["passed"] is True and inl["needs_alt_review"] is True, inl
+assert "Stage-1 Deterministic Gate Certificate" in inl["alt_review_delegate_task_args"]["task"], inl
+PYEOF
+pass "Locked base commit, pre-existing dirty-file exclusion, committed-edit detection & per-driver effort options verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
+# ---------------------------------------------------------------------------
+# Suite 8: audit-snapshot, stage & transactional apply-proposal (USER-OVERRIDE guard + auto-rollback)
+# ---------------------------------------------------------------------------
+banner "Suite 8: audit-snapshot, stage & apply-proposal (USER-OVERRIDE guard, compile gate, auto-rollback)"
+S8="$TMP_ROOT/state8"
+mkdir -p "$S8/inbox" "$S8/proposals"
+for f in routing channels quirks model-prompts; do
+  cp "$REPO_ROOT/skills/t3-dispatch/templates/$f.example.toml" "$S8/$f.toml"
+done
+sed -i 's/^slot = "BUILDER"/# [USER-OVERRIDE: cheaper sol for daily builds]\nslot = "BUILDER"/' "$S8/routing.toml"
+echo "[URGENT] Relay promo ends Friday" > "$S8/inbox/2026-12-19-relay.md"
+
+python3 - "$H1" "$S8" <<'PYEOF'
+import json, os, subprocess, sys
+
+h1, s8 = sys.argv[1], sys.argv[2]
+env = dict(os.environ)
+env["HOME"] = h1
+env["T3_DISPATCH_HOME"] = f"{h1}/.local/share/t3-dispatch"
+env["T3_DISPATCH_STATE_DIR"] = s8
+env["T3_SETTINGS_PATH"] = f"{h1}/.t3/userdata/settings.json"
+env.pop("BASH_ENV", None)
+cli = f"{h1}/.local/bin/t3-dispatch"
+
+def run(*args):
+    p = subprocess.run([cli, *args], env=env, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+def read(rel):
+    with open(os.path.join(s8, rel)) as f:
+        return f.read()
+
+# 1. Snapshot: compact, surfaces USER-OVERRIDE + urgent inbox, much smaller than raw TOML.
+rc, snap_txt = run("audit-snapshot")
+assert rc == 0, snap_txt
+assert "[USER-OVERRIDE: cheaper sol for daily builds]" in snap_txt and "[URGENT] Relay promo" in snap_txt, snap_txt
+raw_bytes = sum(len(read(f)) for f in ("routing.toml", "channels.toml", "quirks.toml", "model-prompts.toml"))
+assert len(snap_txt) * 3 < raw_bytes, (len(snap_txt), raw_bytes)
+rc, snap_json = run("audit-snapshot", "--json")
+snap = json.loads(snap_json)
+assert [o["key"] for o in snap["user_overrides"]] == ["roles:BUILDER"], snap["user_overrides"]
+
+# 2. Stage + edit an overridden slot -> dry-run REJECTED by the guard (exit 2), live state untouched.
+rc, out = run("stage", "weekly")
+assert rc == 0, out
+staged = next(l.split("editing: ", 1)[1].strip() for l in out.splitlines() if "editing: " in l)
+routing_before = read("routing.toml")
+sr = os.path.join(staged, "routing.toml")
+txt = open(sr).read()
+b_start = txt.index('slot = "BUILDER"')
+b_end = txt.index("[[roles]]", b_start)
+block = txt[b_start:b_end].replace('fallback = "gpt-6.1-sol"', 'fallback = "claude-sonnet-4-5"')
+open(sr, "w").write(txt[:b_start] + block + txt[b_end:])
+rc, out = run("apply-proposal", staged, "--dry-run")
+assert rc == 2 and "roles:BUILDER: values of a USER-OVERRIDE block changed" in out, out
+assert read("routing.toml") == routing_before
+
+# 3. Break compile in staging -> REJECTED by compile --check even with the override lifted.
+sq = os.path.join(staged, "routing.toml")
+staged_ok = open(sq).read()
+open(sq, "w").write(staged_ok.replace('primary = "gemini-4-neon"', 'primary = "nope-model"', 1))
+rc, out = run("apply-proposal", staged, "--dry-run", "--lift-override", "BUILDER")
+assert rc == 2 and "undefined primary model 'nope-model'" in out, out
+open(sq, "w").write(staged_ok)
+
+# 4. Simulated post-write compile failure -> automatic rollback restores the live file byte-for-byte.
+sys.path.insert(0, f"{h1}/.local/share/t3-dispatch/lib")
+os.environ.update({k: env[k] for k in ("T3_DISPATCH_HOME", "T3_DISPATCH_STATE_DIR", "T3_SETTINGS_PATH")})
+import t3_dispatch_core as core
+real_compile = core._run_compile
+core._run_compile = lambda rdir, sdir, check_only, allow_same_family=False: (
+    real_compile(rdir, sdir, check_only, allow_same_family) if check_only else (2, "COMPILE FAILED (simulated)")
+)
+rb = core.apply_proposal(staged, lift_overrides=["BUILDER"], state_dir=s8)
+assert rb["status"] == "ROLLED_BACK" and read("routing.toml") == routing_before, rb
+assert os.path.isdir(staged), "staged dir must survive a rollback"
+core._run_compile = real_compile
+
+# 5. Approved apply with explicit lift -> APPLIED, backup written, proposal summary appended, staging cleaned.
+prop = os.path.join(s8, "proposals", "2026-12-20-weekly-proposal.md")
+open(prop, "w").write("# weekly proposal\n")
+rc, out = run("apply-proposal", staged, "--lift-override", "BUILDER", "--proposal", prop)
+assert rc == 0 and "APPLIED" in out, out
+assert 'fallback = "claude-sonnet-4-5"' in read("routing.toml")
+assert any(n.startswith("routing.toml.bak.") for n in os.listdir(os.path.join(s8, "backups")))
+assert "## Applied" in open(prop).read() and "lifted: roles:BUILDER" in open(prop).read()
+assert not os.path.exists(staged)
+PYEOF
+pass "audit-snapshot (compact, override-aware), stage, USER-OVERRIDE guard, compile gate & auto-rollback verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
+# ---------------------------------------------------------------------------
+# Suite 9: Retry chain escalation (SCANNER -> BUILDER -> DEEP_RCA -> resume -> ask_user) & review verdicts
+# ---------------------------------------------------------------------------
+banner "Suite 9: Deterministic escalation_plan chain & Stage-2 review verdict ledger"
+REPO9="$TMP_ROOT/repo9"
+mkdir -p "$REPO9/src"
+git -C "$REPO9" init -q
+git -C "$REPO9" config user.email "t3@example.com"
+git -C "$REPO9" config user.name "T3"
+echo "export const a = 1;" > "$REPO9/src/a.ts"
+git -C "$REPO9" add . && git -C "$REPO9" commit -q -m init
+
+python3 - "$H1" "$REPO9" <<'PYEOF'
+import json, os, subprocess, sys
+
+h1, repo = sys.argv[1], sys.argv[2]
+env = dict(os.environ)
+env["HOME"] = h1
+env["T3_DISPATCH_HOME"] = f"{h1}/.local/share/t3-dispatch"
+env["T3_DISPATCH_STATE_DIR"] = f"{h1}/.config/t3-dispatch"
+env["T3_SETTINGS_PATH"] = f"{h1}/.t3/userdata/settings.json"
+env.pop("BASH_ENV", None)
+mcp_bin = f"{h1}/.local/bin/t3-dispatch-mcp"
+
+def call(tname, targs):
+    p = subprocess.Popen([mcp_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tname, "arguments": targs}}) + "\n").encode())
+    p.stdin.flush()
+    resp = json.loads(p.stdout.readline().decode())
+    p.stdin.close()
+    p.wait(timeout=5)
+    return json.loads(resp["result"]["content"][0]["text"])
+
+def w(rel, txt):
+    with open(os.path.join(repo, rel), "w") as f:
+        f.write(txt)
+
+def ticket(tid):
+    with open(f"{h1}/.config/t3-dispatch/tickets/{tid}.json") as f:
+        return json.load(f)
+
+# Attempt 1 (SCANNER) touches an out-of-scope file -> replan_role to BUILDER.
+p1 = call("dispatch_plan", {"caller_model": "codex:gpt-6.3-astra", "goal": "Bump a", "mode": "edit", "role": "SCANNER",
+                            "allow_globs": ["src/a.ts"], "repo_path": repo})
+assert p1["attempt"] == 1, p1
+w("src/z.ts", "export const z = 1;\n")
+v1 = call("dispatch_verify", {"task_id": p1["task_id"], "repo_path": repo})
+e1 = v1["escalation_plan"]
+assert v1["passed"] is False and e1["action"] == "replan_role" and e1["next_plan_args"]["role"] == "BUILDER", v1
+assert e1["next_plan_args"]["retry_of"] == p1["task_id"] and "FAIL_SCOPE" in e1["next_plan_args"]["goal"], e1
+
+# Attempt 2 (BUILDER) fails the same way -> cancel_and_rca with a read-only DEEP_RCA plan.
+p2 = call("dispatch_plan", e1["next_plan_args"])
+assert p2["attempt"] == 2 and p2["role_slot"] == "BUILDER", p2
+w("src/z.ts", "export const z = 2;\n")
+v2 = call("dispatch_verify", {"task_id": p2["task_id"], "repo_path": repo})
+e2 = v2["escalation_plan"]
+assert e2["action"] == "cancel_and_rca", e2
+rca_args = e2["next_plan_args"]
+assert rca_args["mode"] == "read_only" and rca_args["role"] == "DEEP_RCA" and "allow_globs" not in rca_args, rca_args
+
+# Attempt 3 (RCA) passes read-only (the dirty z.ts is pre-existing for it) -> resume_plan_args for the edit.
+p3 = call("dispatch_plan", rca_args)
+assert p3["attempt"] == 3 and not p3["delegation_blocked"], p3
+v3 = call("dispatch_verify", {"task_id": p3["task_id"], "repo_path": repo})
+assert v3["passed"] is True, v3
+resume = v3["resume_plan_args"]
+assert resume["mode"] == "edit" and resume["role"] == "BUILDER" and resume["retry_of"] == p3["task_id"], resume
+assert resume["allow_globs"] == ["src/a.ts"], resume
+
+# Attempt 4 deprioritizes models that already failed in the chain; one more failure -> ask_user.
+p4 = call("dispatch_plan", resume)
+failed = ticket(p4["task_id"])["failed_models"]
+assert p4["attempt"] == 4 and len(failed) >= 1 and p4["selected"]["key"] not in failed, (p4["selected"], failed)
+w("src/y.ts", "export const y = 1;\n")
+v4 = call("dispatch_verify", {"task_id": p4["task_id"], "repo_path": repo})
+assert v4["escalation_plan"]["action"] == "ask_user" and "next_plan_args" not in v4["escalation_plan"], v4
+assert ticket(p4["task_id"])["root_task_id"] == p1["task_id"]
+
+# Stage-2 verdict: separate ledger, reject -> escalation_plan, surfaces in catalog + weekly digest, no win-rate skew.
+before = call("dispatch_customize", {"action": "list_models"})
+key4 = p4["selected"]["key"]
+runs_before = next(m for m in before["models"] if m["key"] == key4)["runs_7d"]
+rv = call("dispatch_verify", {"task_id": p4["task_id"], "review_verdict": "reject", "review_notes": "src/a.ts:1 off-by-one"})
+assert rv["review_recorded"] is True and rv["escalation_plan"]["action"] == "ask_user", rv
+after = call("dispatch_customize", {"action": "list_models"})
+t7 = next(m for m in after["models"] if m["key"] == key4)
+assert t7["review_rejects_7d"] == 1 and t7["runs_7d"] == runs_before, t7
+with open(f"{h1}/.config/t3-dispatch/telemetry/reviews.jsonl") as f:
+    assert json.loads(f.readlines()[-1])["verdict"] == "reject"
+digest = subprocess.run([f"{h1}/.local/bin/t3-dispatch", "weekly"], env=env, capture_output=True, text=True).stdout
+assert "Stage-2 cross-family review verdicts" in digest, digest[-800:]
+PYEOF
+pass "escalation_plan chain (replan_role -> cancel_and_rca -> resume -> ask_user), failed-model avoidance & review verdict ledger verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
 echo ""
-echo "ALL $PASS_SUITES/6 COMPREHENSIVE V3.2 E2E SUITES PASSED."
+echo "ALL $PASS_SUITES/9 COMPREHENSIVE V3.2 E2E SUITES PASSED."

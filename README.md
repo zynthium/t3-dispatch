@@ -46,6 +46,9 @@ Requires only system `bash`, `git`, and Python 3.8+ (zero `pip` / `npm` dependen
 ~/.local/bin/t3-dispatch snooze <instance_or_model> 5h "reason"  # Park rate-limited quota (auto-recovers)
 ~/.local/bin/t3-dispatch sub <instance_id> minimal               # Set subscription tier
 ~/.local/bin/t3-dispatch doctor                                  # Check installation & MCP handshake
+~/.local/bin/t3-dispatch audit-snapshot                          # Compact routing state, USER-OVERRIDEs & expiring rules
+~/.local/bin/t3-dispatch stage <topic>                           # Copy config into proposals/staged-*/ for editing
+~/.local/bin/t3-dispatch apply-proposal <dir> [--dry-run]        # Validate, back up, apply, auto-rollback on failure
 ```
 
 > Personal configs live in `~/.config/t3-dispatch/` and are preserved across upgrades when re-running `./scripts/install.sh`.

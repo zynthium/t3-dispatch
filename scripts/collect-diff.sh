@@ -892,6 +892,25 @@ else:
     else:
         out.append("- No edit-mode runs recorded in this window.")
 
+    # Stage-2 cross-family reviewer verdicts (separate ledger; never counted in Stage-1 win-rates)
+    rev_counts = defaultdict(lambda: [0, 0])
+    rev_path = os.path.join(os.path.dirname(os.path.abspath(LEDGER_PATH)), "reviews.jsonl")
+    if os.path.isfile(rev_path):
+        with open(rev_path, "r", encoding="utf-8") as rf:
+            for raw_line in rf:
+                try:
+                    rv = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    continue
+                rv_dt = parse_iso_utc(rv.get("ts", ""))
+                if rv_dt is None or not (WINDOW_START <= rv_dt <= NOW + datetime.timedelta(minutes=5)):
+                    continue
+                rev_counts[str(rv.get("model") or "unknown")][0 if rv.get("verdict") == "approve" else 1] += 1
+    if rev_counts:
+        out.append("\n**Stage-2 cross-family review verdicts (author model: approve / reject):** " + ", ".join(
+            f"`{m}` {a}/{r}" for m, (a, r) in sorted(rev_counts.items())
+        ))
+
     # Section 3: Quirk TTL Promotion/Expiration & 120-Word Budget Check
     out.append("\n## 3. Quirk Lifecycle (Trial -> Active -> Expire) & Guardrail Budget")
     model_fail_counts = defaultdict(int)

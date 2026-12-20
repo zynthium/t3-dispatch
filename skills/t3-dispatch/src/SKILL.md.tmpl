@@ -1,22 +1,19 @@
 ---
 name: t3-dispatch
-description: T3 Code top-level orchestrator ONLY (drives `dispatch_plan`, `delegate_task`, `dispatch_verify`, Quota Snooze rerouting, and role/prompt customization). Never load inside a delegated worker thread.
+description: Use before any delegate_task or subagent fan-out in T3 Code (delegate, parallelize, hand off to another model, cross-review). Routes model and effort, locks scope, verifies the diff. Top-level orchestrator only; never inside a delegated worker.
 ---
 
 # T3 Dispatch Thin Trigger Skill (`{{COMPILED_AT}}`)
 
-All model routing, orchestrator/worker role guardrails, `~/.t3/userdata/settings.json` custom-model discovery, Quota Snooze, personalized prompts, and Stage-1 verification run inside **`t3-dispatch-mcp`**—**do NOT read `~/.config/t3-dispatch/*` files in chat**.
+Routing, role guardrails, custom-model discovery, Quota Snooze, personalized prompts and Stage-1 verification run inside **`t3-dispatch-mcp`**. **Do NOT read `~/.config/t3-dispatch/*` in chat.**
 
-1. **Direct-vs-Delegate & Weak-Orchestrator Stop**: Cold-scanning in a fresh child thread costs ~75K–125K uncached tokens. Finish localized 2–3 turn edits directly; delegate multi-file TDD, parallel scans, `>250K` mapping, deep RCA, and cross-family verification.
-2. **Caller-gated `dispatch_plan` before `delegate_task`**:
-   - Pass `orchestrator_capabilities` once in `sync_capabilities` on the first delegation in a thread.
-   - Call `dispatch_plan(caller_model, goal, mode, domain, anchors, allow_globs, verify_cmds, parallel)` passing your exact active model ID in `caller_model`.
-   - If `delegation_blocked: true` (lightweight/unchecked orchestrator or forbidden uphill write-dispatch), **do NOT call `delegate_task`**—finish small edits directly in-thread or suggest switching the top-level T3 chat to `recommended_orchestrators`. Otherwise pass `delegate_task_args` straight to `delegate_task`.
-   - Never bypass T3 via external CLI subagents (e.g. `codex exec`, `claude -p`); keep parallel fan-out pure async `delegate_task` (don't mix native foreground subagents in the same turn) and don't change model/effort mid-thread.
-3. **Deterministic gate & Quota Snooze decoupling**:
-   - On subscription/quota limit stops, call `dispatch_verify(task_id, quota_exhausted=true, reset_in="5h")` to snooze with 0% win-rate penalty and dispatch `rerouted_plan.delegate_task_args`.
-   - Otherwise call `dispatch_verify(task_id, repo_path)` (CLI fallback: `"{{VERIFY_SCRIPT_PATH}}"`). Reject on `passed: false`; run `alt_review_delegate_task_args` when `needs_alt_review: true`, and prune parallel worktrees post-merge.
-   - **Failure escalation**: if a `SCANNER` worker misses once, re-plan to `BUILDER`/`MAPPER`; after 2 stalls on the same root cause, `task_cancel` and escalate to a higher-tier worker or `role="DEEP_RCA"`.
-4. **Live role matrix, Quota Snooze & prompts**:
-   - Use `dispatch_customize` (`list_models | set_role_policy | set_global_policy | snooze_quota | clear_snooze | set_subscription | set_prompt | set_channel | weekly_digest`) or `t3-dispatch ui`. Never mutate `~/.t3/userdata/settings.json`.
-   - For "save for weekly review" pricing/community notes, write concise takeaways to `~/.config/t3-dispatch/inbox/YYYY-MM-DD-<topic>.md` (`[URGENT]` on line 1 if urgent).
+1. **Direct vs delegate**: a fresh child thread costs ~75K–125K uncached tokens. Finish localized 2–3 turn edits yourself; delegate multi-file TDD, parallel scans, `>250K` mapping, deep RCA and cross-family verification.
+2. **`dispatch_plan` before every `delegate_task`**:
+   - Call `dispatch_plan(caller_model, goal, mode, domain, anchors, allow_globs, verify_cmds, parallel, repo_path)` with your exact active model ID and the absolute repo root. If it returns `capabilities_stale: true`, re-run it once with `orchestrator_capabilities` output in `sync_capabilities`.
+   - On `delegation_blocked: true` (weak orchestrator or uphill write), **do NOT call `delegate_task`**: do small edits in-thread or suggest switching the top-level chat to `recommended_orchestrators`. Otherwise pass `delegate_task_args` to `delegate_task` unchanged.
+   - Planned tasks always use async `delegate_task`, never external CLIs (`codex exec`, `claude -p`); native subagents only for unplanned read-only lookups. Don't change model/effort mid-thread.
+3. **Verify, review, escalate**:
+   - Quota/usage-limit stop: `dispatch_verify(task_id, quota_exhausted=true, reset_in="5h")` (0% win-rate penalty), then dispatch `rerouted_plan.delegate_task_args`.
+   - Otherwise `dispatch_verify(task_id, repo_path)` (CLI fallback: `"{{VERIFY_SCRIPT_PATH}}"`). On `passed: false` follow `escalation_plan`: pass `next_plan_args` to `dispatch_plan`; `ask_user` means stop. After an RCA, use `resume_plan_args`.
+   - On `needs_alt_review: true`, run `alt_review_delegate_task_args`, then record `dispatch_verify(task_id, review_verdict="approve"|"reject", review_notes)`; a reject also returns `escalation_plan`. Prune parallel worktrees post-merge.
+4. **Customization**: `dispatch_customize` (`list_models | set_role_policy | set_global_policy | snooze_quota | clear_snooze | set_subscription | set_prompt | set_channel | weekly_digest`) or `t3-dispatch ui`. Never mutate `~/.t3/userdata/settings.json`. Save pricing/community notes for the weekly audit to `~/.config/t3-dispatch/inbox/YYYY-MM-DD-<topic>.md` (`[URGENT]` on line 1 if urgent).

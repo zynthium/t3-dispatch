@@ -16,6 +16,7 @@ SCRIPT_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 TARGET_REPO=""
 BASE_REF="HEAD"
+IGNORE_PATHS_FILE=""
 READ_ONLY=0
 ALLOW_EMPTY=0
 PROTECT_CONFIGS=1
@@ -56,6 +57,8 @@ Usage: verify-diff.sh [options]
 Scope & Mode Options:
   -C, --repo <dir>             Target Git repository or T3 worktree path (default: current directory)
   --base <git-ref>             Git diff baseline (default: HEAD)
+  --ignore-paths-file <file>   Newline-separated repo-relative paths excluded from every gate
+                               (pre-existing dirty files the worker did not touch)
   --read-only                  Assert zero modified or untracked files (for RCA / Review tasks)
   --allow <glob[,glob...]>     Allowlisted file globs (repeatable; supports * and **)
   --deny <glob[,glob...]>      Forbidden file globs (repeatable; overrides --allow)
@@ -120,6 +123,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -C|--repo) TARGET_REPO="${2:?Missing value for --repo}"; shift 2 ;;
     --base) BASE_REF="${2:?Missing value for --base}"; shift 2 ;;
+    --ignore-paths-file) IGNORE_PATHS_FILE="${2:?Missing value for --ignore-paths-file}"; shift 2 ;;
     --read-only) READ_ONLY=1; shift ;;
     --allow) split_csv_into_array "${2:?Missing value for --allow}" "allow"; shift 2 ;;
     --deny) split_csv_into_array "${2:?Missing value for --deny}" "deny"; shift 2 ;;
@@ -187,6 +191,19 @@ if ! git rev-parse --verify "${BASE_REF}^{commit}" >/dev/null 2>&1; then
 fi
 
 HEAD_SHA="$(git rev-parse --short=10 "${BASE_REF}^{commit}")"
+
+# Literal exclude pathspecs for pre-existing dirty files (appended to every git diff / ls-files call).
+EXCLUDE_SPECS=()
+if [[ -n "$IGNORE_PATHS_FILE" ]]; then
+  if [[ ! -f "$IGNORE_PATHS_FILE" ]]; then
+    echo "ERROR: --ignore-paths-file not found: $IGNORE_PATHS_FILE" >&2
+    exit 1
+  fi
+  while IFS= read -r ign_path || [[ -n "$ign_path" ]]; do
+    [[ -z "$ign_path" ]] && continue
+    EXCLUDE_SPECS+=(":(exclude,literal)$ign_path")
+  done < "$IGNORE_PATHS_FILE"
+fi
 REPO_NAME="$(basename "$REPO_ROOT")"
 START_EPOCH="$(date +%s)"
 TS_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
@@ -407,14 +424,14 @@ TRACKED_TOUCHED="$TMP_WORK/tracked_files.txt"
 UNTRACKED_TOUCHED="$TMP_WORK/untracked_files.txt"
 ALL_TOUCHED="$TMP_WORK/all_files.txt"
 
-git diff --name-only "$BASE_REF" -- > "$TRACKED_TOUCHED"
-git ls-files --others --exclude-standard > "$UNTRACKED_TOUCHED"
+git diff --name-only "$BASE_REF" -- ${EXCLUDE_SPECS[@]+"${EXCLUDE_SPECS[@]}"} > "$TRACKED_TOUCHED"
+git ls-files --others --exclude-standard -- ${EXCLUDE_SPECS[@]+"${EXCLUDE_SPECS[@]}"} > "$UNTRACKED_TOUCHED"
 cat "$TRACKED_TOUCHED" "$UNTRACKED_TOUCHED" | awk 'NF > 0 && !seen[$0]++' > "$ALL_TOUCHED"
 
 FILES_CHANGED="$(wc -l < "$ALL_TOUCHED" | tr -d ' ')"
 
 read -r TRACKED_ADD TRACKED_DEL <<EOF
-$(git diff --numstat "$BASE_REF" -- | awk '
+$(git diff --numstat "$BASE_REF" -- ${EXCLUDE_SPECS[@]+"${EXCLUDE_SPECS[@]}"} | awk '
   BEGIN { a=0; d=0 }
   $1 ~ /^[0-9]+$/ { a += $1 }
   $2 ~ /^[0-9]+$/ { d += $2 }
@@ -476,7 +493,7 @@ if [[ "${#SCOPE_VIOLATIONS[@]}" -gt 0 ]]; then
 fi
 
 SCAN_DIFF="$TMP_WORK/scan_u0.diff"
-git diff --no-color --unified=0 "$BASE_REF" -- > "$SCAN_DIFF"
+git diff --no-color --unified=0 "$BASE_REF" -- ${EXCLUDE_SPECS[@]+"${EXCLUDE_SPECS[@]}"} > "$SCAN_DIFF"
 while IFS= read -r uf; do
   [[ -z "$uf" || ! -f "$uf" ]] && continue
   if grep -Iq . "$uf" 2>/dev/null; then
@@ -691,7 +708,7 @@ if [[ "$SHOULD_EMIT_BUNDLE" -eq 1 ]]; then
   BUNDLE_TMP="$TMP_WORK/review_bundle.md"
   FULL_DIFF_TMP="$TMP_WORK/full_u15.diff"
 
-  git diff --no-color --unified=15 "$BASE_REF" -- > "$FULL_DIFF_TMP"
+  git diff --no-color --unified=15 "$BASE_REF" -- ${EXCLUDE_SPECS[@]+"${EXCLUDE_SPECS[@]}"} > "$FULL_DIFF_TMP"
   while IFS= read -r uf; do
     [[ -z "$uf" || ! -f "$uf" ]] && continue
     if grep -Iq . "$uf" 2>/dev/null; then

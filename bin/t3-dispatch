@@ -173,6 +173,76 @@ PYEOF
   sync|compile)
     exec env -u BASH_ENV bash "$ROOT_DIR/scripts/compile.sh" "$@"
     ;;
+  audit-snapshot)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+snap = core.build_audit_snapshot()
+if "--json" in sys.argv[2:]:
+    print(json.dumps(snap, indent=1, ensure_ascii=False))
+else:
+    sys.stdout.write(core.format_audit_snapshot(snap))
+PYEOF
+    ;;
+  stage)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+args = [a for a in sys.argv[2:] if not a.startswith("-")]
+try:
+    res = core.stage_proposal(topic=args[0] if args else "routing")
+except ValueError as exc:
+    sys.stderr.write(f"ERROR: {exc}\n")
+    sys.exit(1)
+print(f"==> Staged {len(res['files'])} file(s) for editing: {res['staged_dir']}")
+for f in res["files"]:
+    print(f"    {f}")
+print("    Next: edit the staged copies, then `t3-dispatch apply-proposal <dir> --dry-run`.")
+PYEOF
+    ;;
+  apply-proposal)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import argparse, json, sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+ap = argparse.ArgumentParser(prog="t3-dispatch apply-proposal", description="Validate & transactionally apply a staged proposal (auto-rollback on failure)")
+ap.add_argument("staged_dir")
+ap.add_argument("--dry-run", action="store_true", help="Validate and show the diff without writing")
+ap.add_argument("--lift-override", action="append", default=[], metavar="SLOT|table", help="Allow changing a USER-OVERRIDE block (explicit user approval only)")
+ap.add_argument("--proposal", default="", help="Proposal markdown to append the applied summary to")
+ap.add_argument("--allow-same-family", action="store_true")
+ap.add_argument("--json", action="store_true")
+ns = ap.parse_args(sys.argv[2:])
+
+res = core.apply_proposal(
+    ns.staged_dir, dry_run=ns.dry_run, lift_overrides=ns.lift_override,
+    proposal_md=ns.proposal, allow_same_family=ns.allow_same_family,
+)
+if ns.json:
+    print(json.dumps(res, indent=1, ensure_ascii=False))
+else:
+    print(f"==> apply-proposal: {res['status']} (changed: {', '.join(res['changed']) or 'none'})")
+    if res.get("overrides_added") or res.get("overrides_lifted"):
+        print(f"    USER-OVERRIDE added={res.get('overrides_added')} lifted={res.get('overrides_lifted')}")
+    for e in res["errors"]:
+        print(f"  [FAIL] {e}")
+    for v in res.get("override_violations", []):
+        print(f"    - {v}")
+    for key in ("compile_check", "compile"):
+        if res.get(key) and (res["status"] != "APPLIED" or key == "compile"):
+            print(f"    {key}: {res[key].splitlines()[-1] if res['status'] in ('APPLIED', 'DRY_RUN_OK') else res[key]}")
+    if res.get("backups"):
+        print(f"    backups: {', '.join(res['backups'])}")
+    if ns.dry_run and res.get("diff"):
+        print(res["diff"])
+sys.exit({"APPLIED": 0, "DRY_RUN_OK": 0, "NOOP": 0, "REJECTED": 2, "ROLLED_BACK": 3}.get(res["status"], 1))
+PYEOF
+    ;;
   -h|--help|help|*)
     cat <<'EOF'
 Usage: t3-dispatch <command> [options]
@@ -193,6 +263,10 @@ Commands:
   weekly                                          Generate 7-day empirical win-rate, TTL & inbox digest
   verify [verify-diff flags]                      Run Stage-1 deterministic verification gate directly
   sync                                            Recompile thin trigger SKILL.md
+  audit-snapshot [--json]                         Compact routing state for audits (roles, USER-OVERRIDEs, expiring TTLs, inbox)
+  stage [topic]                                   Copy live TOML state into proposals/staged-<date>-<topic>/ for editing
+  apply-proposal <dir> [--dry-run] [--lift-override SLOT] [--proposal md]
+                                                  Validate (compile --check + USER-OVERRIDE guard), back up, apply, auto-rollback
 EOF
     ;;
 esac
