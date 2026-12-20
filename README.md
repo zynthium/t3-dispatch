@@ -6,6 +6,20 @@
 
 ## Install
 
+### One-prompt install (recommended)
+
+Paste one line into a new T3 Code chat:
+
+```text
+Follow https://raw.githubusercontent.com/zynthium/t3-dispatch/main/llms-install.md to install and set up t3-dispatch for me.
+Follow https://raw.githubusercontent.com/zynthium/t3-dispatch/main/llms-install.md to update t3-dispatch.
+Follow https://raw.githubusercontent.com/zynthium/t3-dispatch/main/llms-install.md to uninstall t3-dispatch.
+```
+
+> The agent handles the CLI, MCP registration, `doctor` and routing setup (or cleanup). Steps live in [llms-install.md](./llms-install.md).
+
+### Manual install
+
 Requires only system `bash`, `git`, and Python 3.8+ (zero `pip` / `npm` dependencies):
 
 ```bash
@@ -47,12 +61,14 @@ Requires only system `bash`, `git`, and Python 3.8+ (zero `pip` / `npm` dependen
 ~/.local/bin/t3-dispatch snooze <instance_or_model> 5h "reason"  # Park rate-limited quota (auto-recovers)
 ~/.local/bin/t3-dispatch sub <instance_id> minimal               # Set subscription tier
 ~/.local/bin/t3-dispatch doctor                                  # Check installation & MCP handshake
+~/.local/bin/t3-dispatch update [--check]                        # Pull & reinstall, keeping your provider choice
+~/.local/bin/t3-dispatch uninstall [--purge] [--dry-run]         # Remove runtime, links & skills (config kept unless --purge)
 ~/.local/bin/t3-dispatch audit-snapshot                          # Compact routing state, USER-OVERRIDEs & expiring rules
 ~/.local/bin/t3-dispatch stage <topic>                           # Copy config into proposals/staged-*/ for editing
 ~/.local/bin/t3-dispatch apply-proposal <dir> [--dry-run]        # Validate, back up, apply, auto-rollback on failure
 ```
 
-> Personal configs live in `~/.config/t3-dispatch/` and are preserved across upgrades when re-running `./scripts/install.sh`.
+> Personal configs live in `~/.config/t3-dispatch/` and survive upgrades and plain uninstalls; `uninstall --purge` removes them (after a tar.gz backup).
 
 ## License
 

@@ -1176,5 +1176,80 @@ PYEOF
 pass "user_directive precedence (uphill/caller/allowlist/snooze bypass, pinned retries, quota ask_user), batch plan, advisory staleness & ACP self-sync verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
+# ---------------------------------------------------------------------------
+# Suite 11: Lifecycle — update keeps provider choice, uninstall keeps config, --purge backs up & wipes
+# ---------------------------------------------------------------------------
+banner "Suite 11: Lifecycle (update keeps orchestrator selection, uninstall/--purge, foreign links untouched)"
+H11="$TMP_ROOT/home11"
+UP11="$TMP_ROOT/upstream11.git"
+SEED11="$TMP_ROOT/seed11"
+mkdir -p "$H11/.t3/userdata" "$SEED11"
+echo '{"providerInstances": {"antigravity": {"driver": "antigravity", "enabled": true}}}' > "$H11/.t3/userdata/settings.json"
+# Snapshot the current working tree (incl. uncommitted edits) into a fake upstream.
+tar -C "$REPO_ROOT" --exclude=.git --exclude=__pycache__ -cf - . | tar -C "$SEED11" -xf -
+G11=(git -c user.email=t3@example.com -c user.name=T3 -c init.defaultBranch=main)
+"${G11[@]}" -C "$SEED11" init -q
+"${G11[@]}" -C "$SEED11" add -A
+"${G11[@]}" -C "$SEED11" commit -q -m seed
+git clone -q --bare "$SEED11" "$UP11"
+git clone -q "$UP11" "$H11/.local/src/t3-dispatch"
+
+env11() {
+  env HOME="$H11" XDG_CONFIG_HOME="$H11/.config" XDG_DATA_HOME="$H11/.local/share" \
+    T3_DISPATCH_HOME="$H11/.local/share/t3-dispatch" T3_DISPATCH_STATE_DIR="$H11/.config/t3-dispatch" \
+    T3_DISPATCH_BIN_DIR="$H11/.local/bin" T3_SETTINGS_PATH="$H11/.t3/userdata/settings.json" "$@"
+}
+META11="$H11/.config/t3-dispatch/.install-meta.env"
+
+env11 "$H11/.local/src/t3-dispatch/scripts/install.sh" --orchestrator-providers gemini >/dev/null
+[[ -L "$H11/.gemini/config/skills/t3-dispatch" ]] || die "gemini skill link missing after install"
+[[ ! -e "$H11/.agents/skills/t3-dispatch" ]] || die "agents should be isolated (gemini-only install)"
+grep -q "^SOURCE_DIR=$H11/.local/src/t3-dispatch$" "$META11" || die "install meta missing SOURCE_DIR"
+c_before="$(sed -n 's/^SOURCE_COMMIT=//p' "$META11")"
+
+# Publish a new upstream commit, then update without re-specifying providers.
+echo "# bump" >> "$SEED11/README.md"
+"${G11[@]}" -C "$SEED11" commit -q -am bump
+git -C "$SEED11" push -q "$UP11" HEAD:main
+chk11="$(env11 "$H11/.local/bin/t3-dispatch" update --check)"
+echo "$chk11" | grep -q "behind_upstream=1" || die "update --check missed upstream commit: $chk11"
+upd11="$(env11 "$H11/.local/bin/t3-dispatch" update 2>&1)" || die "update failed: $upd11"
+c_after="$(sed -n 's/^SOURCE_COMMIT=//p' "$META11")"
+[[ -n "$c_after" && "$c_after" != "$c_before" ]] || die "SOURCE_COMMIT not advanced ($c_before -> $c_after)"
+grep -q "^ORCH_PROVIDERS_RAW=gemini$" "$META11" || die "update reset orchestrator selection: $(cat "$META11")"
+[[ ! -e "$H11/.agents/skills/t3-dispatch" ]] || die "update re-exposed skill to worker-only provider"
+[[ -L "$H11/.gemini/config/skills/t3-dispatch" ]] || die "gemini skill link lost after update"
+
+# A foreign symlink at a skill path must survive uninstall.
+mkdir -p "$H11/.agents/skills" "$TMP_ROOT/foreign11"
+ln -s "$TMP_ROOT/foreign11" "$H11/.agents/skills/t3-dispatch"
+dry11="$(env11 "$H11/.local/bin/t3-dispatch" uninstall --dry-run)"
+[[ -d "$H11/.local/share/t3-dispatch" ]] || die "--dry-run removed the runtime"
+echo "$dry11" | grep -q "\[dry-run\] rm -rf $H11/.local/share/t3-dispatch" || die "--dry-run plan incomplete: $dry11"
+if env11 "$H11/.local/bin/t3-dispatch" uninstall </dev/null >/dev/null 2>&1; then
+  die "non-interactive uninstall without --yes must refuse"
+fi
+env11 "$H11/.local/bin/t3-dispatch" uninstall --yes >/dev/null
+for p in .local/share/t3-dispatch .local/share/t3-dispatch-audit .local/bin/t3-dispatch .local/bin/t3-dispatch-mcp \
+         .gemini/config/skills/t3-dispatch .gemini/config/skills/t3-dispatch-audit; do
+  [[ ! -e "$H11/$p" && ! -L "$H11/$p" ]] || die "uninstall left $p behind"
+done
+[[ "$(readlink "$H11/.agents/skills/t3-dispatch")" == "$TMP_ROOT/foreign11" ]] || die "uninstall removed a foreign symlink"
+[[ -f "$H11/.config/t3-dispatch/routing.toml" ]] || die "plain uninstall must keep personal config"
+[[ -d "$H11/.local/src/t3-dispatch/.git" ]] || die "uninstall must not touch the source checkout"
+rm -f "$H11/.agents/skills/t3-dispatch"
+
+# Reinstall reuses the kept selection; --purge backs up then wipes state.
+env11 "$H11/.local/src/t3-dispatch/scripts/install.sh" >/dev/null
+[[ -L "$H11/.gemini/config/skills/t3-dispatch" && ! -e "$H11/.agents/skills/t3-dispatch" ]] \
+  || die "reinstall did not reuse kept orchestrator selection"
+env11 "$H11/.local/bin/t3-dispatch" uninstall --yes --purge >/dev/null
+[[ ! -e "$H11/.config/t3-dispatch" ]] || die "--purge left state dir"
+[[ ! -e "$H11/.local/share/t3-dispatch" && ! -e "$H11/.local/bin/t3-dispatch" ]] || die "--purge left runtime"
+ls "$H11"/t3-dispatch-state-*.tar.gz >/dev/null 2>&1 || die "--purge did not write a state backup"
+tar -tzf "$H11"/t3-dispatch-state-*.tar.gz | grep -q "t3-dispatch/routing.toml" || die "backup missing routing.toml"
+pass "update (ff pull, selection kept, --check), uninstall (dry-run, --yes guard, foreign links kept, config kept) & --purge backup verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
 echo ""
-echo "ALL $PASS_SUITES/10 COMPREHENSIVE V3.2 E2E SUITES PASSED."
+echo "ALL $PASS_SUITES/11 COMPREHENSIVE V3.2 E2E SUITES PASSED."

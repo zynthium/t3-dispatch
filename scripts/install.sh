@@ -22,13 +22,14 @@ LINK_MODE=0
 SYNC_ONLY=0
 DRY_RUN=0
 KEEP_LEGACY_SKILL=0
-ORCH_PROVIDERS_RAW="all"
+ORCH_PROVIDERS_RAW=""
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/install.sh [options]
   --orchestrator-providers <csv>  T3 providers used as top-level orchestrators: all | agents,gemini,claude
-                                  (default: all; worker-only providers omitted here get 100% physical skill isolation!)
+                                  (default: previous install's choice, else all; worker-only providers
+                                  omitted here get 100% physical skill isolation!)
   --sync                          Validate TOML configs & recompile thin SKILL.md only
   --link                          Symlink runtime dir to this repo (dev mode) instead of copying
   --keep-legacy-skill             Do not archive/remove legacy 'agent-dispatch' symlinks
@@ -74,6 +75,16 @@ parse_providers() {
   done
   IFS="$old_ifs"
 }
+
+# Re-runs (upgrades) keep the previous orchestrator selection unless overridden explicitly.
+META_FILE="$STATE_DIR/.install-meta.env"
+if [[ -z "$ORCH_PROVIDERS_RAW" ]]; then
+  if [[ -f "$META_FILE" ]]; then
+    ORCH_PROVIDERS_RAW="$(sed -n 's/^ORCH_PROVIDERS_RAW=//p' "$META_FILE" | tail -n 1)"
+    [[ -n "$ORCH_PROVIDERS_RAW" ]] && echo "==> Reusing previous --orchestrator-providers: $ORCH_PROVIDERS_RAW"
+  fi
+  ORCH_PROVIDERS_RAW="${ORCH_PROVIDERS_RAW:-all}"
+fi
 
 parse_providers "$ORCH_PROVIDERS_RAW"
 
@@ -204,7 +215,7 @@ run mkdir -p "$(dirname "$RUNTIME_DIR")"
 
 if [[ "$LINK_MODE" -eq 1 ]]; then
   run mkdir -p "$SRC_SKILL/scripts" "$SRC_SKILL/lib" "$SRC_SKILL/bin"
-  for s in compile.sh verify-diff.sh collect-diff.sh doctor.sh install.sh; do
+  for s in compile.sh verify-diff.sh collect-diff.sh doctor.sh install.sh uninstall.sh; do
     [[ -f "$SCRIPT_DIR/$s" ]] && run ln -sfn "$SCRIPT_DIR/$s" "$SRC_SKILL/scripts/$s"
   done
   for lf in t3_dispatch_core.py mcp_server.py web_ui.py ui_index.html; do
@@ -222,7 +233,7 @@ else
   fi
   run cp -R "$SRC_SKILL" "$RUNTIME_DIR"
   run mkdir -p "$RUNTIME_DIR/scripts" "$RUNTIME_DIR/lib" "$RUNTIME_DIR/bin"
-  for s in compile.sh verify-diff.sh collect-diff.sh doctor.sh install.sh; do
+  for s in compile.sh verify-diff.sh collect-diff.sh doctor.sh install.sh uninstall.sh; do
     if [[ -f "$SCRIPT_DIR/$s" ]]; then
       run cp "$SCRIPT_DIR/$s" "$RUNTIME_DIR/scripts/$s"
       run chmod +x "$RUNTIME_DIR/scripts/$s"
@@ -291,8 +302,9 @@ elif [[ "$ENABLE_CLAUDE" -eq 0 ]]; then
   remove_provider_exposure "claude-audit-skill" "$HOME/.claude/skills/t3-dispatch-audit"
 fi
 
+SOURCE_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 if [[ "$DRY_RUN" -eq 0 ]]; then
-  cat <<EOF > "$STATE_DIR/.install-meta.env"
+  cat <<EOF > "$META_FILE"
 ORCH_PROVIDERS_RAW=$ORCH_PROVIDERS_RAW
 ENABLE_AGENTS=$ENABLE_AGENTS
 ENABLE_GEMINI=$ENABLE_GEMINI
@@ -300,7 +312,11 @@ ENABLE_CLAUDE=$ENABLE_CLAUDE
 CLAUDE_EXPLICIT=$CLAUDE_EXPLICIT
 CLAUDE_LINKED=$CLAUDE_LINKED
 RUNTIME_DIR=$RUNTIME_DIR
+AUDIT_RUNTIME_DIR=$AUDIT_RUNTIME_DIR
 BIN_DIR=$BIN_DIR
+SOURCE_DIR=$REPO_ROOT
+SOURCE_COMMIT=$SOURCE_COMMIT
+LINK_MODE=$LINK_MODE
 INSTALLED_AT=$TS
 EOF
 fi
@@ -315,3 +331,4 @@ echo "  2. Launch the visual model-prompt & win-rate UI anytime:"
 echo "       $BIN_DIR/t3-dispatch ui"
 echo "  3. Run health & MCP handshake check:"
 echo "       $BIN_DIR/t3-dispatch doctor"
+echo "  4. Later: '$BIN_DIR/t3-dispatch update' to upgrade, '$BIN_DIR/t3-dispatch uninstall' to remove."

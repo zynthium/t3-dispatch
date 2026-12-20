@@ -23,6 +23,75 @@ case "$SUBCMD" in
   mcp)
     exec python3 "$ROOT_DIR/lib/mcp_server.py" "$@"
     ;;
+  uninstall)
+    exec bash "$ROOT_DIR/scripts/uninstall.sh" "$@"
+    ;;
+  update)
+    STATE_DIR="${T3_DISPATCH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/t3-dispatch}"
+    META_FILE="$STATE_DIR/.install-meta.env"
+    meta() { [[ -f "$META_FILE" ]] && sed -n "s/^$1=//p" "$META_FILE" | tail -n 1 || true; }
+    CHECK_ONLY=0
+    PASS_ARGS=()
+    for a in "$@"; do
+      case "$a" in
+        --check) CHECK_ONLY=1 ;;
+        -h|--help)
+          echo "Usage: t3-dispatch update [--check] [install.sh options, e.g. --orchestrator-providers gemini]"
+          echo "  Pulls the source checkout (fast-forward only), re-runs install.sh with the previous"
+          echo "  orchestrator selection, then runs doctor. --check only reports whether an update exists."
+          exit 0 ;;
+        *) PASS_ARGS+=("$a") ;;
+      esac
+    done
+    SRC="$(meta SOURCE_DIR)"
+    if [[ -z "$SRC" ]] && git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      SRC="$ROOT_DIR"
+    fi
+    if [[ -z "$SRC" && -x "$HOME/.local/src/t3-dispatch/scripts/install.sh" ]]; then
+      SRC="$HOME/.local/src/t3-dispatch"
+    fi
+    if [[ -z "$SRC" || ! -x "$SRC/scripts/install.sh" ]]; then
+      echo "ERROR: source checkout unknown or missing (${SRC:-none})." >&2
+      echo "  Re-clone: git clone https://github.com/zynthium/t3-dispatch ~/.local/src/t3-dispatch" >&2
+      echo "  then run: ~/.local/src/t3-dispatch/scripts/install.sh" >&2
+      exit 1
+    fi
+    LINK="$(meta LINK_MODE)"
+    OLD="$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    INSTALLED="$(meta SOURCE_COMMIT)"
+    if [[ "$LINK" == "1" ]]; then
+      echo "==> Dev (--link) install at $SRC: not pulling; refreshing links only."
+      [[ "$CHECK_ONLY" -eq 1 ]] && exit 0
+      PASS_ARGS=(--link "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}")
+    elif git -C "$SRC" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+      git -C "$SRC" fetch --quiet
+      BEHIND="$(git -C "$SRC" rev-list --count 'HEAD..@{u}')"
+      echo "==> Source $SRC: installed=${INSTALLED:-unknown} checkout=$OLD behind_upstream=$BEHIND"
+      if [[ "$CHECK_ONLY" -eq 1 ]]; then
+        if [[ "$BEHIND" -gt 0 ]]; then
+          git -C "$SRC" log --oneline 'HEAD..@{u}' | head -20
+        elif [[ -n "$INSTALLED" && "$INSTALLED" != "$OLD" ]]; then
+          echo "Checkout is newer than the installed runtime; run 't3-dispatch update' to install it."
+        else
+          echo "Up to date."
+        fi
+        exit 0
+      fi
+      if [[ "$BEHIND" -gt 0 ]]; then
+        git -C "$SRC" pull --ff-only --quiet
+      fi
+    else
+      echo "==> Source $SRC has no upstream branch; reinstalling the current checkout ($OLD)."
+      [[ "$CHECK_ONLY" -eq 1 ]] && exit 0
+    fi
+    NEW="$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    "$SRC/scripts/install.sh" "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}"
+    echo "==> Updated t3-dispatch: ${INSTALLED:-$OLD} -> $NEW"
+    echo "==> Running doctor"
+    UPD_BIN="$(meta BIN_DIR)"
+    "${UPD_BIN:-$HOME/.local/bin}/t3-dispatch" doctor || echo "(doctor reported issues; see above)"
+    echo "Start a new T3 chat to load the updated skills and MCP tools."
+    ;;
   models)
     exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
 import sys
@@ -260,6 +329,9 @@ Commands:
   sub <instance> <tier>                           Set T3 instance subscription tier (minimal | standard | premium | metered)
   mcp                                             Run t3-dispatch-mcp stdio server (for T3 Code Settings -> Tools)
   doctor [--repo <git-dir>]                       Run T3 workbench read-only health, MCP & orphan worktree check
+  update [--check] [install.sh options]           Pull source (ff-only), reinstall keeping previous provider choice, run doctor
+  uninstall [--purge] [--no-backup] [--dry-run] [-y]
+                                                  Remove runtime, links & skills (config kept unless --purge)
   pulse                                           Run 24h zero-noise channel price & degradation pulse
   weekly                                          Generate 7-day empirical win-rate, TTL & inbox digest
   verify [verify-diff flags]                      Run Stage-1 deterministic verification gate directly

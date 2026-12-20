@@ -6,6 +6,20 @@
 
 ## 安装
 
+### 一句话安装（推荐）
+
+在 T3 Code 新开对话，按需粘贴一句：
+
+```text
+按照 https://raw.githubusercontent.com/zynthium/t3-dispatch/main/llms-install.md 帮我安装并配置 t3-dispatch。
+按照 https://raw.githubusercontent.com/zynthium/t3-dispatch/main/llms-install.md 帮我更新 t3-dispatch。
+按照 https://raw.githubusercontent.com/zynthium/t3-dispatch/main/llms-install.md 帮我卸载 t3-dispatch。
+```
+
+> 智能体会处理 CLI、MCP 注册、`doctor` 检查与路由初始化（或清理）。具体步骤见 [llms-install.md](./llms-install.md)。
+
+### 手动安装
+
 仅依赖系统自带的 `bash`、`git` 与 Python 3.8+（零 `pip` / `npm` 依赖）：
 
 ```bash
@@ -47,12 +61,14 @@
 ~/.local/bin/t3-dispatch snooze <实例或实例:模型> 5h "原因"      # 挂起限流账号（到点自动恢复）
 ~/.local/bin/t3-dispatch sub <实例ID> minimal                   # 设置订阅档位
 ~/.local/bin/t3-dispatch doctor                                # 运行环境与 MCP 体检
+~/.local/bin/t3-dispatch update [--check]                      # 拉取更新并重装，沿用上次的主控选择
+~/.local/bin/t3-dispatch uninstall [--purge] [--dry-run]       # 卸载运行时、链接与 Skill（默认保留配置）
 ~/.local/bin/t3-dispatch audit-snapshot                        # 精简查看路由状态、USER-OVERRIDE 与即将过期的规则
 ~/.local/bin/t3-dispatch stage <主题>                           # 把配置复制到 proposals/staged-*/ 供修改
 ~/.local/bin/t3-dispatch apply-proposal <目录> [--dry-run]      # 校验、备份、应用，失败自动回滚
 ```
 
-> 个人配置保存在 `~/.config/t3-dispatch/`，升级代码重跑 `./scripts/install.sh` 不会覆盖你的配置。
+> 个人配置保存在 `~/.config/t3-dispatch/`，升级与普通卸载都会保留；`uninstall --purge` 会先打 tar.gz 备份再删除。
 
 ## 开源协议
 
