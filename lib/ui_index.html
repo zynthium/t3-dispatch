@@ -203,11 +203,7 @@
         <div class="filter-bar">
           <input type="text" id="q-search" placeholder="筛选实例、模型名或领域标签..." oninput="renderModels()" style="min-width: 220px;">
           <select id="q-prov" onchange="renderModels()">
-            <option value="">全部 T3 Provider</option>
-            <option value="antigravity">antigravity (Gemini)</option>
-            <option value="codex">codex (OpenAI)</option>
-            <option value="claude">claude (Anthropic)</option>
-            <option value="opencode">opencode</option>
+            <option value="">全部 T3 实例</option>
           </select>
           <select id="q-role" onchange="renderModels()">
             <option value="">全部准入角色</option>
@@ -222,7 +218,7 @@
         <table>
           <thead>
             <tr>
-              <th>T3 实例 : 模型</th>
+              <th>T3 实例 · 模型</th>
               <th>主控 / 子模型勾选与能力水位</th>
               <th>订阅水位 / 配额状态</th>
               <th>7 天一次胜率（已剔除限额）</th>
@@ -279,8 +275,8 @@
     <div class="modal">
       <h2>设置 T3 实例/模型配额挂起 (Quota Snooze)</h2>
       <div class="field">
-        <label><span>挂起作用域 (T3 实例 ID 或 实例:模型)</span></label>
-        <input type="text" id="sm-scope" class="mono" style="width:100%;" placeholder="如 codex、claudex 或 antigravity:gemini-4-carbon">
+        <label><span>挂起作用域 (T3 实例 ID 或 实例:模型)</span><span id="sm-scope-label" style="color:var(--ink);"></span></label>
+        <input type="text" id="sm-scope" class="mono" style="width:100%;" oninput="updateModalScopeLabels()" placeholder="如 codex、claudex 或 antigravity:gemini-4-carbon">
       </div>
       <div class="row2">
         <div class="field">
@@ -317,8 +313,8 @@
       <h2 id="pm-title">编辑模型个性化提示</h2>
       <div class="row2">
         <div class="field">
-          <label><span>匹配目标 (实例:模型 或 *:通配)</span></label>
-          <input type="text" id="pm-target" class="mono" style="width:100%;" placeholder="如 claudex:gpt-6.2-sol 或 *:gpt-6.2*">
+          <label><span>匹配目标 (实例:模型 或 *:通配)</span><span id="pm-target-label" style="color:var(--ink);"></span></label>
+          <input type="text" id="pm-target" class="mono" style="width:100%;" oninput="updateModalScopeLabels()" placeholder="如 claudex:gpt-6.2-sol 或 *:gpt-6.2*">
         </div>
         <div class="field">
           <label><span>生命周期状态</span></label>
@@ -428,6 +424,48 @@
       return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
     }
 
+    function instDisplayName(instId) {
+      if (!instId) return "";
+      if (STATE && Array.isArray(STATE.instances)) {
+        const found = STATE.instances.find(i => i.instance_id === instId);
+        if (found && found.display_name) return found.display_name;
+      }
+      if (STATE && Array.isArray(STATE.models)) {
+        const found = STATE.models.find(m => m.instance_id === instId);
+        if (found && found.instance_display_name) return found.instance_display_name;
+      }
+      return instId;
+    }
+
+    function formatScopeDisplay(scope) {
+      if (!scope) return "";
+      const s = String(scope);
+      const idx = s.indexOf(":");
+      if (idx > 0) {
+        const iid = s.slice(0, idx);
+        const rest = s.slice(idx + 1);
+        return `${instDisplayName(iid)}:${rest}`;
+      }
+      return instDisplayName(s);
+    }
+
+    function updateModalScopeLabels() {
+      const smEl = document.getElementById("sm-scope-label");
+      const smInput = document.getElementById("sm-scope");
+      if (smEl && smInput) {
+        const v = smInput.value.trim();
+        const d = formatScopeDisplay(v);
+        smEl.textContent = v && d !== v ? d : "";
+      }
+      const pmEl = document.getElementById("pm-target-label");
+      const pmInput = document.getElementById("pm-target");
+      if (pmEl && pmInput) {
+        const v = pmInput.value.trim();
+        const d = formatScopeDisplay(v);
+        pmEl.textContent = v && d !== v ? d : "";
+      }
+    }
+
     function fmtRem(min) {
       const m = Number(min || 0);
       if (m >= 1440) return `${(m / 1440).toFixed(1)}d`;
@@ -494,7 +532,7 @@
       document.getElementById("kpi-t3-status").textContent = t3s.exists ? (t3s.valid_json ? "弱模型默认禁派 · settings.json 只读" : "settings.json 解析告警") : "弱模型默认禁派已开启";
       document.getElementById("kpi-snoozes").textContent = activeSnoozes.length ? `${activeSnoozes.length} 项挂起中` : "全部就绪";
       document.getElementById("kpi-snoozes-note").textContent = activeSnoozes.length
-        ? activeSnoozes.map(s => `${s.scope} (${fmtRem(s.remaining_minutes)})`).slice(0, 2).join(" · ")
+        ? activeSnoozes.map(s => `${formatScopeDisplay(s.scope)} (${fmtRem(s.remaining_minutes)})`).slice(0, 2).join(" · ")
         : "额度耗尽可一键挂起 5h / 定时恢复";
       document.getElementById("kpi-prompts").textContent = `${STATE.raw_prompts.length} 条`;
       const healthyCh = STATE.channels.filter(c => c.effective_status === "healthy").length;
@@ -504,6 +542,16 @@
       document.getElementById("kpi-runs-note").textContent = quotaEvents > 0
         ? `另已无损剥离 ${quotaEvents} 次配额耗尽事件`
         : "来自 telemetry/outcomes.jsonl";
+
+      const provSel = document.getElementById("q-prov");
+      const prevProv = provSel.value;
+      const instOpts = (STATE.instances || []).map(inst =>
+        `<option value="${esc(inst.instance_id)}">${esc(inst.display_name || inst.instance_id)}</option>`
+      ).join("");
+      provSel.innerHTML = `<option value="">全部 T3 实例</option>${instOpts}`;
+      if (prevProv && (STATE.instances || []).some(inst => inst.instance_id === prevProv)) {
+        provSel.value = prevProv;
+      }
 
       renderInstances();
       renderModels();
@@ -525,7 +573,7 @@
         const tier = inst.subscription_tier || "standard";
         const statusLine = isSn
           ? `<div style="font-size:12px;color:var(--warn);"><strong>配额挂起中</strong> · 剩余 ${fmtRem(sn.remaining_minutes)}（至 <span class="mono">${esc(sn.reset_at)}</span>）</div>`
-          : `<div style="font-size:12px;color:var(--muted);">${esc(inst.t3_provider)} · ${inst.model_count} 个模型${inst.base_url ? ' · 自定义网关' : ''}</div>`;
+          : `<div style="font-size:12px;color:var(--muted);">${inst.model_count} 个模型${inst.base_url ? ' · 自定义网关' : ''}</div>`;
 
         const btns = isSn
           ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('${esc(inst.instance_id)}')">立即恢复</button>
@@ -535,7 +583,7 @@
 
         return `<div class="inst-box ${isSn ? 'snoozed' : ''}">
           <div class="inst-top">
-            <span class="mono" style="font-size:14px;"><strong>${esc(inst.instance_id)}</strong></span>
+            <span style="font-size:14px;"><strong>${esc(inst.display_name || inst.instance_id)}</strong></span>
             ${isSn ? '<span class="badge b-warn">SNOOZED</span>' : '<span class="badge b-ok">ACTIVE</span>'}
           </div>
           ${statusLine}
@@ -563,12 +611,12 @@
 
       const rows = STATE.models.filter(m => {
         if (!showHidden && m.hidden_in_t3 && !m.role_customized) return false;
-        if (prov && m.t3_provider !== prov) return false;
+        if (prov && m.instance_id !== prov) return false;
         if (roleFilter === "orch" && !m.can_orchestrate) return false;
         if (roleFilter === "worker" && !m.can_delegate) return false;
         if (roleFilter === "t1" && m.capability_tier !== 1) return false;
         if (q) {
-          const hay = `${m.key} ${m.family} ${m.capability_tier_label} ${m.subscription_tier || ""} ${m.personalization.preferred_domains.join(" ")} ${m.personalization.edit_rules.join(" ")}`.toLowerCase();
+          const hay = `${m.instance_display_name || ""} ${m.key} ${m.family} ${m.capability_tier_label} ${m.subscription_tier || ""} ${m.personalization.preferred_domains.join(" ")} ${m.personalization.edit_rules.join(" ")}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -626,8 +674,8 @@
 
         return `<tr class="${isSn ? 'row-snoozed' : ''}">
           <td>
-            <div class="mono"><strong>${esc(m.instance_id)}</strong>:${esc(m.model_id)}</div>
-            <div style="font-size:11.5px;color:var(--muted);">${esc(m.t3_provider)} · ${esc(m.family)} · ≤${m.max_input_k}K${m.role_customized ? ' · <span style="color:var(--accent)">已自定义角色</span>' : ''}</div>
+            <div><strong>${esc(m.instance_display_name || instDisplayName(m.instance_id))}</strong> <span class="mono" style="color:var(--muted);">·</span> <span class="mono">${esc(m.model_id)}</span></div>
+            <div style="font-size:11.5px;color:var(--muted);">${esc(m.family)} · ≤${m.max_input_k}K${m.role_customized ? ' · <span style="color:var(--accent)">已自定义角色</span>' : ''}</div>
           </td>
           <td>${roleControlsHtml}</td>
           <td><div>${quotaStateHtml}</div><div style="margin-top:3px;">${srcBadges} <span class="mono" style="font-size:11.5px;color:var(--muted);">档位:${esc(effStr)}</span></div></td>
@@ -653,7 +701,7 @@
         const syncMsg = (res.symlink_sync && res.symlink_sync.synced && res.symlink_sync.unlinked && res.symlink_sync.unlinked.length)
           ? `（已同步卸载纯执行器 Skill 软链: ${res.symlink_sync.unlinked.join(",")}）`
           : "";
-        toast(`已更新 ${targetKey} 角色准入${syncMsg}`);
+        toast(`已更新 ${formatScopeDisplay(targetKey)} 角色准入${syncMsg}`);
         await loadState();
       } catch (e) {
         toast("更新角色失败: " + e.message);
@@ -664,7 +712,7 @@
     async function changeModelTier(targetKey, tierNum) {
       try {
         await apiPost("/api/role-policy", { target: targetKey, capability_tier: tierNum });
-        toast(`已将 ${targetKey} 能力水位设为 T${tierNum}`);
+        toast(`已将 ${formatScopeDisplay(targetKey)} 能力水位设为 T${tierNum}`);
         await loadState();
       } catch (e) {
         toast("更新能力水位失败: " + e.message);
@@ -700,7 +748,7 @@
     function renderRules() {
       if (!STATE) return;
       const rows = STATE.raw_prompts.map(p => `<tr>
-        <td><div class="mono"><strong>${esc(p.target)}</strong></div><div style="font-size:11.5px;color:var(--muted);">id: ${esc(p.id)}</div></td>
+        <td><div><strong>${esc(formatScopeDisplay(p.target))}</strong></div><div style="font-size:11.5px;color:var(--muted);">id: ${esc(p.id)}</div></td>
         <td><span class="badge ${p.status === 'active' ? 'b-ok' : (p.status === 'trial' ? 'b-warn' : 'b-neutral')}">${esc(p.status)}</span><div style="font-size:11.5px;color:var(--muted);margin-top:3px;">TTL: ${esc(p.ttl_days || '-')}d</div></td>
         <td class="mono" style="max-width:260px;">${esc(p.edit_prompt || '—')}</td>
         <td class="mono" style="max-width:220px;">${esc(p.review_prompt || '—')}</td>
@@ -736,7 +784,7 @@
     async function changeSubscription(instanceId, tier) {
       try {
         await apiPost("/api/subscription", { instance_id: instanceId, subscription_tier: tier });
-        toast(`实例 ${instanceId} 订阅水位已设为 ${tier}`);
+        toast(`实例 ${instDisplayName(instanceId)} 订阅水位已设为 ${tier}`);
         await loadState();
       } catch (e) {
         toast("更新订阅水位失败: " + e.message);
@@ -750,7 +798,7 @@
           reset_in: resetIn || "5h",
           reason: `Quick ${resetIn || '5h'} quota snooze from Web UI`
         });
-        toast(`已挂起 ${scope} 至 ${res.snooze.reset_at}（零胜率扣罚）`);
+        toast(`已挂起 ${formatScopeDisplay(scope)} 至 ${res.snooze.reset_at}（零胜率扣罚）`);
         await loadState();
       } catch (e) {
         toast("配额挂起失败: " + e.message);
@@ -760,7 +808,7 @@
     async function unsnoozeScope(scope) {
       try {
         await apiPost("/api/quota-snooze", { scope, clear: true });
-        toast(scope === "all" ? "已恢复全部配额挂起实例/模型" : `已恢复 ${scope} 派单路由`);
+        toast(scope === "all" ? "已恢复全部配额挂起实例/模型" : `已恢复 ${formatScopeDisplay(scope)} 派单路由`);
         await loadState();
       } catch (e) {
         toast("恢复失败: " + e.message);
@@ -772,6 +820,7 @@
       document.getElementById("sm-reset-in").value = defaultResetIn || "5h";
       document.getElementById("sm-reset-at").value = "";
       document.getElementById("sm-reason").value = "Subscription quota window exhausted";
+      updateModalScopeLabels();
       document.getElementById("snooze-modal").classList.add("open");
     }
 
@@ -793,7 +842,7 @@
           reason
         });
         closeModal("snooze-modal");
-        toast(`已挂起 ${res.snooze.scope} 至 ${res.snooze.reset_at}`);
+        toast(`已挂起 ${formatScopeDisplay(res.snooze.scope)} 至 ${res.snooze.reset_at}`);
         await loadState();
       } catch (e) {
         toast("挂起参数错误: " + e.message);
@@ -832,6 +881,7 @@
       document.getElementById("pm-ban-eff").value = "";
       document.getElementById("pm-notes").value = "";
       updateWordMeters();
+      updateModalScopeLabels();
       document.getElementById("prompt-modal").classList.add("open");
     }
 
@@ -849,6 +899,7 @@
       document.getElementById("pm-ban-eff").value = (p.banned_efforts || []).join(", ");
       document.getElementById("pm-notes").value = p.notes || "";
       updateWordMeters();
+      updateModalScopeLabels();
       document.getElementById("prompt-modal").classList.add("open");
     }
 

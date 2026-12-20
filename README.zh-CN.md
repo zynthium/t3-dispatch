@@ -42,7 +42,7 @@
 ## 常用命令
 
 ```bash
-~/.local/bin/t3-dispatch ui                                    # 打开本地 Web 控制台
+~/.local/bin/t3-dispatch ui [start|status|stop]             # 打开/管理本地 Web 控制台
 ~/.local/bin/t3-dispatch models                                # 查看模型列表、权限、配额与胜率
 ~/.local/bin/t3-dispatch snooze <实例或实例:模型> 5h "原因"      # 挂起限流账号（到点自动恢复）
 ~/.local/bin/t3-dispatch sub <实例ID> minimal                   # 设置订阅档位

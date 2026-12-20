@@ -57,6 +57,7 @@ cat <<'EOF' > "$H1/.t3/userdata/settings.json"
     "codex": { "driver": "codex", "enabled": true },
     "claudex": {
       "driver": "claudeAgent",
+      "displayName": "Claude Relay",
       "enabled": true,
       "environment": [
         { "name": "ANTHROPIC_BASE_URL", "value": "https://relay.example.com/v1", "sensitive": false },
@@ -309,11 +310,17 @@ try:
     # 1. GET / HTML dashboard
     html = urllib.request.urlopen(f"{url}/", timeout=5).read().decode("utf-8")
     assert token in html and "允许做主控" in html and "允许做子模型" in html
+    assert "instDisplayName" in html and "formatScopeDisplay" in html
 
     # 2. GET /api/state
     st = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode("utf-8"))
     assert st["ok"] is True and st["data"]["telemetry_total_runs_7d"] == 2
     assert len(st["data"]["orchestrator_candidates"]) >= 3
+    inst_map = {i["instance_id"]: i for i in st["data"]["instances"]}
+    assert inst_map["claudex"]["display_name"] == "Claude Relay", inst_map["claudex"]
+    assert inst_map["codex"]["display_name"] == "codex", inst_map["codex"]
+    mod_map = {m["key"]: m for m in st["data"]["models"]}
+    assert mod_map["claudex:deepseek-v4.1"]["instance_display_name"] == "Claude Relay", mod_map["claudex:deepseek-v4.1"]
 
     # 3. Unauthenticated POST without X-T3-Token must return 403 Forbidden!
     req_no_csrf = urllib.request.Request(
@@ -383,6 +390,36 @@ try:
 finally:
     ui_proc.terminate()
     ui_proc.wait(timeout=5)
+
+# 7. Background lifecycle subcommands: start (idempotent), status (--json), stop (idempotent) & stale PID cleanup
+st0 = subprocess.run([cli_bin, "ui", "status", "--json"], env=env, capture_output=True, text=True)
+assert st0.returncode == 1 and json.loads(st0.stdout)["status"] == "stopped", (st0.returncode, st0.stdout, st0.stderr)
+
+pidfile = os.path.join(h1, ".config", "t3-dispatch", "cache", "ui-server.json")
+os.makedirs(os.path.dirname(pidfile), exist_ok=True)
+with open(pidfile, "w", encoding="utf-8") as f:
+    json.dump({"pid": 999999, "host": "127.0.0.1", "port": 7339, "url": "http://127.0.0.1:7339"}, f)
+st_stale = subprocess.run([cli_bin, "ui", "status", "--json"], env=env, capture_output=True, text=True)
+assert st_stale.returncode == 1 and json.loads(st_stale.stdout)["status"] == "stale", (st_stale.returncode, st_stale.stdout)
+
+start1 = subprocess.run([cli_bin, "ui", "start", "--port", "0", "--no-open"], env=env, capture_output=True, text=True)
+assert start1.returncode == 0 and "started (pid=" in start1.stdout, (start1.returncode, start1.stdout, start1.stderr)
+st1 = subprocess.run([cli_bin, "ui", "status", "--json"], env=env, capture_output=True, text=True)
+st1_data = json.loads(st1.stdout)
+assert st1.returncode == 0 and st1_data["status"] == "running" and st1_data["runs_7d"] == 2, st1_data
+
+start2 = subprocess.run([cli_bin, "ui", "start", "--port", "0", "--no-open"], env=env, capture_output=True, text=True)
+assert start2.returncode == 0 and "already running" in start2.stdout, (start2.returncode, start2.stdout)
+
+stop1 = subprocess.run([cli_bin, "ui", "stop"], env=env, capture_output=True, text=True)
+assert stop1.returncode == 0 and "Stopped t3-dispatch UI" in stop1.stdout, (stop1.returncode, stop1.stdout, stop1.stderr)
+assert not os.path.exists(pidfile), f"Expected pidfile removed after stop: {pidfile}"
+
+stop2 = subprocess.run([cli_bin, "ui", "stop"], env=env, capture_output=True, text=True)
+assert stop2.returncode == 0 and "not running" in stop2.stdout, (stop2.returncode, stop2.stdout)
+
+st2 = subprocess.run([cli_bin, "ui", "status", "--json"], env=env, capture_output=True, text=True)
+assert st2.returncode == 1 and json.loads(st2.stdout)["status"] == "stopped", (st2.returncode, st2.stdout)
 PYEOF
 
 SETTINGS_AFTER_SHA="$(sha256sum "$H1/.t3/userdata/settings.json" | awk '{print $1}')"

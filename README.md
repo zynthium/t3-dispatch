@@ -42,7 +42,7 @@ Requires only system `bash`, `git`, and Python 3.8+ (zero `pip` / `npm` dependen
 ## Common Commands
 
 ```bash
-~/.local/bin/t3-dispatch ui                                      # Open local Web UI
+~/.local/bin/t3-dispatch ui [start|status|stop]             # Open/manage local Web UI
 ~/.local/bin/t3-dispatch models                                  # List models, roles, quota & 7d win-rates
 ~/.local/bin/t3-dispatch snooze <instance_or_model> 5h "reason"  # Park rate-limited quota (auto-recovers)
 ~/.local/bin/t3-dispatch sub <instance_id> minimal               # Set subscription tier

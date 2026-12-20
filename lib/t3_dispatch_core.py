@@ -946,7 +946,7 @@ def inspect_t3_settings_readonly(settings_path=None):
                 "instance_id": pid,
                 "driver": str(pobj.get("driver") or pid),
                 "t3_provider": norm_p,
-                "display_name": str(pobj.get("displayName") or pid),
+                "display_name": str(pobj.get("displayName") or "").strip() or pid,
                 "enabled": bool(pobj.get("enabled", True)),
                 "base_url": "",
                 "custom_models": _extract_custom_models(pobj),
@@ -971,7 +971,7 @@ def inspect_t3_settings_readonly(settings_path=None):
                 "instance_id": inst_id,
                 "driver": raw_drv,
                 "t3_provider": norm_p,
-                "display_name": str(iobj.get("displayName") or inst_id),
+                "display_name": str(iobj.get("displayName") or "").strip() or inst_id,
                 "enabled": bool(iobj.get("enabled", True)),
                 "base_url": base_url,
                 "custom_models": _extract_custom_models(iobj),
@@ -1432,7 +1432,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
     for mid, mcfg in routing_models.items():
         t3p = normalize_driver(mcfg.get("t3_provider") or "codex")
         fam = str(mcfg.get("family") or infer_family(mid, t3p)).lower()
-        cand_instances = inst_by_provider.get(t3p) or [{"instance_id": t3p, "t3_provider": t3p, "enabled": True, "base_url": ""}]
+        cand_instances = inst_by_provider.get(t3p) or [{"instance_id": t3p, "t3_provider": t3p, "display_name": t3p, "enabled": True, "base_url": ""}]
         for iobj in cand_instances:
             iid = iobj["instance_id"]
             key = f"{iid}:{mid}"
@@ -1440,6 +1440,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
             catalog[key] = {
                 "key": key,
                 "instance_id": iid,
+                "instance_display_name": str(iobj.get("display_name") or iid),
                 "t3_provider": t3p,
                 "family": fam,
                 "model_id": mid,
@@ -1474,6 +1475,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
                 catalog[key] = {
                     "key": key,
                     "instance_id": iid,
+                    "instance_display_name": str(iobj.get("display_name") or iid),
                     "t3_provider": t3p,
                     "family": fam,
                     "model_id": mid,
@@ -1513,9 +1515,11 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
             if "effort_option_id" in cap_m:
                 catalog[key]["effort_option_id"] = str(cap_m.get("effort_option_id") or "")
         else:
+            inst_display = str(t3_info["instances"].get(iid, {}).get("display_name") or iid)
             catalog[key] = {
                 "key": key,
                 "instance_id": iid,
+                "instance_display_name": inst_display,
                 "t3_provider": t3p,
                 "family": fam,
                 "model_id": mid,
@@ -1584,6 +1588,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
             inst_snooze = q_state["snoozes"].get(iid) or q_state["snoozes"].get(t3p)
             seen_instances[iid] = {
                 "instance_id": iid,
+                "display_name": str(entry.get("instance_display_name") or t3_info["instances"].get(iid, {}).get("display_name") or iid),
                 "t3_provider": t3p,
                 "enabled": entry["enabled"],
                 "base_url": entry["base_url"],

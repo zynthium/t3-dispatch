@@ -248,7 +248,8 @@ PYEOF
 Usage: t3-dispatch <command> [options]
 
 Commands:
-  ui [--port 7331] [--no-open]                    Launch localhost Web UI for orchestrator/worker checkboxes, Quota Snooze & prompts
+  ui [start|status|stop] [--port 7331] [--no-open] [--json]
+                                                  Launch/manage localhost Web UI for role checkboxes, Quota Snooze & prompts
   models [--all]                                  Print T3 registered models, capability tiers (T3/T2/T1), [O/W] roles & 7d win-rates
   role <target> [--orch on|off] [--worker on|off] [--tier 1|2|3] [--reset]
                                                   Configure orchestrator/worker eligibility & capability tier for an instance:model
