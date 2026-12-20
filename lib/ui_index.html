@@ -205,6 +205,8 @@
               <input type="checkbox" id="pol-block-unknown" onchange="saveGlobalPolicy()">
               硬拦截未授权/未知主控模型
             </label>
+            <label><input type="checkbox" id="pol-native-scouts" onchange="saveGlobalPolicy()"> 允许 BUILDER / DEEP_RCA 只读原生侦察</label>
+            <label>终验评审数 <select id="pol-max-critics" onchange="saveGlobalPolicy()"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
           </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap;">
             <button type="button" class="sm" onclick="resetAllRoles()" title="恢复为按 T3/T2/T1 自动推断的主控与子模型勾选矩阵">重置角色默认推荐</button>
@@ -600,6 +602,8 @@
       document.getElementById("pol-forbid-uphill").checked = gp.forbid_uphill_edit !== false;
       document.getElementById("pol-t2-readonly-t3").checked = gp.allow_t2_readonly_t3 !== false;
       document.getElementById("pol-block-unknown").checked = gp.block_unknown_caller !== false;
+      document.getElementById("pol-native-scouts").checked = gp.allow_native_readonly_scouts !== false;
+      document.getElementById("pol-max-critics").value = String(gp.max_critics || 3);
 
       renderRoleKpi();
       document.getElementById("kpi-snoozes").textContent = activeSnoozes.length ? `${activeSnoozes.length} 项挂起中` : "全部就绪";
@@ -956,7 +960,9 @@
           global: {
             forbid_uphill_edit: document.getElementById("pol-forbid-uphill").checked,
             allow_t2_readonly_t3: document.getElementById("pol-t2-readonly-t3").checked,
-            block_unknown_caller: document.getElementById("pol-block-unknown").checked
+            block_unknown_caller: document.getElementById("pol-block-unknown").checked,
+            allow_native_readonly_scouts: document.getElementById("pol-native-scouts").checked,
+            max_critics: Number(document.getElementById("pol-max-critics").value)
           }
         });
         toast("全局主控防越级护栏已更新");

@@ -109,13 +109,14 @@ TOOLS_MANIFEST = [
                 "inline_bundle": {"type": "boolean", "description": "Inline diff for remote-machine reviewer."},
                 "review_verdict": {"type": "string", "enum": ["approve", "reject"], "description": "Alt-reviewer verdict (skips Stage-1 gate)."},
                 "review_notes": {"type": "string", "description": "Reviewer evidence (path:line)."},
+                "critic_verdicts": {"type": "array", "items": {"type": "object", "properties": {"reviewer": {"type": "string"}, "verdict": {"type": "string", "enum": ["approve", "reject"]}, "notes": {"type": "string"}}, "required": ["reviewer", "verdict"]}},
             },
             "required": ["task_id"],
         },
     },
     {
         "name": "dispatch_customize",
-        "description": "Manage models, role/global policies, quota snooze, subscriptions, prompts, channels, inbox, or weekly digest. Pass action args in params (or top-level); action=help returns action schemas.",
+                "description": "Manage models, global/role policy, quota, prompts, channels, inbox and digest. Use action=help for schemas.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -131,7 +132,7 @@ TOOLS_MANIFEST = [
                 "target": {"type": "string", "description": "instance, instance:model, *:glob, all, inbox topic, or action name for help."},
                 "params": {
                     "type": "object",
-                    "description": "role:{can_orchestrate,can_delegate,capability_tier:1|2|3,reset_default}; global:{forbid_uphill_edit,allow_t2_readonly_t3,block_unknown_caller}; snooze:{reset_in,reset_at,notes}; sub:{subscription_tier:minimal|standard|premium|metered}; prompt:{edit_prompt,review_prompt,preferred_domains,avoid_domains,default_effort,banned_efforts,status:active|trial|disabled,ttl_days,notes}; channel:{channel_id,channel_status:healthy|throttled|cooldown|down|disabled,cost_multiplier,expires_at,cooldown_until,notes}; inbox:{notes,urgent}; sync:{capabilities}.",
+                    "description": "Action-specific values; help returns schemas.",
                 },
             },
             "required": ["action"],
@@ -146,7 +147,7 @@ CUSTOMIZE_ACTION_SCHEMAS = {
         "params": {"can_orchestrate?": "bool", "can_delegate?": "bool", "capability_tier?": "1|2|3", "reset_default?": "bool"},
     },
     "set_global_policy": {
-        "params": {"forbid_uphill_edit?": "bool", "allow_t2_readonly_t3?": "bool", "block_unknown_caller?": "bool"},
+        "params": {"forbid_uphill_edit?": "bool", "allow_t2_readonly_t3?": "bool", "block_unknown_caller?": "bool", "max_critics?": "int 1..3", "allow_native_readonly_scouts?": "bool"},
     },
     "snooze_quota": {
         "target": "instance|instance:model",
@@ -402,6 +403,7 @@ def dispatch_tool_call(name, arguments):
             inline_bundle=bool(args.get("inline_bundle", False)),
             review_verdict=str(args.get("review_verdict") or ""),
             review_notes=str(args.get("review_notes") or ""),
+            critic_verdicts=args.get("critic_verdicts"),
         )
     if name == "dispatch_customize":
         return _handle_customize(args)

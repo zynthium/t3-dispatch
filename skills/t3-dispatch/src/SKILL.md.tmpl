@@ -16,5 +16,5 @@ Routing, gates, Quota Snooze, prompts & Stage-1 checks run in **`t3-dispatch-mcp
 3. **Verify, review, escalate**:
    - Quota stop: `dispatch_verify(task_id, quota_exhausted=true, reset_in="5h")` → `rerouted_plan.delegate_task_args`; `ask_user` = stop.
    - Else `dispatch_verify(task_id, repo_path)` (CLI: `"{{VERIFY_SCRIPT_PATH}}"`). `passed: false`: `escalation_plan.next_plan_args` → `dispatch_plan` (`fail_log_path` / `doom_loop_detected`); `ask_user` = stop; post-RCA use `resume_plan_args`.
-   - `needs_alt_review`: run `alt_review_delegate_task_args` (spec + semantics), then `dispatch_verify(task_id, review_verdict, review_notes)`. Merge worktrees via `merge_guidance` & prune.
+   - `needs_alt_review`: run `alt_review_critics[].delegate_task_args` by lens; submit `critic_verdicts:[{reviewer,verdict,notes},...]`. Legacy single: `alt_review_delegate_task_args`, `review_verdict`, `review_notes`. Any reject vetoes. Merge worktrees via `merge_guidance` and prune.
 4. **Customize**: `dispatch_customize(action, target?, params?)` (`action="help"` lists schemas) or `t3-dispatch ui`. Never edit `~/.t3/userdata/settings.json`. Notes: `add_inbox_note` (`urgent=true` adds `[URGENT]`).

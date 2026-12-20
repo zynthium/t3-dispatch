@@ -21,6 +21,15 @@ for sh_file in "$SCRIPT_DIR"/*.sh "$REPO_ROOT/bin/"*; do
   bash -n "$sh_file"
 done
 python3 -m py_compile "$REPO_ROOT/lib/"*.py
+python3 - "$REPO_ROOT" <<'PYEOF'
+import ast, json, pathlib, sys
+r=pathlib.Path(sys.argv[1]); t=ast.parse((r/'lib/mcp_server.py').read_text())
+for n in t.body:
+    if isinstance(n, ast.Assign) and any(isinstance(x, ast.Name) and x.id=='TOOLS_MANIFEST' for x in n.targets):
+        manifest=json.dumps(ast.literal_eval(n.value), ensure_ascii=False, separators=(',', ':')).encode(); break
+assert len(manifest) < 4800 and not any(c in manifest.decode() for c in '<>&'), len(manifest)
+assert (r/'skills/t3-dispatch/SKILL.md').stat().st_size < 2900
+PYEOF
 
 if command -v node >/dev/null 2>&1; then
   JS_TMP="$(mktemp "${TMPDIR:-/tmp}/ui-check.XXXXXX.js")"
@@ -404,6 +413,12 @@ try:
     # Reset claudex:deepseek-v4.1 back to default -> ~/.claude/skills/t3-dispatch auto-unlinks!
     rp_rst = ui_post("/api/role-policy", {"target": "claudex:deepseek-v4.1", "reset_default": True})
     assert rp_rst["ok"] is True and not os.path.exists(claude_link), rp_rst
+
+    gp_res = ui_post("/api/role-policy", {"global": {"max_critics": 2, "allow_native_readonly_scouts": False}})
+    assert gp_res["ok"] is True
+    gp_state = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]["role_policy_global"]
+    assert gp_state["max_critics"] == 2 and gp_state["allow_native_readonly_scouts"] is False, gp_state
+    assert "pol-native-scouts" in html and "pol-max-critics" in html
 
     # 6. Valid authenticated POST /api/model-prompt
     res_ok = ui_post("/api/model-prompt", {

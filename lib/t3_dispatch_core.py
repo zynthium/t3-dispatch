@@ -469,6 +469,8 @@ DEFAULT_ROLE_POLICY_GLOBAL = {
     "allow_t2_readonly_t3": True,
     "block_unknown_caller": True,
     "auto_sync_provider_symlinks": True,
+    "max_critics": 3,
+    "allow_native_readonly_scouts": True,
 }
 
 TIER_LABELS = {1: "T1", 2: "T2", 3: "T3"}
@@ -555,7 +557,15 @@ def load_role_policy(state_dir=None):
                 if isinstance(raw_g, dict):
                     for k in DEFAULT_ROLE_POLICY_GLOBAL:
                         if k in raw_g:
-                            glob_cfg[k] = bool(raw_g[k])
+                            if k == "max_critics":
+                                value = raw_g[k]
+                                if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 3:
+                                    glob_cfg[k] = value
+                            elif k == "allow_native_readonly_scouts":
+                                if isinstance(raw_g[k], bool):
+                                    glob_cfg[k] = raw_g[k]
+                            else:
+                                glob_cfg[k] = bool(raw_g[k])
                 raw_m = loaded.get("models")
                 if isinstance(raw_m, dict):
                     for mk, mv in raw_m.items():
@@ -567,6 +577,12 @@ def load_role_policy(state_dir=None):
 
 
 def _save_role_policy_raw(rpath, glob_cfg, models_cfg):
+    max_critics = glob_cfg.get("max_critics", 3)
+    if not isinstance(max_critics, int) or isinstance(max_critics, bool) or not 1 <= max_critics <= 3:
+        raise ValueError("max_critics must be an integer from 1 to 3")
+    allow_scouts = glob_cfg.get("allow_native_readonly_scouts", True)
+    if not isinstance(allow_scouts, bool):
+        raise ValueError("allow_native_readonly_scouts must be a boolean")
     clean_models = {}
     for mk, mv in sorted(models_cfg.items()):
         if not isinstance(mv, dict) or not mv:
@@ -585,7 +601,14 @@ def _save_role_policy_raw(rpath, glob_cfg, models_cfg):
             clean_models[mk] = item
     doc = {
         "updated_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "global": {k: bool(glob_cfg.get(k, DEFAULT_ROLE_POLICY_GLOBAL[k])) for k in DEFAULT_ROLE_POLICY_GLOBAL},
+        "global": {
+            k: (
+                max_critics
+                if k == "max_critics"
+                else (allow_scouts if k == "allow_native_readonly_scouts" else bool(glob_cfg.get(k, DEFAULT_ROLE_POLICY_GLOBAL[k])))
+            )
+            for k in DEFAULT_ROLE_POLICY_GLOBAL
+        },
         "models": clean_models,
     }
     atomic_write_text(rpath, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
@@ -862,7 +885,15 @@ def set_global_role_policy(updates, state_dir=None, runtime_dir=None, t3_setting
         rp = load_role_policy(sdir)
         for k in DEFAULT_ROLE_POLICY_GLOBAL:
             if k in updates and updates[k] is not None:
-                rp["global"][k] = bool(updates[k])
+                if k == "max_critics":
+                    value = updates[k]
+                    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 3:
+                        raise ValueError("max_critics must be an integer from 1 to 3")
+                    rp["global"][k] = value
+                else:
+                    if not isinstance(updates[k], bool):
+                        raise ValueError(f"{k} must be a boolean")
+                    rp["global"][k] = updates[k]
         doc = _save_role_policy_raw(_role_policy_path(sdir), rp["global"], rp["models"])
         sync_res = (
             sync_provider_skill_symlinks(state_dir=sdir, runtime_dir=runtime_dir, t3_settings_path=t3_settings_path)
@@ -1084,6 +1115,21 @@ def publish_failure_log(repo_path, task_id, log_text):
     try:
         path = os.path.join(out_dir, f"fail-{task_id}.log")
         atomic_write_text(path, log_text)
+    except OSError:
+        return ""
+    return path
+
+
+def publish_critic_report(repo_path, task_id, report_text):
+    """Write consolidated multi-critic rejection notes inside .git/t3-dispatch/."""
+    if not str(report_text or "").strip():
+        return ""
+    out_dir = _git_dispatch_dir(repo_path, prune_glob="critic-*.md")
+    if not out_dir:
+        return ""
+    try:
+        path = os.path.join(out_dir, f"critic-{task_id}.md")
+        atomic_write_text(path, report_text)
     except OSError:
         return ""
     return path
@@ -1545,6 +1591,7 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
 
     # Stage-2 cross-family review verdicts live in a separate ledger so they never skew Stage-1 win-rates.
     reviews_path = os.path.join(os.path.dirname(os.path.abspath(ledger)), "reviews.jsonl")
+    review_batches = set()
     if os.path.isfile(reviews_path):
         with open(reviews_path, "r", encoding="utf-8") as f:
             for raw in f:
@@ -1561,7 +1608,13 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
                     "shortcut_fails": 0, "scope_fails": 0, "cmd_fails": 0,
                     "quota_events": 0, "http_429": 0, "avg_turns": 0.0, "domain_win": {},
                 })
-                key = "review_rejects" if rec.get("verdict") == "reject" else "review_approves"
+                batch_key = (str(rec.get("task_id") or ""), str(rec.get("batch_review_id") or ""))
+                if rec.get("batch_review_id") and batch_key in review_batches:
+                    continue
+                if rec.get("batch_review_id"):
+                    review_batches.add(batch_key)
+                verdict = rec.get("aggregate_verdict") or rec.get("verdict")
+                key = "review_rejects" if verdict == "reject" else "review_approves"
                 ms[key] = ms.get(key, 0) + 1
     for ms in model_summary.values():
         ms.setdefault("review_approves", 0)
@@ -2192,7 +2245,7 @@ def build_escalation_plan(ticket, failure, summary="", fail_log_path="", prev_fi
     return out
 
 
-def append_review_verdict(sdir, ticket, verdict, notes="", now_dt=None):
+def append_review_verdict(sdir, ticket, verdict, notes="", now_dt=None, reviewer=None, lens="", critic_index=0, aggregate_verdict="", batch_review_id=""):
     now_dt = now_dt or utc_now()
     rec = {
         "ts": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -2200,10 +2253,14 @@ def append_review_verdict(sdir, ticket, verdict, notes="", now_dt=None):
         "root_task_id": ticket.get("root_task_id") or ticket["task_id"],
         "model": ticket.get("model_id"),
         "author": f"{ticket.get('instance_id')}:{ticket.get('model_id')}",
-        "reviewer": ticket.get("alt_reviewer") or "",
+        "reviewer": (reviewer or {}).get("key") or ticket.get("alt_reviewer") or "",
         "domain": ticket.get("domain"),
         "verdict": verdict,
         "notes": str(notes or "")[:500],
+        "critic_index": critic_index,
+        "lens": lens,
+        "aggregate_verdict": aggregate_verdict or verdict,
+        "batch_review_id": batch_review_id,
     }
     path = os.path.join(sdir, "telemetry", "reviews.jsonl")
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -2990,14 +3047,21 @@ def _plan_and_lock_task_impl(
     )
     artifact_path = allocate_artifact_path(repo_path or ".", task_id) if want_artifact else ""
 
+    native_scouts = bool(pol_global.get("allow_native_readonly_scouts", True) and slot in ("BUILDER", "DEEP_RCA"))
     if mode == "read_only":
-        header = "[Role: T3 Delegated Subagent — Read-Only Analysis | Modify ZERO files. Single thread. Do NOT load t3-dispatch or call delegate_task.]"
+        header = "[Role: T3 Delegated Subagent — Read-Only Analysis | Modify ZERO files. Do NOT load t3-dispatch or call T3 delegate_task.]"
         custom_rules = prof["review_rules"] or prof["edit_rules"]
     else:
-        header = "[Role: T3 Delegated Subagent — Bounded Edit | Single thread. Do NOT load t3-dispatch or call delegate_task.]"
+        header = "[Role: T3 Delegated Subagent — Bounded Edit | Do NOT load t3-dispatch or call T3 delegate_task.]"
         custom_rules = prof["edit_rules"]
 
     brief_lines = [header, "", f"## Goal (Domain: `{domain}`)", goal.strip()]
+    if native_scouts:
+        brief_lines.append("\n## Bounded Native Read-Only Scouts\n- You may use at most 3 native read-only research/explore subagents. Scouts may inspect and report only; no edits. Keep all file edits and verification in this current thread.")
+    elif mode == "read_only":
+        brief_lines[0] = "[Role: T3 Delegated Subagent — Read-Only Analysis | Modify ZERO files. Single thread; do not spawn subagents. Do NOT load t3-dispatch or call T3 delegate_task.]"
+    elif mode == "edit":
+        brief_lines[0] = "[Role: T3 Delegated Subagent — Bounded Edit | Single thread. Do NOT load t3-dispatch or call T3 delegate_task; do not spawn subagents.]"
     if acceptance_criteria:
         brief_lines.append("\n## Acceptance Criteria")
         for ac in acceptance_criteria:
@@ -3206,6 +3270,7 @@ def verify_locked_task(
     inline_bundle=False,
     review_verdict="",
     review_notes="",
+    critic_verdicts=None,
     state_dir=None,
     runtime_dir=None,
     t3_settings_path=None,
@@ -3226,6 +3291,74 @@ def verify_locked_task(
 
     # Branch R: record the cross-family reviewer's verdict (no re-run of the Stage-1 gate).
     verdict = str(review_verdict or "").strip().lower()
+    if critic_verdicts is not None:
+        critics = critic_verdicts
+        if not isinstance(critics, list) or not critics:
+            raise ValueError("critic_verdicts must be a non-empty list of {reviewer, verdict, notes} with approve/reject verdicts")
+        norm_critics = []
+        for c in critics:
+            if not isinstance(c, dict):
+                raise ValueError("critic_verdicts entries must be objects with reviewer and verdict")
+            rev_raw = c.get("reviewer")
+            ver_raw = c.get("verdict")
+            if not isinstance(rev_raw, str) or not rev_raw.strip():
+                raise ValueError("each critic_verdicts entry requires a non-empty string 'reviewer'")
+            if not isinstance(ver_raw, str) or ver_raw.strip().lower() not in ("approve", "reject"):
+                raise ValueError("each critic_verdicts entry requires 'verdict' to be 'approve' or 'reject'")
+            norm_critics.append({
+                "reviewer": rev_raw.strip(),
+                "verdict": ver_raw.strip().lower(),
+                "notes": str(c.get("notes") or ""),
+            })
+        batch_id = f"{task_id}-{uuid.uuid4().hex[:10]}"
+        rejects = [c for c in norm_critics if c["verdict"] == "reject"]
+        aggregate = "reject" if rejects else "approve"
+        consensus = "unanimous" if len(rejects) in (0, len(norm_critics)) else "split"
+        reviewer_map = {
+            c.get("key"): c for c in (ticket.get("alt_review_critics") or [])
+            if isinstance(c, dict) and isinstance(c.get("key"), str)
+        }
+        for idx, critic in enumerate(norm_critics):
+            rev_info = reviewer_map.get(critic["reviewer"], {"key": critic["reviewer"]})
+            append_review_verdict(
+                sdir, ticket, critic["verdict"], critic["notes"], now_dt=now_dt,
+                reviewer=rev_info, lens=rev_info.get("lens", ""), critic_index=idx,
+                aggregate_verdict=aggregate, batch_review_id=batch_id,
+            )
+        ticket["review_verdict"] = aggregate
+        save_ticket(sdir, ticket)
+        out = {
+            "task_id": task_id,
+            "review_recorded": True,
+            "verdict": aggregate,
+            "consensus": consensus,
+            "vote_summary": f"{len(rejects)}/{len(norm_critics)} reject",
+            "critics_recorded": len(norm_critics),
+        }
+        if rejects:
+            evidence_lines = []
+            for c in rejects:
+                lens_lbl = reviewer_map.get(c["reviewer"], {}).get("lens", "")
+                tag = f"{c['reviewer']} / {lens_lbl}" if lens_lbl else c["reviewer"]
+                evidence_lines.append(f"[{tag}] {c['notes']}".rstrip())
+            combined_notes = "\n".join(evidence_lines)
+            summary_notes = combined_notes
+            report_path = ""
+            if len(combined_notes) > 1200:
+                report_path = publish_critic_report(repo_path, task_id, combined_notes)
+                if report_path:
+                    summary_notes = f"Combined critic evidence is in `{report_path}`."
+                    out["critic_report_path"] = report_path
+            esc = build_escalation_plan(ticket, "REVIEW_REJECT", summary_notes)
+            if report_path:
+                esc["critic_report_path"] = report_path
+            if "next_plan_args" in esc:
+                if report_path:
+                    esc["next_plan_args"]["goal"] += f"\n\nRead consolidated critic report: `{report_path}`"
+                elif len(combined_notes) > 480:
+                    esc["next_plan_args"]["goal"] += f"\n\nConsolidated critic evidence:\n{combined_notes}"
+            out["escalation_plan"] = esc
+        return out
     if verdict:
         if verdict not in ("approve", "reject"):
             raise ValueError("review_verdict must be 'approve' or 'reject'")
@@ -3476,9 +3609,26 @@ def verify_locked_task(
         author_fam = ticket.get("family", "openai")
         rev_map = reg["reviewers"]
         pref_rev_id = str(rev_map.get(author_fam, "")).strip()
-        rev_eff = str(rev_map.get("reviewer_effort") or "high")
+        base_rev_eff = str(rev_map.get("reviewer_effort") or "high")
+        configured_rev_ids = {
+            str(v).strip()
+            for k, v in rev_map.items()
+            if k not in ("reviewer_effort", "allow_same_family") and str(v).strip()
+        }
 
-        # Prefer non-snoozed cross-family reviewers first!
+        def _critic_rank(m):
+            t7 = m.get("telemetry_7d") or {}
+            wr = t7.get("win_rate_pct")
+            return (
+                1 if m["model_id"] == pref_rev_id else 0,
+                1 if m["model_id"] in configured_rev_ids else 0,
+                0 if m.get("hidden_in_t3") else 1,
+                int(m.get("capability_tier") or 2),
+                float(wr) if wr is not None else 80.0,
+                int(m.get("max_input_k") or 0),
+            )
+
+        # Prefer non-snoozed cross-family reviewers first, ranked by routing preference & tier!
         cross_cands = [
             m for m in reg["models"]
             if m["enabled"] and m["can_delegate"] and not m["disqualified_from_review"]
@@ -3489,10 +3639,33 @@ def verify_locked_task(
                 m for m in reg["models"]
                 if m["enabled"] and m["can_delegate"] and not m["disqualified_from_review"] and m["family"] != author_fam
             ]
+        cross_cands.sort(key=_critic_rank, reverse=True)
 
-        reviewer = next((m for m in cross_cands if m["model_id"] == pref_rev_id), None)
-        if reviewer is None and cross_cands:
-            reviewer = cross_cands[0]
+        risk_raw = next((x.split("risk=", 1)[1].split()[0] for x in stdout_txt.splitlines() if "risk=" in x), "")
+        risks = {x.strip() for x in risk_raw.split(",") if x.strip() and x.strip().lower() != "none"}
+        high_risk = bool(risks & {"sensitive_domain_path", "high_risk_primitive_in_diff"}) or len(risks) >= 2
+        max_critics = int((reg.get("role_policy_global") or {}).get("max_critics", 3))
+        target_count = min(max_critics, 3) if (high_risk and max_critics >= 2) else 1
+
+        # Priority 1: 1 best eligible model per distinct non-author family (pref_rev_id's family ranked first).
+        selected = []
+        seen_fams = set()
+        for m in cross_cands:
+            if m["family"] not in seen_fams:
+                seen_fams.add(m["family"])
+                selected.append(m)
+                if len(selected) >= target_count:
+                    break
+        # Priority 2: If only 1 non-author family exists, pick up to 2 distinct model_ids in that family.
+        if high_risk and len(selected) < target_count and len(seen_fams) == 1:
+            seen_mids = {m["model_id"] for m in selected}
+            for m in cross_cands:
+                if m["model_id"] not in seen_mids:
+                    seen_mids.add(m["model_id"])
+                    selected.append(m)
+                    if len(selected) >= min(target_count, 2):
+                        break
+        selected = selected[:target_count]
 
         with open(bundle_path, "r", encoding="utf-8") as bf:
             bundle_md = bf.read()
@@ -3512,13 +3685,11 @@ def verify_locked_task(
         else:
             bundle_md = contract_sec + bundle_md
 
-        if reviewer:
-            rev_banned = set(reviewer["personalization"].get("banned_efforts") or [])
-            rev_legal = [str(e).lower() for e in reviewer["allowed_efforts"] if str(e).lower() not in rev_banned]
-            rev_eff = nearest_legal_effort(rev_eff, rev_legal)
-            rev_rules = reviewer["personalization"]["review_rules"]
+        if selected:
+            primary_rev = selected[0]
+            rev_rules = primary_rev["personalization"]["review_rules"]
             if rev_rules:
-                extra_sec = "\n## Personalized Reviewer Guardrails (`" + reviewer["key"] + "`)\n" + "\n".join(
+                extra_sec = "\n## Personalized Reviewer Guardrails (`" + primary_rev["key"] + "`)\n" + "\n".join(
                     f"{i}. {r}" for i, r in enumerate(rev_rules[:4], 1)
                 ) + "\n"
                 bundle_md = bundle_md.replace("## 3. Touched Files Manifest", extra_sec + "\n## 3. Touched Files Manifest", 1)
@@ -3530,23 +3701,40 @@ def verify_locked_task(
             resp["review_bundle_bytes"] = len(bundle_md.encode("utf-8"))
             review_task = bundle_md if not published else build_review_pointer_task(published)
 
-            resp["alt_reviewer"] = {
-                "key": reviewer["key"],
-                "t3_provider": reviewer["t3_provider"],
-                "instance_id": reviewer["instance_id"],
-                "model": reviewer["model_id"],
-                "family": reviewer["family"],
-                "reasoning_effort": rev_eff,
-            }
-            resp["alt_review_delegate_task_args"] = build_delegate_task_args(
-                reviewer,
-                rev_eff,
-                review_task,
-                title=f"review: {task_id}",
-                task_role=T3_TASK_ROLE_BY_MODE["review"],
-                client_request_id=f"{task_id}-review",
-            )
-            ticket["alt_reviewer"] = reviewer["key"]
+            lenses = ["spec_and_edges", "concurrency_and_security", "architecture_and_contracts"]
+            critics = []
+            for idx, critic_model in enumerate(selected):
+                banned = set(critic_model["personalization"].get("banned_efforts") or [])
+                legal = [str(e).lower() for e in critic_model["allowed_efforts"] if str(e).lower() not in banned]
+                eff = nearest_legal_effort(base_rev_eff, legal)
+                pointer = f"{review_task}\n\nFocus your independent review lens on: `{lenses[idx]}`. Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence."
+                args = build_delegate_task_args(
+                    critic_model,
+                    eff,
+                    pointer,
+                    title=f"review: {task_id}",
+                    task_role=T3_TASK_ROLE_BY_MODE["review"],
+                    client_request_id=f"{task_id}-review-{idx}",
+                )
+                critics.append({
+                    "reviewer": {
+                        "key": critic_model["key"],
+                        "t3_provider": critic_model["t3_provider"],
+                        "instance_id": critic_model["instance_id"],
+                        "model": critic_model["model_id"],
+                        "family": critic_model["family"],
+                        "reasoning_effort": eff,
+                    },
+                    "lens": lenses[idx],
+                    "delegate_task_args": args,
+                })
+            resp["critic_mode"] = "multi" if len(critics) > 1 else "single"
+            resp["alt_review_critics"] = critics
+            resp["alt_reviewers"] = [c["reviewer"] for c in critics]
+            resp["alt_review_delegate_task_args"] = critics[0]["delegate_task_args"]
+            resp["alt_reviewer"] = critics[0]["reviewer"]
+            ticket["alt_reviewer"] = critics[0]["reviewer"]["key"]
+            ticket["alt_review_critics"] = [{"key": c["reviewer"]["key"], "lens": c["lens"]} for c in critics]
             save_ticket(sdir, ticket)
 
     return resp
