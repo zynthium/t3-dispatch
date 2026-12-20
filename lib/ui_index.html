@@ -95,6 +95,9 @@
     th { font-size: 12px; font-weight: 600; color: var(--muted); background: var(--surface); }
     tr:last-child td { border-bottom: none; }
     tr.row-snoozed td { opacity: 0.78; }
+    tr.sub-row td { background: var(--surface); font-size: 12.5px; padding-top: 8px; padding-bottom: 8px; }
+    tr.sub-row td:first-child { padding-left: 26px; }
+    .inst-chips { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
     .mono { font-family: var(--mono); font-size: 12.5px; }
     .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 500; margin: 1px 3px 1px 0; }
     .b-ok { background: var(--ok-soft); color: var(--ok); }
@@ -174,7 +177,12 @@
             <div class="card-hd-title">T3 实例订阅水位与一键配额挂起 (Quota Snooze)</div>
             <div class="card-hd-sub">额度耗尽 ≠ 模型能力失败：挂起期间自动顺延健康实例，到点无感恢复，且零污染 outcomes.jsonl 质量胜率；minimal 档自动在常规杂活中惜售保额</div>
           </div>
-          <div id="clear-all-snooze-wrap"></div>
+          <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+            <label style="font-size:12.5px; color:var(--muted); display:flex; align-items:center; gap:5px;">
+              <input type="checkbox" id="q-show-disabled" onchange="toggleShowDisabled()"> 显示已禁用实例
+            </label>
+            <div id="clear-all-snooze-wrap"></div>
+          </div>
         </div>
         <div class="inst-grid" id="inst-grid"></div>
       </div>
@@ -212,13 +220,16 @@
             <option value="t1">T1 轻量/默认禁派模型</option>
           </select>
           <label style="font-size:12.5px; color:var(--muted); display:flex; align-items:center; gap:5px;">
+            <input type="checkbox" id="q-show-unrouted" onchange="renderRoleKpi(); renderModels()"> 显示未纳入 routing.toml 的发现模型
+          </label>
+          <label style="font-size:12.5px; color:var(--muted); display:flex; align-items:center; gap:5px;">
             <input type="checkbox" id="q-show-hidden" onchange="renderModels()"> 显示 T3 中已隐藏模型 (hiddenModels)
           </label>
         </div>
         <table>
           <thead>
             <tr>
-              <th>T3 实例 · 模型</th>
+              <th>模型 · 可用实例</th>
               <th>主控 / 子模型勾选与能力水位</th>
               <th>订阅水位 / 配额状态</th>
               <th>7 天一次胜率（已剔除限额）</th>
@@ -419,6 +430,7 @@
   <script>
     const CSRF = "__T3_CSRF_TOKEN__";
     let STATE = null;
+    const EXPANDED_MODELS = new Set();
 
     function esc(s) {
       return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -444,6 +456,7 @@
       if (idx > 0) {
         const iid = s.slice(0, idx);
         const rest = s.slice(idx + 1);
+        if (iid === "*") return `全部实例 · ${rest}`;
         return `${instDisplayName(iid)}:${rest}`;
       }
       return instDisplayName(s);
@@ -518,8 +531,6 @@
         (t3s.exists ? `已只读关联 ${t3s.path}（${t3s.instance_count} 个 T3 自定义实例）` : `未检测到 ${t3s.path}（使用基线配置）`) +
         (STATE.capabilities_synced_at ? ` · 最近能力同步 ${STATE.capabilities_synced_at}` : " · 首次调用 dispatch_plan 后自动同步实时内置目录");
 
-      const orchCount = (STATE.orchestrator_candidates || []).length;
-      const workerCount = (STATE.worker_candidates || []).length;
       const activeSnoozes = STATE.active_snoozes || [];
       const quotaEvents = STATE.telemetry_quota_events_7d || 0;
       const gp = STATE.role_policy_global || {};
@@ -528,8 +539,7 @@
       document.getElementById("pol-t2-readonly-t3").checked = gp.allow_t2_readonly_t3 !== false;
       document.getElementById("pol-block-unknown").checked = gp.block_unknown_caller !== false;
 
-      document.getElementById("kpi-roles").textContent = `${orchCount} 主控 / ${workerCount} 子模型`;
-      document.getElementById("kpi-t3-status").textContent = t3s.exists ? (t3s.valid_json ? "弱模型默认禁派 · settings.json 只读" : "settings.json 解析告警") : "弱模型默认禁派已开启";
+      renderRoleKpi();
       document.getElementById("kpi-snoozes").textContent = activeSnoozes.length ? `${activeSnoozes.length} 项挂起中` : "全部就绪";
       document.getElementById("kpi-snoozes-note").textContent = activeSnoozes.length
         ? activeSnoozes.map(s => `${formatScopeDisplay(s.scope)} (${fmtRem(s.remaining_minutes)})`).slice(0, 2).join(" · ")
@@ -543,25 +553,77 @@
         ? `另已无损剥离 ${quotaEvents} 次配额耗尽事件`
         : "来自 telemetry/outcomes.jsonl";
 
-      const provSel = document.getElementById("q-prov");
-      const prevProv = provSel.value;
-      const instOpts = (STATE.instances || []).map(inst =>
-        `<option value="${esc(inst.instance_id)}">${esc(inst.display_name || inst.instance_id)}</option>`
-      ).join("");
-      provSel.innerHTML = `<option value="">全部 T3 实例</option>${instOpts}`;
-      if (prevProv && (STATE.instances || []).some(inst => inst.instance_id === prevProv)) {
-        provSel.value = prevProv;
-      }
-
+      renderInstanceFilter();
       renderInstances();
       renderModels();
       renderRules();
       renderChannels();
     }
 
+    function showDisabledEnabled() {
+      const el = document.getElementById("q-show-disabled");
+      return Boolean(el && el.checked);
+    }
+
+    function renderRoleKpi() {
+      if (!STATE) return;
+      const t3s = STATE.t3_settings || {};
+      const showUnroutedEl = document.getElementById("q-show-unrouted");
+      const showUnrouted = Boolean(showUnroutedEl && showUnroutedEl.checked);
+      const enModels = (STATE.models || []).filter(m => m.enabled);
+      const scoped = showUnrouted
+        ? enModels
+        : enModels.filter(m => (m.sources || []).includes("routing.toml") || m.role_customized);
+      const orchMids = new Set(scoped.filter(m => m.can_orchestrate).map(m => m.model_id));
+      const workMids = new Set(scoped.filter(m => m.can_delegate).map(m => m.model_id));
+      const orchRaw = scoped.filter(m => m.can_orchestrate).length;
+      const workRaw = scoped.filter(m => m.can_delegate).length;
+      const allMids = new Set(enModels.map(m => m.model_id));
+      const scopedMids = new Set(scoped.map(m => m.model_id));
+      const extraMids = Math.max(0, allMids.size - scopedMids.size);
+
+      document.getElementById("kpi-roles").textContent = `${orchMids.size} 主控 / ${workMids.size} 子模型`;
+      if (t3s.exists && !t3s.valid_json) {
+        document.getElementById("kpi-t3-status").textContent = "settings.json 解析告警";
+      } else if (!showUnrouted && extraMids > 0) {
+        document.getElementById("kpi-t3-status").textContent = `按模型去重（含多实例 ${orchRaw}/${workRaw}）· 另未纳入 ${extraMids} 个`;
+      } else {
+        document.getElementById("kpi-t3-status").textContent = `按模型去重 · 含多实例 ${orchRaw} 主控 / ${workRaw} 子槽位`;
+      }
+    }
+
+    function toggleShowDisabled() {
+      renderInstanceFilter();
+      renderInstances();
+      renderRoleKpi();
+      renderModels();
+    }
+
+    function visibleInstances() {
+      if (!STATE) return [];
+      const showDis = showDisabledEnabled();
+      return (STATE.instances || []).filter(inst => showDis || inst.enabled);
+    }
+
+    function renderInstanceFilter() {
+      if (!STATE) return;
+      const provSel = document.getElementById("q-prov");
+      const prevProv = provSel.value;
+      const list = visibleInstances();
+      const instOpts = list.map(inst =>
+        `<option value="${esc(inst.instance_id)}">${esc(inst.display_name || inst.instance_id)}${inst.enabled ? "" : " (已禁用)"}</option>`
+      ).join("");
+      provSel.innerHTML = `<option value="">全部 T3 实例</option>${instOpts}`;
+      if (prevProv && list.some(inst => inst.instance_id === prevProv)) {
+        provSel.value = prevProv;
+      }
+    }
+
     function renderInstances() {
       if (!STATE) return;
-      const instances = STATE.instances || [];
+      const allInstances = STATE.instances || [];
+      const instances = visibleInstances();
+      const hiddenDisCount = allInstances.filter(i => !i.enabled).length;
       const activeSnoozes = STATE.active_snoozes || [];
       document.getElementById("clear-all-snooze-wrap").innerHTML = activeSnoozes.length
         ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('all')">全部立即恢复 (${activeSnoozes.length})</button>`
@@ -581,10 +643,14 @@
           : `<button type="button" class="sm warn-btn" onclick="quickSnooze('${esc(inst.instance_id)}', '5h')">挂起 5h</button>
              <button type="button" class="sm" onclick="openSnoozeModal('${esc(inst.instance_id)}', '24h')">定时挂起</button>`;
 
-        return `<div class="inst-box ${isSn ? 'snoozed' : ''}">
+        const stateBadge = !inst.enabled
+          ? '<span class="badge b-err">DISABLED</span>'
+          : (isSn ? '<span class="badge b-warn">SNOOZED</span>' : '<span class="badge b-ok">ACTIVE</span>');
+
+        return `<div class="inst-box ${isSn ? 'snoozed' : ''}" ${!inst.enabled ? 'style="opacity:0.65;"' : ''}>
           <div class="inst-top">
             <span style="font-size:14px;"><strong>${esc(inst.display_name || inst.instance_id)}</strong></span>
-            ${isSn ? '<span class="badge b-warn">SNOOZED</span>' : '<span class="badge b-ok">ACTIVE</span>'}
+            ${stateBadge}
           </div>
           ${statusLine}
           <div class="inst-actions">
@@ -599,7 +665,36 @@
         </div>`;
       });
 
-      document.getElementById("inst-grid").innerHTML = cards.join("") || `<div style="color:var(--muted);font-size:13px;">暂无已注册 T3 实例</div>`;
+      const emptyMsg = hiddenDisCount > 0
+        ? `当前无已启用 T3 实例（已隐藏 ${hiddenDisCount} 个已禁用实例，可勾选右上角“显示已禁用实例”）`
+        : "暂无已注册 T3 实例";
+      document.getElementById("inst-grid").innerHTML = cards.join("") || `<div style="color:var(--muted);font-size:13px;">${emptyMsg}</div>`;
+    }
+
+    function toggleExpandModel(mid) {
+      if (EXPANDED_MODELS.has(mid)) EXPANDED_MODELS.delete(mid);
+      else EXPANDED_MODELS.add(mid);
+      renderModels();
+    }
+
+    function renderRoleControlsHtml(targetKey, stateObj, disabledFlag, mixedFlag) {
+      const capTier = Number(stateObj.capability_tier || 2);
+      const mixedHint = mixedFlag ? " title=\"各实例设置不同，操作将统一写入该模型通配规则\"" : "";
+      return `<div class="role-cell"${mixedHint}>
+        <label class="role-chk" title="勾选后，当你在 T3 顶层选中该模型时允许调用 dispatch_plan 调度同级或下级子模型">
+          <input type="checkbox" ${stateObj.can_orchestrate ? 'checked' : ''} ${disabledFlag ? 'disabled' : ''} onchange="toggleModelRole('${esc(targetKey)}', 'can_orchestrate', this.checked)">
+          <span>允许做主控</span>
+        </label>
+        <label class="role-chk" title="勾选后，允许 dispatch_plan 与跨家族终验把该模型选为执行子代理">
+          <input type="checkbox" ${stateObj.can_delegate ? 'checked' : ''} ${disabledFlag ? 'disabled' : ''} onchange="toggleModelRole('${esc(targetKey)}', 'can_delegate', this.checked)">
+          <span>允许做子模型</span>
+        </label>
+        <select aria-label="能力水位" onchange="changeModelTier('${esc(targetKey)}', Number(this.value))" style="font-size:11.5px; padding:3px 6px;">
+          <option value="3" ${capTier === 3 ? 'selected' : ''}>能力: T3 旗舰架构</option>
+          <option value="2" ${capTier === 2 ? 'selected' : ''}>能力: T2 主力工程</option>
+          <option value="1" ${capTier === 1 ? 'selected' : ''}>能力: T1 轻量快扫</option>
+        </select>
+      </div>`;
     }
 
     function renderModels() {
@@ -608,25 +703,66 @@
       const prov = document.getElementById("q-prov").value;
       const roleFilter = document.getElementById("q-role").value;
       const showHidden = document.getElementById("q-show-hidden").checked;
+      const showUnroutedEl = document.getElementById("q-show-unrouted");
+      const showUnrouted = Boolean(showUnroutedEl && showUnroutedEl.checked);
+      const showDisabled = showDisabledEnabled();
 
-      const rows = STATE.models.filter(m => {
+      const filtered = STATE.models.filter(m => {
+        const isRouted = (m.sources || []).includes("routing.toml") || m.role_customized;
+        if (!showDisabled && !m.enabled) return false;
+        if (!showUnrouted && !isRouted) return false;
         if (!showHidden && m.hidden_in_t3 && !m.role_customized) return false;
         if (prov && m.instance_id !== prov) return false;
         if (roleFilter === "orch" && !m.can_orchestrate) return false;
         if (roleFilter === "worker" && !m.can_delegate) return false;
         if (roleFilter === "t1" && m.capability_tier !== 1) return false;
         if (q) {
-          const hay = `${m.instance_display_name || ""} ${m.key} ${m.family} ${m.capability_tier_label} ${m.subscription_tier || ""} ${m.personalization.preferred_domains.join(" ")} ${m.personalization.edit_rules.join(" ")}`.toLowerCase();
+          const hay = `${m.instance_display_name || ""} ${m.key} ${m.model_id} ${m.family} ${m.capability_tier_label} ${m.subscription_tier || ""} ${m.personalization.preferred_domains.join(" ")} ${m.personalization.edit_rules.join(" ")}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
-      }).map(m => {
-        const p = m.personalization;
-        const t = m.telemetry_7d;
-        const sn = m.quota_snooze_info;
-        const isSn = Boolean(m.quota_snoozed && sn);
-        const capTier = Number(m.capability_tier || 2);
+      });
 
+      const groupsMap = new Map();
+      for (const m of filtered) {
+        if (!groupsMap.has(m.model_id)) groupsMap.set(m.model_id, []);
+        groupsMap.get(m.model_id).push(m);
+      }
+
+      const sortedGroups = Array.from(groupsMap.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+      const rows = [];
+
+      for (const [mid, members] of sortedGroups) {
+        members.sort((a, b) => (a.instance_display_name || a.instance_id).localeCompare(b.instance_display_name || b.instance_id));
+        const rep = members.find(m => m.enabled) || members[0];
+        const anyEnabled = members.some(m => m.enabled);
+        const allSnoozed = members.every(m => Boolean(m.quota_snoozed && m.quota_snooze_info));
+        const snoozedCount = members.filter(m => Boolean(m.quota_snoozed && m.quota_snooze_info)).length;
+        const maxCtx = Math.max(...members.map(m => Number(m.max_input_k || 0)));
+        const anyCustomized = members.some(m => m.role_customized);
+        const isSingle = members.length === 1;
+        const groupTarget = (isSingle || prov) ? rep.key : `*:${mid}`;
+
+        const orchVals = new Set(members.map(m => Boolean(m.can_orchestrate)));
+        const delVals = new Set(members.map(m => Boolean(m.can_delegate)));
+        const tierVals = new Set(members.map(m => Number(m.capability_tier || 2)));
+        const roleMixed = orchVals.size > 1 || delVals.size > 1 || tierVals.size > 1;
+        const groupRoleState = {
+          can_orchestrate: members.some(m => m.can_orchestrate),
+          can_delegate: members.some(m => m.can_delegate),
+          capability_tier: rep.capability_tier
+        };
+
+        const instChips = members.map(m => {
+          const nm = m.instance_display_name || instDisplayName(m.instance_id);
+          const isSn = Boolean(m.quota_snoozed && m.quota_snooze_info);
+          const cls = !m.enabled ? "b-err" : (isSn ? "b-warn" : (m.hidden_in_t3 ? "b-neutral" : "b-ok"));
+          const suf = !m.enabled ? " (禁用)" : (isSn ? " (挂起)" : (m.hidden_in_t3 ? " (隐藏)" : ""));
+          return `<span class="badge ${cls}" title="${esc(m.key)}">${esc(nm)}${suf}</span>`;
+        }).join("");
+
+        const p = rep.personalization;
+        const t = rep.telemetry_7d;
         const winBadge = t.runs === 0
           ? `<span class="badge b-neutral">暂无质量记录</span>`
           : `<span class="badge ${t.win_rate_pct >= 80 ? 'b-ok' : (t.win_rate_pct >= 55 ? 'b-warn' : 'b-err')}">${t.win_rate_pct}% (${t.passes}/${t.runs})</span>`;
@@ -634,14 +770,17 @@
           (t.quota_events > 0 ? `<span class="badge b-info" title="已从胜率分母无损剔除">限额绕行×${t.quota_events}</span>` : "") +
           (t.shortcut_fails > 0 ? `<span class="badge b-err">偷懒拦截 ${t.shortcut_fails}</span>` : "") +
           (t.http_429 > 0 ? `<span class="badge b-warn">429×${t.http_429}</span>` : "") +
-          (m.hidden_in_t3 ? `<span class="badge b-neutral">T3 已隐藏</span>` : "") +
-          (!m.enabled ? `<span class="badge b-err">实例已禁用</span>` : "");
+          (!anyEnabled ? `<span class="badge b-err">全部实例已禁用</span>` : "");
 
-        const srcBadges = m.sources.map(s => `<span class="badge b-neutral">${esc(s)}</span>`).join("");
-        const effStr = m.allowed_efforts.filter(e => !p.banned_efforts.includes(e)).join("/");
-        const quotaStateHtml = isSn
-          ? `<span class="badge b-warn">挂起至 ${esc(sn.reset_at)} (${fmtRem(sn.remaining_minutes)})</span>`
-          : tierBadgeHtml(m.subscription_tier);
+        const srcSet = Array.from(new Set(members.flatMap(m => m.sources || [])));
+        const srcBadges = srcSet.map(s => `<span class="badge b-neutral">${esc(s)}</span>`).join("");
+        const effStr = (rep.allowed_efforts || []).filter(e => !p.banned_efforts.includes(e)).join("/");
+
+        const tiers = Array.from(new Set(members.map(m => m.subscription_tier || "standard")));
+        const quotaStateHtml = allSnoozed && rep.quota_snooze_info
+          ? `<span class="badge b-warn">全部挂起至 ${esc(rep.quota_snooze_info.reset_at)} (${fmtRem(rep.quota_snooze_info.remaining_minutes)})</span>`
+          : tiers.map(tr => tierBadgeHtml(tr)).join("") +
+            (snoozedCount > 0 ? `<span class="badge b-warn">${snoozedCount}/${members.length} 实例挂起中</span>` : "");
 
         const domHtml = p.preferred_domains.map(d => `<span class="badge b-info">+${esc(d)}</span>`).join("") +
                         p.avoid_domains.map(d => `<span class="badge b-warn">-${esc(d)}</span>`).join("");
@@ -652,45 +791,75 @@
           ? `<div style="font-size:12px;margin-top:3px;color:var(--muted);"><strong>审(${p.review_word_count}w):</strong> ${esc(p.review_rules.join(" | "))}</div>`
           : "";
 
-        const snoozeActionBtn = isSn
-          ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('${esc(sn.scope)}')">恢复</button>`
-          : `<button type="button" class="sm warn-btn" onclick="quickSnooze('${esc(m.key)}', '5h')" title="仅挂起此模型 5 小时，不影响同实例其他模型">挂起 5h</button>`;
+        const isExpanded = !isSingle && EXPANDED_MODELS.has(mid);
+        const expandBtn = isSingle
+          ? ""
+          : `<button type="button" class="sm" onclick="toggleExpandModel('${esc(mid)}')">${isExpanded ? "收起实例" : `展开实例 (${members.length})`}</button>`;
+        const singleSnoozeBtn = isSingle
+          ? (allSnoozed && rep.quota_snooze_info
+              ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('${esc(rep.quota_snooze_info.scope)}')">恢复</button>`
+              : `<button type="button" class="sm warn-btn" onclick="quickSnooze('${esc(rep.key)}', '5h')" title="仅挂起此模型 5 小时，不影响同实例其他模型">挂起 5h</button>`)
+          : "";
 
-        const roleControlsHtml = `<div class="role-cell">
-          <label class="role-chk" title="勾选后，当你在 T3 顶层选中该模型时允许调用 dispatch_plan 调度同级或下级子模型">
-            <input type="checkbox" ${m.can_orchestrate ? 'checked' : ''} ${!m.enabled ? 'disabled' : ''} onchange="toggleModelRole('${esc(m.key)}', 'can_orchestrate', this.checked)">
-            <span>允许做主控</span>
-          </label>
-          <label class="role-chk" title="勾选后，允许 dispatch_plan 与跨家族终验把该模型选为执行子代理">
-            <input type="checkbox" ${m.can_delegate ? 'checked' : ''} ${!m.enabled ? 'disabled' : ''} onchange="toggleModelRole('${esc(m.key)}', 'can_delegate', this.checked)">
-            <span>允许做子模型</span>
-          </label>
-          <select aria-label="能力水位" onchange="changeModelTier('${esc(m.key)}', Number(this.value))" style="font-size:11.5px; padding:3px 6px;">
-            <option value="3" ${capTier === 3 ? 'selected' : ''}>能力: T3 旗舰架构</option>
-            <option value="2" ${capTier === 2 ? 'selected' : ''}>能力: T2 主力工程</option>
-            <option value="1" ${capTier === 1 ? 'selected' : ''}>能力: T1 轻量快扫</option>
-          </select>
-        </div>`;
-
-        return `<tr class="${isSn ? 'row-snoozed' : ''}">
+        rows.push(`<tr class="${allSnoozed ? 'row-snoozed' : ''}">
           <td>
-            <div><strong>${esc(m.instance_display_name || instDisplayName(m.instance_id))}</strong> <span class="mono" style="color:var(--muted);">·</span> <span class="mono">${esc(m.model_id)}</span></div>
-            <div style="font-size:11.5px;color:var(--muted);">${esc(m.family)} · ≤${m.max_input_k}K${m.role_customized ? ' · <span style="color:var(--accent)">已自定义角色</span>' : ''}</div>
+            <div><strong><span class="mono">${esc(mid)}</span></strong></div>
+            <div style="font-size:11.5px;color:var(--muted);">${esc(rep.family)} · ≤${maxCtx}K${anyCustomized ? ' · <span style="color:var(--accent)">已自定义角色</span>' : ''}${roleMixed ? ' · <span style="color:var(--warn)">部分实例不同</span>' : ''}</div>
+            <div class="inst-chips">${instChips}</div>
           </td>
-          <td>${roleControlsHtml}</td>
+          <td>${renderRoleControlsHtml(groupTarget, groupRoleState, !anyEnabled, roleMixed)}</td>
           <td><div>${quotaStateHtml}</div><div style="margin-top:3px;">${srcBadges} <span class="mono" style="font-size:11.5px;color:var(--muted);">档位:${esc(effStr)}</span></div></td>
           <td>${winBadge}<div>${warnBadges}</div></td>
           <td style="max-width:290px;">${domHtml ? `<div style="margin-bottom:4px;">${domHtml}</div>` : ''}${rulesHtml}${revHtml}</td>
           <td>
             <div style="display:flex; gap:5px; flex-wrap:wrap;">
-              <button type="button" class="sm" onclick="openPromptModal('${esc(m.key)}')">定制提示</button>
-              ${snoozeActionBtn}
+              <button type="button" class="sm" onclick="openPromptModal('${esc(groupTarget)}')">定制提示</button>
+              ${singleSnoozeBtn}
+              ${expandBtn}
             </div>
           </td>
-        </tr>`;
-      });
+        </tr>`);
 
-      document.getElementById("tbody-models").innerHTML = rows.join("") || `<tr><td colspan="6" style="color:var(--muted);">没有匹配的注册模型</td></tr>`;
+        if (isExpanded) {
+          for (const m of members) {
+            const sn = m.quota_snooze_info;
+            const isSn = Boolean(m.quota_snoozed && sn);
+            const nm = m.instance_display_name || instDisplayName(m.instance_id);
+            const mQuota = isSn
+              ? `<span class="badge b-warn">挂起至 ${esc(sn.reset_at)} (${fmtRem(sn.remaining_minutes)})</span>`
+              : tierBadgeHtml(m.subscription_tier);
+            const mSnBtn = isSn
+              ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('${esc(sn.scope)}')">恢复</button>`
+              : `<button type="button" class="sm warn-btn" onclick="quickSnooze('${esc(m.key)}', '5h')">挂起 5h</button>`;
+            const mStatus = (!m.enabled ? `<span class="badge b-err">实例已禁用</span>` : "") +
+                            (m.hidden_in_t3 ? `<span class="badge b-neutral">T3 已隐藏</span>` : "");
+            rows.push(`<tr class="sub-row ${isSn ? 'row-snoozed' : ''}">
+              <td>
+                <div>↳ <strong>${esc(nm)}</strong> ${mStatus}</div>
+                <div class="mono" style="font-size:11px;color:var(--muted);">${esc(m.key)}</div>
+              </td>
+              <td>${renderRoleControlsHtml(m.key, m, !m.enabled, false)}</td>
+              <td>${mQuota}</td>
+              <td style="color:var(--muted);font-size:11.5px;">单实例覆盖</td>
+              <td style="color:var(--muted);font-size:11.5px;">可单独覆盖该实例的角色或挂起配额</td>
+              <td>
+                <div style="display:flex; gap:5px; flex-wrap:wrap;">
+                  <button type="button" class="sm" onclick="openPromptModal('${esc(m.key)}')">实例提示</button>
+                  ${mSnBtn}
+                </div>
+              </td>
+            </tr>`);
+          }
+        }
+      }
+
+      const hiddenUnrouted = !showUnrouted
+        ? STATE.models.filter(m => (showDisabled || m.enabled) && !(m.sources || []).includes("routing.toml") && !m.role_customized).length
+        : 0;
+      const emptyMsg = hiddenUnrouted > 0
+        ? `没有匹配的已配置模型（已默认隐藏 ${hiddenUnrouted} 条未纳入 routing.toml 的发现模型，可勾选上方复选框查看）`
+        : "没有匹配的注册模型";
+      document.getElementById("tbody-models").innerHTML = rows.join("") || `<tr><td colspan="6" style="color:var(--muted);">${emptyMsg}</td></tr>`;
     }
 
     async function toggleModelRole(targetKey, field, checkedVal) {

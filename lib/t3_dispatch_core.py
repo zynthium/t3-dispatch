@@ -1509,6 +1509,8 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
         if not mid:
             continue
         key = f"{iid}:{mid}"
+        if key not in catalog and iid not in t3_info["instances"] and not cap_m.get("enabled", True):
+            continue
         base_cfg = routing_models.get(mid, {})
         fam = str(base_cfg.get("family") or infer_family(mid, t3p)).lower()
         hidden = mid in t3_info["hidden_models"].get(iid, set())

@@ -310,7 +310,8 @@ try:
     # 1. GET / HTML dashboard
     html = urllib.request.urlopen(f"{url}/", timeout=5).read().decode("utf-8")
     assert token in html and "允许做主控" in html and "允许做子模型" in html
-    assert "instDisplayName" in html and "formatScopeDisplay" in html
+    assert "instDisplayName" in html and "formatScopeDisplay" in html and "q-show-disabled" in html
+    assert "q-show-unrouted" in html and "toggleExpandModel" in html
 
     # 2. GET /api/state
     st = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode("utf-8"))
@@ -1139,6 +1140,7 @@ json.dump({
         "antigravity": {"driver": "antigravity", "enabled": True},
         "antigravity_slim": {"driver": "antigravity", "displayName": "AG Slim", "enabled": True},
         "antigravity_unsynced": {"driver": "antigravity", "displayName": "AG Unsynced", "enabled": True},
+        "configured_off": {"driver": "claudeAgent", "enabled": False},
     }
 }, open(s11, "w"))
 core.save_capabilities_snapshot({"providers": [
@@ -1146,6 +1148,10 @@ core.save_capabilities_snapshot({"providers": [
      "models": [{"id": "gemini-helium"}, {"id": "gemini-4-neon"}]},
     {"providerInstanceId": "antigravity_slim", "driverKind": "antigravity", "canRunChildTask": True,
      "models": [{"id": "gemini-helium"}]},
+    {"providerInstanceId": "unconfigured_off", "driverKind": "fx", "enabled": False, "canRunChildTask": False,
+     "models": [{"id": "default"}]},
+    {"providerInstanceId": "configured_off", "driverKind": "claude", "enabled": False, "canRunChildTask": False,
+     "models": [{"id": "claude-sonnet-5-5"}]},
 ]}, state_dir=s10, t3_settings_path=s11)
 reg11 = core.build_registered_models_catalog(state_dir=s10, t3_settings_path=s11)
 by_inst11 = {}
@@ -1154,6 +1160,8 @@ for m in reg11["models"]:
 assert by_inst11["antigravity"] == {"gemini-helium", "gemini-4-neon"}, by_inst11["antigravity"]
 assert by_inst11["antigravity_slim"] == {"gemini-helium"}, by_inst11["antigravity_slim"]
 assert {"gemini-helium", "gemini-4-neon", "gemini-4-carbon"} <= by_inst11["antigravity_unsynced"], by_inst11["antigravity_unsynced"]
+assert "unconfigured_off" not in by_inst11, by_inst11
+assert by_inst11["configured_off"] == {"claude-sonnet-5-5"}, by_inst11.get("configured_off")
 inst_map11 = {i["instance_id"]: i for i in reg11["instances"]}
 assert inst_map11["antigravity_slim"]["model_count"] == 1, inst_map11["antigravity_slim"]
 blocked_slim = call("dispatch_plan", {"caller_model": "antigravity:gemini-4-neon", "goal": "x",
