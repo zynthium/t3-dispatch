@@ -791,8 +791,13 @@ def sync_provider_skill_symlinks(state_dir=None, runtime_dir=None, t3_settings_p
                 cur = os.readlink(dst_path)
                 if os.path.abspath(cur) == os.path.abspath(src_dir):
                     return True
-                os.unlink(dst_path)
-            os.symlink(src_dir, dst_path)
+            tmp_path = os.path.join(os.path.dirname(dst_path), f".{os.path.basename(dst_path)}.tmp-{os.getpid()}-{threading.get_ident()}")
+            try:
+                os.symlink(src_dir, tmp_path)
+                os.replace(tmp_path, dst_path)
+            finally:
+                if os.path.islink(tmp_path):
+                    os.unlink(tmp_path)
             return True
         if os.path.islink(dst_path):
             os.unlink(dst_path)

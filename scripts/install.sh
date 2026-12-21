@@ -17,6 +17,31 @@ AUDIT_RUNTIME_DIR="${RUNTIME_DIR}-audit"
 STATE_DIR="${T3_DISPATCH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/t3-dispatch}"
 BIN_DIR="${T3_DISPATCH_BIN_DIR:-$HOME/.local/bin}"
 TS="$(date +%Y%m%d-%H%M%S)"
+STAGE_DIRS=()
+SWAP_COMMITTED=1
+RUNTIME_PREV=""
+AUDIT_PREV=""
+RUNTIME_HAD_OLD=0
+AUDIT_HAD_OLD=0
+RUNTIME_NEW=0
+AUDIT_NEW=0
+
+cleanup_stages() {
+  set +e
+  local path
+  if [[ "$SWAP_COMMITTED" -eq 0 ]]; then
+    if [[ "$RUNTIME_NEW" -eq 1 && ( -e "$RUNTIME_DIR" || -L "$RUNTIME_DIR" ) ]]; then rm -rf "$RUNTIME_DIR"; fi
+    if [[ "$RUNTIME_HAD_OLD" -eq 1 && ( -e "$RUNTIME_PREV" || -L "$RUNTIME_PREV" ) ]]; then mv "$RUNTIME_PREV" "$RUNTIME_DIR"; fi
+    if [[ -n "$AUDIT_PREV" ]]; then
+      if [[ "$AUDIT_NEW" -eq 1 && ( -e "$AUDIT_RUNTIME_DIR" || -L "$AUDIT_RUNTIME_DIR" ) ]]; then rm -rf "$AUDIT_RUNTIME_DIR"; fi
+      if [[ "$AUDIT_HAD_OLD" -eq 1 && ( -e "$AUDIT_PREV" || -L "$AUDIT_PREV" ) ]]; then mv "$AUDIT_PREV" "$AUDIT_RUNTIME_DIR"; fi
+    fi
+  fi
+  for path in "${STAGE_DIRS[@]+"${STAGE_DIRS[@]}"}"; do
+    [[ -n "$path" ]] && rm -rf "$path"
+  done
+}
+trap cleanup_stages EXIT
 
 LINK_MODE=0
 SYNC_ONLY=0
@@ -236,6 +261,12 @@ done
 echo "==> Installing t3-dispatch runtime (MCP + Web UI + Thin Skill) to: $RUNTIME_DIR"
 run mkdir -p "$(dirname "$RUNTIME_DIR")"
 
+seed_if_missing "$SRC_SKILL/templates/channels.example.toml" "$STATE_DIR/channels.toml"
+seed_if_missing "$SRC_SKILL/templates/routing.example.toml" "$STATE_DIR/routing.toml"
+seed_if_missing "$SRC_SKILL/templates/model-prompts.example.toml" "$STATE_DIR/model-prompts.toml"
+seed_if_missing "$SRC_SKILL/templates/quirks.example.toml" "$STATE_DIR/quirks.toml"
+seed_if_missing "$SRC_SKILL/templates/inbox-readme.md" "$STATE_DIR/inbox/README.md"
+
 if [[ "$LINK_MODE" -eq 1 ]]; then
   run mkdir -p "$SRC_SKILL/scripts" "$SRC_SKILL/lib" "$SRC_SKILL/bin"
   for s in compile.sh verify-diff.sh collect-diff.sh doctor.sh install.sh uninstall.sh; do
@@ -249,25 +280,27 @@ if [[ "$LINK_MODE" -eq 1 ]]; then
   done
   safe_link_outside_scan_root "runtime-root" "$SRC_SKILL" "$RUNTIME_DIR"
 else
-  if [[ -L "$RUNTIME_DIR" ]]; then
-    run rm -f "$RUNTIME_DIR"
-  elif [[ -d "$RUNTIME_DIR" ]]; then
-    run rm -rf "$RUNTIME_DIR"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    RUNTIME_STAGE="$(dirname "$RUNTIME_DIR")/.t3-dispatch-stage-$TS"
+  else
+    RUNTIME_STAGE="$(mktemp -d "$(dirname "$RUNTIME_DIR")/.t3-dispatch-stage.XXXXXX")"
+    chmod 755 "$RUNTIME_STAGE"
+    STAGE_DIRS+=("$RUNTIME_STAGE")
   fi
-  run cp -R "$SRC_SKILL" "$RUNTIME_DIR"
-  run mkdir -p "$RUNTIME_DIR/scripts" "$RUNTIME_DIR/lib" "$RUNTIME_DIR/bin"
+  run cp -R "$SRC_SKILL/." "$RUNTIME_STAGE/"
+  run mkdir -p "$RUNTIME_STAGE/scripts" "$RUNTIME_STAGE/lib" "$RUNTIME_STAGE/bin"
   for s in compile.sh verify-diff.sh collect-diff.sh doctor.sh install.sh uninstall.sh; do
     if [[ -f "$SCRIPT_DIR/$s" ]]; then
-      run cp "$SCRIPT_DIR/$s" "$RUNTIME_DIR/scripts/$s"
-      run chmod +x "$RUNTIME_DIR/scripts/$s"
+      run cp "$SCRIPT_DIR/$s" "$RUNTIME_STAGE/scripts/$s"
+      run chmod +x "$RUNTIME_STAGE/scripts/$s"
     fi
   done
   for lf in t3_dispatch_core.py mcp_server.py web_ui.py ui_index.html; do
-    run cp "$REPO_ROOT/lib/$lf" "$RUNTIME_DIR/lib/$lf"
+    run cp "$REPO_ROOT/lib/$lf" "$RUNTIME_STAGE/lib/$lf"
   done
   for bf in t3-dispatch t3-dispatch-mcp; do
-    run cp "$REPO_ROOT/bin/$bf" "$RUNTIME_DIR/bin/$bf"
-    run chmod +x "$RUNTIME_DIR/bin/$bf"
+    run cp "$REPO_ROOT/bin/$bf" "$RUNTIME_STAGE/bin/$bf"
+    run chmod +x "$RUNTIME_STAGE/bin/$bf"
   done
 fi
 
@@ -275,12 +308,42 @@ if [[ -d "$SRC_AUDIT_SKILL" ]]; then
   if [[ "$LINK_MODE" -eq 1 ]]; then
     safe_link_outside_scan_root "audit-runtime-root" "$SRC_AUDIT_SKILL" "$AUDIT_RUNTIME_DIR"
   else
-    if [[ -L "$AUDIT_RUNTIME_DIR" ]]; then
-      run rm -f "$AUDIT_RUNTIME_DIR"
-    elif [[ -d "$AUDIT_RUNTIME_DIR" ]]; then
-      run rm -rf "$AUDIT_RUNTIME_DIR"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      AUDIT_STAGE="$(dirname "$AUDIT_RUNTIME_DIR")/.t3-dispatch-audit-stage-$TS"
+    else
+      AUDIT_STAGE="$(mktemp -d "$(dirname "$AUDIT_RUNTIME_DIR")/.t3-dispatch-audit-stage.XXXXXX")"
+      chmod 755 "$AUDIT_STAGE"
+      STAGE_DIRS+=("$AUDIT_STAGE")
     fi
-    run cp -R "$SRC_AUDIT_SKILL" "$AUDIT_RUNTIME_DIR"
+    run cp -R "$SRC_AUDIT_SKILL/." "$AUDIT_STAGE/"
+  fi
+fi
+
+echo "==> Compiling thin trigger SKILL.md & validating budgets"
+if [[ "$LINK_MODE" -eq 1 ]]; then
+  run "$RUNTIME_DIR/scripts/compile.sh" --skill-dir "$RUNTIME_DIR" --state-dir "$STATE_DIR"
+else
+  run "$RUNTIME_STAGE/scripts/compile.sh" --skill-dir "$RUNTIME_STAGE" --runtime-skill-dir "$RUNTIME_DIR" --state-dir "$STATE_DIR" --out "$RUNTIME_STAGE/SKILL.md"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] swap staged runtime into $RUNTIME_DIR"
+  else
+  RUNTIME_PREV="${RUNTIME_DIR}.prev-${TS}-$$"
+  AUDIT_PREV="${AUDIT_RUNTIME_DIR}.prev-${TS}-$$"
+  SWAP_COMMITTED=0
+  if [[ -e "$RUNTIME_DIR" || -L "$RUNTIME_DIR" ]]; then
+    if mv "$RUNTIME_DIR" "$RUNTIME_PREV"; then RUNTIME_HAD_OLD=1; else SWAP_COMMITTED=1; exit 1; fi
+  fi
+  if mv "$RUNTIME_STAGE" "$RUNTIME_DIR"; then RUNTIME_NEW=1; else exit 1; fi
+  if [[ -n "${AUDIT_STAGE:-}" ]]; then
+    if [[ -e "$AUDIT_RUNTIME_DIR" || -L "$AUDIT_RUNTIME_DIR" ]]; then
+      if mv "$AUDIT_RUNTIME_DIR" "$AUDIT_PREV"; then AUDIT_HAD_OLD=1; else exit 1; fi
+    fi
+    if mv "$AUDIT_STAGE" "$AUDIT_RUNTIME_DIR"; then AUDIT_NEW=1; else exit 1; fi
+  fi
+  SWAP_COMMITTED=1
+  STAGE_DIRS=()
+  [[ -z "$RUNTIME_PREV" ]] || rm -rf "$RUNTIME_PREV"
+  [[ -z "$AUDIT_PREV" ]] || rm -rf "$AUDIT_PREV"
   fi
 fi
 
@@ -288,15 +351,6 @@ fi
 run mkdir -p "$BIN_DIR"
 run ln -sfn "$RUNTIME_DIR/bin/t3-dispatch" "$BIN_DIR/t3-dispatch"
 run ln -sfn "$RUNTIME_DIR/bin/t3-dispatch-mcp" "$BIN_DIR/t3-dispatch-mcp"
-
-seed_if_missing "$SRC_SKILL/templates/channels.example.toml" "$STATE_DIR/channels.toml"
-seed_if_missing "$SRC_SKILL/templates/routing.example.toml" "$STATE_DIR/routing.toml"
-seed_if_missing "$SRC_SKILL/templates/model-prompts.example.toml" "$STATE_DIR/model-prompts.toml"
-seed_if_missing "$SRC_SKILL/templates/quirks.example.toml" "$STATE_DIR/quirks.toml"
-seed_if_missing "$SRC_SKILL/templates/inbox-readme.md" "$STATE_DIR/inbox/README.md"
-
-echo "==> Compiling thin trigger SKILL.md & validating budgets"
-run "$RUNTIME_DIR/scripts/compile.sh" --skill-dir "$RUNTIME_DIR" --state-dir "$STATE_DIR"
 
 # 5. Selective Orchestrator-Provider Symlinking & Multi-Agent Global Rule Injection
 if [[ "$ENABLE_AGENTS" -eq 1 ]]; then

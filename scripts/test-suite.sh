@@ -106,6 +106,9 @@ grep -q "<!-- T3_DISPATCH_START -->" "$H1/.codex/AGENTS.md" || die "Missing mana
 
 skill_bytes="$(wc -c < "$H1/.local/share/t3-dispatch/SKILL.md" | tr -d ' ')"
 [[ "$skill_bytes" -lt 3000 ]] || die "Expected ultra-thin SKILL.md (<3000 bytes), got $skill_bytes"
+grep -Fq "$H1/.local/share/t3-dispatch/scripts/verify-diff.sh" "$H1/.local/share/t3-dispatch/SKILL.md" \
+  || die "compiled SKILL.md does not contain final runtime path"
+if grep -Fq '.t3-dispatch-stage.' "$H1/.local/share/t3-dispatch/SKILL.md"; then die "compiled SKILL.md leaked staging path"; fi
 
 doc_out="$(HOME="$H1" T3_DISPATCH_HOME="$H1/.local/share/t3-dispatch" \
   T3_DISPATCH_STATE_DIR="$H1/.config/t3-dispatch" \
@@ -116,6 +119,73 @@ echo "$doc_out" | grep -q "WARN=0 FAIL=0" || die "doctor failed: $doc_out"
 echo "$doc_out" | grep -q "customModels=2" || die "doctor missed T3 customModels discovery: $doc_out"
 echo "$doc_out" | grep -q "mcpRegistered=True via settings.json" || die "doctor missed legacy settings.json MCP registration: $doc_out"
 pass "Install, thin SKILL.md (${skill_bytes}B), physical isolation & doctor MCP handshake verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
+# Failed staged compilation must preserve the installed runtime and provider links.
+HF="$TMP_ROOT/home-install-fail"
+RF="$HF/custom/runtime"
+mkdir -p "$HF/.config/t3-dispatch" "$RF"
+echo "previous runtime" > "$RF/marker"
+mkdir -p "$HF/.gemini/config/skills"
+ln -s "$RF" "$HF/.gemini/config/skills/t3-dispatch"
+printf '[[models]]\nid = "broken"\n' > "$HF/.config/t3-dispatch/routing.toml"
+if HOME="$HF" T3_DISPATCH_HOME="$RF" T3_DISPATCH_STATE_DIR="$HF/.config/t3-dispatch" \
+  T3_DISPATCH_BIN_DIR="$HF/.local/bin" "$SCRIPT_DIR/install.sh" --orchestrator-providers gemini >/dev/null 2>&1; then
+  die "install should fail when existing configuration cannot compile"
+fi
+[[ "$(cat "$RF/marker")" == "previous runtime" && "$(readlink "$HF/.gemini/config/skills/t3-dispatch")" == "$RF" ]] || die "compile failure damaged runtime or provider symlink"
+[[ -z "$(find "$HF/custom" -maxdepth 1 \( -name '.t3-dispatch-stage.*' -o -name '*.prev-*' \) -print -quit)" ]] || die "compile failure leaked staging/prev directories"
+pass "staged install compile failure preserved runtime and links without leftovers"
+PASS_SUITES=$((PASS_SUITES + 1))
+
+python3 - "$REPO_ROOT/lib" "$H1" <<'PYEOF'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+home = sys.argv[2]
+os.environ["HOME"] = home
+state = f"{home}/.config/t3-dispatch"
+current = f"{home}/.local/share/t3-dispatch"
+replacement = f"{home}/replacement-runtime"
+os.makedirs(replacement, exist_ok=True)
+os.environ["T3_SETTINGS_PATH"] = f"{home}/.t3/userdata/settings.json"
+link = f"{home}/.gemini/config/skills/t3-dispatch"
+os.unlink(link)
+os.symlink(current, link)
+protected = f"{home}/.agents/skills/t3-dispatch"
+if os.path.islink(protected): os.unlink(protected)
+elif os.path.isdir(protected):
+    import shutil
+    shutil.rmtree(protected)
+os.makedirs(protected, exist_ok=True)
+real_replace = os.replace
+seen = []
+real_catalog = core.build_registered_models_catalog
+core.build_registered_models_catalog = lambda **kwargs: {
+    "models": [
+        {"enabled": True, "can_orchestrate": True, "t3_provider": "antigravity"},
+        {"enabled": True, "can_orchestrate": True, "t3_provider": "codex"},
+    ]
+}
+def checked_replace(src, dst):
+    if dst == link:
+        assert os.path.islink(dst), "old provider link disappeared before atomic replace"
+        seen.append(True)
+    return real_replace(src, dst)
+os.replace = checked_replace
+try:
+    core.sync_provider_skill_symlinks(state_dir=state, runtime_dir=replacement,
+        t3_settings_path=f"{home}/.t3/userdata/settings.json")
+finally:
+    os.replace = real_replace
+    core.build_registered_models_catalog = real_catalog
+assert seen and os.path.realpath(link) == replacement, (seen, os.readlink(link))
+assert os.path.isdir(protected) and not os.path.islink(protected), "non-symlink provider directory was replaced"
+assert not [name for name in os.listdir(os.path.dirname(link)) if name.startswith(".t3-dispatch.tmp-")]
+assert not [name for name in os.listdir(os.path.dirname(protected)) if name.startswith(".t3-dispatch.tmp-")]
+PYEOF
+pass "provider symlink retarget is atomic, leaves no temporary link, and protects directories"
 PASS_SUITES=$((PASS_SUITES + 1))
 
 # ---------------------------------------------------------------------------
@@ -1261,6 +1331,36 @@ grep -q "^ORCH_PROVIDERS_RAW=gemini$" "$META11" || die "update reset orchestrato
 [[ ! -e "$H11/.agents/skills/t3-dispatch" ]] || die "update re-exposed skill to worker-only provider"
 [[ -L "$H11/.gemini/config/skills/t3-dispatch" ]] || die "gemini skill link lost after update"
 
+# Dry run must skip upstream pull (even when upstream is ahead) and preserve all installed artifacts.
+echo "# bump-dry-run" >> "$SEED11/README.md"
+"${G11[@]}" -C "$SEED11" commit -q -am bump-dry-run
+git -C "$SEED11" push -q "$UP11" HEAD:main
+before_dry_head="$(git -C "$H11/.local/src/t3-dispatch" rev-parse HEAD)"
+before_dry_commit="$(sed -n 's/^SOURCE_COMMIT=//p' "$META11")"
+before_dry_skill="$(sha256sum "$H11/.local/share/t3-dispatch/SKILL.md" | awk '{print $1}')"
+dry_update="$(env11 "$H11/.local/bin/t3-dispatch" update --dry-run 2>&1)" || die "update --dry-run failed: $dry_update"
+[[ "$(git -C "$H11/.local/src/t3-dispatch" rev-parse HEAD)" == "$before_dry_head" ]] || die "update --dry-run pulled upstream commit"
+[[ "$(sed -n 's/^SOURCE_COMMIT=//p' "$META11")" == "$before_dry_commit" ]] || die "update --dry-run mutated install metadata"
+[[ "$(sha256sum "$H11/.local/share/t3-dispatch/SKILL.md" | awk '{print $1}')" == "$before_dry_skill" ]] || die "update --dry-run changed runtime"
+echo "$dry_update" | grep -q '\[dry-run\]' || die "update --dry-run did not reach install.sh"
+if echo "$dry_update" | grep -Eq '==> Updated t3-dispatch|==> Running doctor'; then
+  die "update --dry-run emitted non-dry-run banners: $dry_update"
+fi
+
+# Custom paths stored in install metadata survive updates when environment overrides are absent.
+RCUSTOM="$H11/custom/runtime"
+BCUSTOM="$H11/custom/bin"
+env11 env T3_DISPATCH_HOME="$RCUSTOM" T3_DISPATCH_BIN_DIR="$BCUSTOM" \
+  "$H11/.local/src/t3-dispatch/scripts/install.sh" --orchestrator-providers gemini >/dev/null
+custom_update="$(env HOME="$H11" XDG_CONFIG_HOME="$H11/.config" XDG_DATA_HOME="$H11/.local/share" \
+  T3_SETTINGS_PATH="$H11/.t3/userdata/settings.json" "$BCUSTOM/t3-dispatch" update 2>&1)" || die "custom-path update failed: $custom_update"
+grep -q "^RUNTIME_DIR=$RCUSTOM$" "$META11" || die "update lost custom RUNTIME_DIR"
+grep -q "^BIN_DIR=$BCUSTOM$" "$META11" || die "update lost custom BIN_DIR"
+[[ "$(readlink "$BCUSTOM/t3-dispatch")" == "$RCUSTOM/bin/t3-dispatch" && -f "$RCUSTOM/SKILL.md" ]] || die "custom-path update did not install to recorded paths"
+[[ "$(git -C "$H11/.local/src/t3-dispatch" rev-parse HEAD)" != "$before_dry_head" ]] || die "real update after dry-run did not pull pending upstream commit"
+# Restore the suite's original paths before the uninstall assertions below.
+env11 "$H11/.local/src/t3-dispatch/scripts/install.sh" --orchestrator-providers gemini >/dev/null
+
 # A foreign symlink at a skill path must survive uninstall.
 mkdir -p "$H11/.agents/skills" "$TMP_ROOT/foreign11"
 ln -s "$TMP_ROOT/foreign11" "$H11/.agents/skills/t3-dispatch"
@@ -1310,7 +1410,7 @@ env11 "$H11/.local/bin/t3-dispatch" uninstall --yes --purge >/dev/null
 [[ ! -e "$H11/.local/share/t3-dispatch" && ! -e "$H11/.local/bin/t3-dispatch" ]] || die "--purge left runtime"
 ls "$H11"/t3-dispatch-state-*.tar.gz >/dev/null 2>&1 || die "--purge did not write a state backup"
 tar -tzf "$H11"/t3-dispatch-state-*.tar.gz | grep -q "t3-dispatch/routing.toml" || die "backup missing routing.toml"
-pass "update (ff pull, selection kept, --check), uninstall (dry-run, --yes guard, foreign links kept, config kept) & --purge backup verified"
+pass "update (ff pull, --check/--dry-run, selection and custom paths kept), uninstall & --purge verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
 # ---------------------------------------------------------------------------

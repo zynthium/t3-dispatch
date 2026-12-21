@@ -31,14 +31,17 @@ case "$SUBCMD" in
     META_FILE="$STATE_DIR/.install-meta.env"
     meta() { [[ -f "$META_FILE" ]] && sed -n "s/^$1=//p" "$META_FILE" | tail -n 1 || true; }
     CHECK_ONLY=0
+    DRY_RUN=0
     PASS_ARGS=()
     for a in "$@"; do
       case "$a" in
         --check) CHECK_ONLY=1 ;;
+        --dry-run) DRY_RUN=1; PASS_ARGS+=(--dry-run) ;;
         -h|--help)
-          echo "Usage: t3-dispatch update [--check] [install.sh options, e.g. --orchestrator-providers gemini]"
+          echo "Usage: t3-dispatch update [--check] [--dry-run] [install.sh options, e.g. --orchestrator-providers gemini]"
           echo "  Pulls the source checkout (fast-forward only), re-runs install.sh with the previous"
           echo "  orchestrator selection, then runs doctor. --check only reports whether an update exists."
+          echo "  --dry-run skips git pull and doctor, and previews install.sh actions without writing."
           exit 0 ;;
         *) PASS_ARGS+=("$a") ;;
       esac
@@ -57,12 +60,16 @@ case "$SUBCMD" in
       exit 1
     fi
     LINK="$(meta LINK_MODE)"
+    RUNTIME_OVERRIDE="${T3_DISPATCH_HOME:-$(meta RUNTIME_DIR)}"
+    BIN_OVERRIDE="${T3_DISPATCH_BIN_DIR:-$(meta BIN_DIR)}"
     OLD="$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)"
     INSTALLED="$(meta SOURCE_COMMIT)"
     if [[ "$LINK" == "1" ]]; then
       echo "==> Dev (--link) install at $SRC: not pulling; refreshing links only."
       [[ "$CHECK_ONLY" -eq 1 ]] && exit 0
       PASS_ARGS=(--link "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}")
+    elif [[ "$DRY_RUN" -eq 1 && "$CHECK_ONLY" -eq 0 ]]; then
+      echo "==> Dry run: skipping git pull for $SRC"
     elif git -C "$SRC" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
       git -C "$SRC" fetch --quiet
       BEHIND="$(git -C "$SRC" rev-list --count 'HEAD..@{u}')"
@@ -85,12 +92,19 @@ case "$SUBCMD" in
       [[ "$CHECK_ONLY" -eq 1 ]] && exit 0
     fi
     NEW="$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-    "$SRC/scripts/install.sh" "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}"
-    echo "==> Updated t3-dispatch: ${INSTALLED:-$OLD} -> $NEW"
-    echo "==> Running doctor"
-    UPD_BIN="$(meta BIN_DIR)"
-    "${UPD_BIN:-$HOME/.local/bin}/t3-dispatch" doctor || echo "(doctor reported issues; see above)"
-    echo "Start a new T3 chat to load the updated skills and MCP tools."
+    update_env=(HOME="$HOME")
+    [[ -n "$RUNTIME_OVERRIDE" ]] && update_env+=(T3_DISPATCH_HOME="$RUNTIME_OVERRIDE")
+    [[ -n "$BIN_OVERRIDE" ]] && update_env+=(T3_DISPATCH_BIN_DIR="$BIN_OVERRIDE")
+    env "${update_env[@]}" "$SRC/scripts/install.sh" "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "==> Dry run complete; no changes were made."
+    else
+      echo "==> Updated t3-dispatch: ${INSTALLED:-$OLD} -> $NEW"
+      echo "==> Running doctor"
+      env "${update_env[@]}" \
+        "${BIN_OVERRIDE:-$HOME/.local/bin}/t3-dispatch" doctor || echo "(doctor reported issues; see above)"
+      echo "Start a new T3 chat to load the updated skills and MCP tools."
+    fi
     ;;
   models)
     exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
