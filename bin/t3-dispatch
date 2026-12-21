@@ -123,8 +123,8 @@ print(
     f"orchestrators={orch_cnt}, workers={work_cnt}, 7d_runs={reg['telemetry_total_runs_7d']}, "
     f"7d_quota_reroutes={q_ev}, active_snoozes={sn_cnt})"
 )
-print(f"{'Instance:Model':<36} | {'Cap':<3} | {'Roles':<9} | {'SubTier':<8} | {'Quota Status':<18} | {'7d Win%':<11} | {'Prompt'}")
-print("-" * 108)
+print(f"{'Instance:Model':<36} | {'Cap':<3} | {'Roles':<9} | {'Prio':<5} | {'SubTier':<8} | {'Quota Status':<18} | {'7d Win%':<11} | {'Prompt'}")
+print("-" * 116)
 for m in reg["models"]:
     if m["hidden_in_t3"] and not m.get("role_customized") and "--all" not in sys.argv[2:]:
         continue
@@ -133,13 +133,14 @@ for m in reg["models"]:
     p = m["personalization"]
     p_str = f"{p['edit_word_count']}w" if p["edit_word_count"] else "-"
     tier = m.get("subscription_tier", "standard")
+    prio_str = f"P{m.get('instance_priority', 100)}"
     cap_lbl = m.get("capability_tier_label", "T2")
     o_flag = "O" if m.get("can_orchestrate") else "-"
     w_flag = "W" if m.get("can_delegate") else "-"
     role_str = f"[{o_flag}/{w_flag}]"
     sn = m.get("quota_snooze_info")
     q_str = f"SNOOZED->{sn['reset_at'][11:16]}Z" if (m.get("quota_snoozed") and sn) else "ready"
-    print(f"{m['key']:<36} | {cap_lbl:<3} | {role_str:<9} | {tier:<8} | {q_str:<18} | {w_str:<11} | {p_str}")
+    print(f"{m['key']:<36} | {cap_lbl:<3} | {role_str:<9} | {prio_str:<5} | {tier:<8} | {q_str:<18} | {w_str:<11} | {p_str}")
 PYEOF
     ;;
   role)
@@ -239,6 +240,27 @@ if len(args) < 2:
     sys.exit(1)
 res = core.set_instance_subscription(args[0], args[1])
 print(f"==> Instance '{res['instance_id']}' subscription headroom tier set to '{res['subscription_tier']}'")
+PYEOF
+    ;;
+  priority)
+    exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+args = sys.argv[2:]
+if len(args) < 2 or args[0] in ("-h", "--help"):
+    sys.stderr.write("Usage: t3-dispatch priority <instance_id> <1..999|clear>\n")
+    sys.exit(1)
+try:
+    res = core.set_instance_priority(args[0], args[1])
+except ValueError as exc:
+    sys.stderr.write(f"ERROR: {exc}\n")
+    sys.exit(1)
+if res["priority_customized"]:
+    print(f"==> Instance '{res['instance_id']}' priority set to P{res['instance_priority']} (smaller = higher priority)")
+else:
+    print(f"==> Instance '{res['instance_id']}' priority reset to default P{res['instance_priority']}")
 PYEOF
     ;;
   doctor)
@@ -402,6 +424,7 @@ Commands:
   snooze <scope> [5h|ISO-UTC] [note]              Park a T3 instance or instance:model on Quota Snooze (0% win-rate penalty)
   unsnooze [scope|all]                            Clear Quota Snooze immediately for an instance, model, or 'all'
   sub <instance> <tier>                           Set T3 instance subscription tier (minimal | standard | premium | metered)
+  priority <instance> <1..999|clear>              Set T3 instance routing priority (1..999, smaller=higher, default 100)
   mcp                                             Run t3-dispatch-mcp stdio server (for T3 Code Settings -> Tools)
   doctor [--repo <git-dir>]                       Run T3 workbench read-only health, MCP & orphan worktree check
   update [--check] [install.sh options]           Pull source (ff-only), reinstall keeping previous provider choice, run doctor

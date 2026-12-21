@@ -124,7 +124,7 @@ TOOLS_MANIFEST = [
                     "type": "string",
                     "enum": [
                         "list_models", "set_role_policy", "set_global_policy",
-                        "snooze_quota", "clear_snooze", "set_subscription",
+                        "snooze_quota", "clear_snooze", "set_subscription", "set_instance_priority",
                         "set_prompt", "remove_prompt", "set_channel",
                         "add_inbox_note", "sync_capabilities", "weekly_digest", "help"
                     ],
@@ -156,7 +156,11 @@ CUSTOMIZE_ACTION_SCHEMAS = {
     "clear_snooze": {"target?": "instance|instance:model|all (default all)"},
     "set_subscription": {
         "target": "instance",
-        "params": {"subscription_tier": "minimal|standard|premium|metered"},
+        "params": {"subscription_tier": "minimal|standard|premium|metered", "priority?": "int 1..999 | 'clear' (smaller=higher, default 100)"},
+    },
+    "set_instance_priority": {
+        "target": "instance",
+        "params": {"priority?": "int 1..999 | 'clear' (smaller=higher, default 100)"},
     },
     "set_prompt": {
         "target": "instance:model|*:model_glob",
@@ -236,9 +240,26 @@ def _handle_customize(raw_args):
         return {"status": "cleared", **res}
 
     if act == "set_subscription":
-        res = core.set_instance_subscription(
-            instance_id=str(args.get("target") or ""),
-            tier=str(args.get("subscription_tier") or "standard"),
+        iid = str(args.get("target") or args.get("instance_id") or "")
+        has_tier = "subscription_tier" in args and args.get("subscription_tier") is not None
+        has_prio = "priority" in args or "instance_priority" in args
+        pval = args.get("priority") if "priority" in args else args.get("instance_priority")
+        if has_prio and not has_tier:
+            res = core.set_instance_priority(instance_id=iid, priority=pval)
+        else:
+            tier_val = str(args.get("subscription_tier") or "standard")
+            res = core.set_instance_subscription(
+                instance_id=iid,
+                tier=tier_val,
+                **({"priority": pval} if has_prio else {}),
+            )
+        return {"status": "saved", **res}
+
+    if act == "set_instance_priority":
+        pval = args.get("priority") if "priority" in args else args.get("instance_priority")
+        res = core.set_instance_priority(
+            instance_id=str(args.get("target") or args.get("instance_id") or ""),
+            priority=pval,
         )
         return {"status": "saved", **res}
 
@@ -259,6 +280,8 @@ def _handle_customize(raw_args):
                 "can_orchestrate": m["can_orchestrate"],
                 "can_delegate": m["can_delegate"],
                 "subscription_tier": m["subscription_tier"],
+                "instance_priority": m["instance_priority"],
+                "priority_customized": m["priority_customized"],
                 "quota_snoozed": m["quota_snoozed"],
                 "quota_snooze_info": m["quota_snooze_info"],
                 "enabled": m["enabled"],

@@ -156,9 +156,32 @@ def create_handler(csrf_token, html_template_path):
                     return
 
                 if parsed.path == "/api/subscription":
-                    res = core.set_instance_subscription(
+                    iid = str(body.get("instance_id") or "").strip()
+                    has_tier = ("subscription_tier" in body and body.get("subscription_tier") is not None) or (
+                        "tier" in body and body.get("tier") is not None
+                    )
+                    has_prio = "priority" in body or "instance_priority" in body or bool(body.get("clear_priority"))
+                    pval = None if body.get("clear_priority") else (
+                        body.get("priority") if "priority" in body else body.get("instance_priority")
+                    )
+                    if has_prio and not has_tier:
+                        res = core.set_instance_priority(instance_id=iid, priority=pval)
+                    else:
+                        res = core.set_instance_subscription(
+                            instance_id=iid,
+                            tier=str(body.get("subscription_tier") or body.get("tier") or "").strip(),
+                            **({"priority": pval} if has_prio else {}),
+                        )
+                    self._send_json(200, {"ok": True, **res})
+                    return
+
+                if parsed.path == "/api/instance-priority":
+                    pval = None if body.get("clear") else (
+                        body.get("priority") if "priority" in body else body.get("instance_priority")
+                    )
+                    res = core.set_instance_priority(
                         instance_id=str(body.get("instance_id") or "").strip(),
-                        tier=str(body.get("subscription_tier") or body.get("tier") or "").strip(),
+                        priority=pval,
                     )
                     self._send_json(200, {"ok": True, **res})
                     return

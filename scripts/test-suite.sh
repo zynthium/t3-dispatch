@@ -468,6 +468,43 @@ try:
     sub_res = ui_post("/api/subscription", {"instance_id": "claudex", "subscription_tier": "premium"})
     assert sub_res["ok"] is True and sub_res["subscription_tier"] == "premium"
 
+    # CSRF check on POST /api/instance-priority without token -> 403
+    req_prio_unauth = urllib.request.Request(
+        f"{url}/api/instance-priority",
+        data=json.dumps({"instance_id": "claudex", "priority": 15}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req_prio_unauth, timeout=5)
+        raise AssertionError("Expected 403 on unauthenticated /api/instance-priority!")
+    except urllib.error.HTTPError as herr:
+        assert herr.code == 403, herr.code
+
+    prio_res = ui_post("/api/instance-priority", {"instance_id": "claudex", "priority": 15})
+    assert prio_res["ok"] is True and prio_res["instance_priority"] == 15 and prio_res["priority_customized"] is True, prio_res
+    st_prio = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]
+    clx_inst = next(i for i in st_prio["instances"] if i["instance_id"] == "claudex")
+    assert clx_inst["instance_priority"] == 15 and clx_inst["priority_customized"] is True, clx_inst
+    assert all(m["instance_priority"] == 15 and m["priority_customized"] is True for m in st_prio["models"] if m["instance_id"] == "claudex")
+    assert "changeInstancePriority" in html and "/api/instance-priority" in html
+
+    # Invalid priority -> HTTP 400
+    req_prio_bad = urllib.request.Request(
+        f"{url}/api/instance-priority",
+        data=json.dumps({"instance_id": "claudex", "priority": 0}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-T3-Token": token},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req_prio_bad, timeout=5)
+        raise AssertionError("Expected 400 on invalid /api/instance-priority!")
+    except urllib.error.HTTPError as herr:
+        assert herr.code == 400, herr.code
+
+    prio_clr = ui_post("/api/instance-priority", {"instance_id": "claudex", "priority": "clear"})
+    assert prio_clr["ok"] is True and prio_clr["instance_priority"] == 100 and prio_clr["priority_customized"] is False, prio_clr
+
     sn_res = ui_post("/api/quota-snooze", {"scope": "antigravity:gemini-4-carbon", "reset_in": "5h", "reason": "UI test"})
     assert sn_res["ok"] is True and sn_res["snooze"]["scope"] == "antigravity:gemini-4-carbon"
 
@@ -1667,9 +1704,300 @@ assert core.infer_role_slot("检查登录页截图布局", mode="read_only") == 
 assert core.infer_role_slot("调研对比主流异步运行时官方文档", mode="read_only") == "SCANNER"
 assert core.infer_role_slot("Run codemod across 12 modules", mode="edit", anchors=["a", "b", "c", "d"]) == "SCANNER"
 assert core.infer_role_slot("Implement OAuth PKCE flow + tests", mode="edit") == "BUILDER"
+
+# 7. Multi-instance premium tie-breaking for bare preferred_model & Stage-2 cross-family critics
+import shutil, tempfile
+with tempfile.TemporaryDirectory() as tmp_prem:
+    s_prem = os.path.join(tmp_prem, "settings_prem.json")
+    st_prem = os.path.join(tmp_prem, "state_prem")
+    shutil.copytree(f"{h1}/.config/t3-dispatch", st_prem, ignore=shutil.ignore_patterns("tickets", "backups"))
+    json.dump({
+        "providerInstances": {
+            "antigravity": {"driver": "antigravity", "displayName": "Antigravity", "enabled": True},
+            "antigravity_shared": {"driver": "antigravity", "displayName": "Antigravity-Shared", "enabled": True},
+            "codex": {"driver": "codex", "displayName": "Codex", "enabled": True},
+        }
+    }, open(s_prem, "w"))
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}, {"id": "gemini-helium"}]},
+        {"providerInstanceId": "antigravity_shared", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}, {"id": "gemini-helium"}]},
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra"}, {"id": "gpt-6.1-sol"}]},
+    ]}, state_dir=st_prem, t3_settings_path=s_prem)
+    core.set_instance_subscription("antigravity", "standard", state_dir=st_prem)
+    core.set_instance_subscription("antigravity_shared", "premium", state_dir=st_prem)
+
+    p_bare = core.plan_and_lock_task(
+        caller_model="antigravity_shared:gemini-4-carbon", goal="Inspect auth flow", mode="read_only",
+        preferred_model="gemini-4-neon", state_dir=st_prem, runtime_dir=f"{h1}/.local/share/t3-dispatch",
+        t3_settings_path=s_prem,
+    )
+    assert p_bare["selected"]["key"] == "antigravity_shared:gemini-4-neon", p_bare["selected"]
+
+    p_exact = core.plan_and_lock_task(
+        caller_model="antigravity_shared:gemini-4-carbon", goal="Inspect auth flow", mode="read_only",
+        preferred_model="antigravity:gemini-4-neon", state_dir=st_prem, runtime_dir=f"{h1}/.local/share/t3-dispatch",
+        t3_settings_path=s_prem,
+    )
+    assert p_exact["selected"]["key"] == "antigravity:gemini-4-neon", p_exact["selected"]
+
+    p_rev = core.plan_and_lock_task(
+        caller_model="codex:gpt-6.3-astra", goal="Harden login check", mode="edit", role="BUILDER",
+        allow_globs=["src/auth/**"], repo_path=repo, state_dir=st_prem,
+        runtime_dir=f"{h1}/.local/share/t3-dispatch", t3_settings_path=s_prem,
+    )
+    w("src/auth/login.ts", "export function login(u: string) { return Boolean(u && u.trim()); }\n")
+    v_rev = core.verify_locked_task(
+        task_id=p_rev["task_id"], repo_path=repo, state_dir=st_prem,
+        runtime_dir=f"{h1}/.local/share/t3-dispatch", t3_settings_path=s_prem,
+    )
+    assert v_rev["passed"] is True and v_rev["needs_alt_review"] is True, v_rev
+    assert v_rev["alt_reviewer"]["key"] == "antigravity_shared:gemini-4-neon", v_rev["alt_reviewer"]
+    assert v_rev["alt_review_delegate_task_args"]["target"]["providerInstanceId"] == "antigravity_shared", v_rev["alt_review_delegate_task_args"]
+    subprocess.check_call(["git", "-C", repo, "checkout", "--", "src/auth/login.ts"], stdout=subprocess.DEVNULL)
 PYEOF
 pass "P0+P1 upgrades (contract review, batch freeze/collisions, fail-log/doom-loop, RCA artifacts, Bayesian domain & subtraction) verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
+# ---------------------------------------------------------------------------
+# Suite 13: Two-Layer Independent Routing & Explicit Provider Priority (Core, MCP, CLI, Staged JSON)
+# ---------------------------------------------------------------------------
+banner "Suite 13: Two-layer independent routing & explicit provider priority (plan, preferred, user_directive, Stage-2 critics, failover, CLI/MCP)"
+python3 - "$H1" "$REPO12" <<'PYEOF'
+import json, os, shutil, subprocess, sys, tempfile
+
+h1, repo = sys.argv[1], sys.argv[2]
+sys.path.insert(0, f"{h1}/.local/share/t3-dispatch/lib")
+import t3_dispatch_core as core
+
+rdir = f"{h1}/.local/share/t3-dispatch"
+cli_bin = f"{h1}/.local/bin/t3-dispatch"
+mcp_bin = f"{h1}/.local/bin/t3-dispatch-mcp"
+
+with tempfile.TemporaryDirectory() as tmp13:
+    s13 = os.path.join(tmp13, "state13")
+    st_json = os.path.join(tmp13, "settings13.json")
+    shutil.copytree(f"{h1}/.config/t3-dispatch", s13, ignore=shutil.ignore_patterns("tickets", "backups", "telemetry"))
+    os.makedirs(os.path.join(s13, "telemetry"), exist_ok=True)
+    # Remove any leftover quota-state from H1 so Suite 13 starts clean
+    qfile = os.path.join(s13, "quota-state.json")
+    if os.path.exists(qfile):
+        os.unlink(qfile)
+
+    json.dump({
+        "providerInstances": {
+            "antigravity": {"driver": "antigravity", "displayName": "Antigravity", "enabled": True},
+            "antigravity_shared": {"driver": "antigravity", "displayName": "Antigravity-Shared", "enabled": True},
+            "codex": {"driver": "codex", "displayName": "Codex", "enabled": True},
+            "codex_alt": {"driver": "codex", "displayName": "Codex-Alt", "enabled": True},
+        }
+    }, open(st_json, "w"))
+
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}, {"id": "gemini-4-hydrogen"}]},
+        {"providerInstanceId": "antigravity_shared", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}]},
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra"}, {"id": "gpt-6.1-sol"}]},
+        {"providerInstanceId": "codex_alt", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra"}, {"id": "gpt-6.1-sol"}]},
+    ]}, state_dir=s13, t3_settings_path=st_json)
+
+    # 1. set_instance_priority validation, clearing modes, and preservation across snooze/subscription writes
+    r_set = core.set_instance_priority("codex_alt", 10, state_dir=s13)
+    assert r_set == {"instance_id": "codex_alt", "instance_priority": 10, "priority_customized": True}, r_set
+    for bad_val in (0, -1, 1000, "0", "1000", "abc", True, False):
+        try:
+            core.set_instance_priority("codex_alt", bad_val, state_dir=s13)
+            raise AssertionError(f"Expected ValueError for priority={bad_val!r}")
+        except ValueError:
+            pass
+
+    # Preservation across snooze, unsnooze, and subscription writes
+    core.set_instance_subscription("codex", "premium", state_dir=s13)
+    core.set_instance_subscription("codex_alt", "standard", state_dir=s13)
+    core.set_quota_snooze("antigravity", reset_in="2h", state_dir=s13)
+    core.clear_quota_snooze("antigravity", state_dir=s13)
+    qs_after = core.load_quota_state(state_dir=s13)
+    assert qs_after["priorities"].get("codex_alt") == 10, qs_after
+
+    # Clearing via None / '' / 'clear' / 'reset' / 'default'
+    for clr_val in (None, "", "clear", "reset", "default"):
+        core.set_instance_priority("codex_alt", 25, state_dir=s13)
+        r_clr = core.set_instance_priority("codex_alt", clr_val, state_dir=s13)
+        assert r_clr == {"instance_id": "codex_alt", "instance_priority": 100, "priority_customized": False}, (clr_val, r_clr)
+
+    # _validate_staged_json_file checks on quota-state.json priorities
+    staged_q = os.path.join(tmp13, "quota-state.json")
+    json.dump({"subscriptions": {"codex": "premium"}, "priorities": {"codex_alt": 10}, "snoozes": {}}, open(staged_q, "w"))
+    core._validate_staged_json_file("quota-state.json", staged_q)
+    for bad_prios in ({"codex_alt": 0}, {"codex_alt": 1000}, {"codex_alt": True}, {"codex_alt": "10"}, ["bad"]):
+        json.dump({"subscriptions": {}, "priorities": bad_prios, "snoozes": {}}, open(staged_q, "w"))
+        try:
+            core._validate_staged_json_file("quota-state.json", staged_q)
+            raise AssertionError(f"Expected validation failure for priorities={bad_prios!r}")
+        except ValueError:
+            pass
+
+    # 2. Layer 1 / Layer 2 Independence:
+    # antigravity_shared is premium + priority 1, while codex/codex_alt host BUILDER primary gpt-6.3-astra (standard/premium).
+    # Layer 1 MUST still pick gpt-6.3-astra (no premium/priority leakage across models);
+    # Layer 2 MUST pick codex_alt (priority 10) over codex (premium, default 100, alphabetically earlier).
+    core.set_instance_subscription("antigravity", "standard", state_dir=s13)
+    core.set_instance_subscription("antigravity_shared", "premium", state_dir=s13)
+    core.set_instance_priority("antigravity_shared", 1, state_dir=s13)
+    core.set_instance_subscription("codex", "premium", state_dir=s13)
+    core.set_instance_subscription("codex_alt", "standard", state_dir=s13)
+    core.set_instance_priority("codex_alt", 10, state_dir=s13)
+
+    p_indep = core.plan_and_lock_task(
+        caller_model="antigravity_shared:gemini-4-carbon", goal="Implement OAuth PKCE handler",
+        mode="edit", role="BUILDER", state_dir=s13, runtime_dir=rdir, t3_settings_path=st_json,
+    )
+    assert p_indep["selected"]["model"] == "gpt-6.3-astra", f"Layer 1 leaked priority/premium across models: {p_indep['selected']}"
+    assert p_indep["selected"]["key"] == "codex_alt:gpt-6.3-astra", f"Layer 2 failed explicit priority over premium/alpha: {p_indep['selected']}"
+    assert p_indep["selected"]["instance_priority"] == 10, p_indep["selected"]
+
+    # 3. Within-model failover on snooze: snooze codex_alt -> still selects gpt-6.3-astra, failing over to codex!
+    core.set_quota_snooze("codex_alt", reset_in="5h", state_dir=s13)
+    p_failover = core.plan_and_lock_task(
+        caller_model="antigravity_shared:gemini-4-carbon", goal="Implement OAuth PKCE handler",
+        mode="edit", role="BUILDER", state_dir=s13, runtime_dir=rdir, t3_settings_path=st_json,
+    )
+    assert p_failover["selected"]["model"] == "gpt-6.3-astra", p_failover["selected"]
+    assert p_failover["selected"]["key"] == "codex:gpt-6.3-astra", f"Expected within-model failover to codex, got {p_failover['selected']}"
+    core.clear_quota_snooze("codex_alt", state_dir=s13)
+
+    # 4. Explicit provider priority across bare preferred_model, exact preferred_model, user_directive, caller & top_orchestrators, and Stage-2 critics
+    core.set_instance_priority("antigravity", 5, state_dir=s13)
+    core.set_instance_priority("antigravity_shared", 50, state_dir=s13)
+
+    # Bare preferred_model -> antigravity (P5 standard) beats antigravity_shared (P50 premium)
+    p_bare = core.plan_and_lock_task(
+        caller_model="gemini-4-carbon", goal="Inspect auth flow", mode="read_only",
+        preferred_model="gemini-4-neon", state_dir=s13, runtime_dir=rdir, t3_settings_path=st_json,
+    )
+    assert p_bare["caller_model"] == "antigravity:gemini-4-carbon", f"_resolve_caller_entry did not honor priority: {p_bare['caller_model']}"
+    assert p_bare["selected"]["key"] == "antigravity:gemini-4-neon", p_bare["selected"]
+
+    # Exact preferred_model still honors exact instance key
+    p_exact = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Inspect auth flow", mode="read_only",
+        preferred_model="antigravity_shared:gemini-4-neon", state_dir=s13, runtime_dir=rdir, t3_settings_path=st_json,
+    )
+    assert p_exact["selected"]["key"] == "antigravity_shared:gemini-4-neon", p_exact["selected"]
+
+    # user_directive bare model -> antigravity (P5 standard) beats antigravity_shared (P50 premium)
+    p_ud = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Inspect auth flow", mode="read_only",
+        user_directive={"model": "gemini-4-neon"}, state_dir=s13, runtime_dir=rdir, t3_settings_path=st_json,
+    )
+    assert p_ud["selected"]["key"] == "antigravity:gemini-4-neon", p_ud["selected"]
+
+    # top_orchestrators ranks P5 antigravity ahead of P50 premium antigravity_shared (observe via blocked weak caller)
+    p_blk = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-hydrogen", goal="Large refactor", mode="edit",
+        anchors=["a.ts", "b.ts", "c.ts"], state_dir=s13, runtime_dir=rdir, t3_settings_path=st_json,
+    )
+    assert p_blk["delegation_blocked"] is True, p_blk
+    recs = p_blk["recommended_orchestrators"]
+    assert recs.index("antigravity:gemini-4-carbon") < recs.index("antigravity_shared:gemini-4-carbon") if "antigravity_shared:gemini-4-carbon" in recs else recs[0] == "antigravity:gemini-4-carbon", recs
+
+    # Stage-2 cross-family critic -> antigravity (P5 standard) beats antigravity_shared (P50 premium)
+    p_rev = core.plan_and_lock_task(
+        caller_model="codex_alt:gpt-6.3-astra", goal="Harden login check", mode="edit", role="BUILDER",
+        allow_globs=["src/auth/**"], repo_path=repo, state_dir=s13, runtime_dir=rdir, t3_settings_path=st_json,
+    )
+    with open(os.path.join(repo, "src/auth/login.ts"), "w") as lf:
+        lf.write("export function login(u: string) { return Boolean(u && u.trim()); }\n")
+    try:
+        v_rev = core.verify_locked_task(
+            task_id=p_rev["task_id"], repo_path=repo, state_dir=s13, runtime_dir=rdir, t3_settings_path=st_json,
+        )
+        assert v_rev["passed"] is True and v_rev["needs_alt_review"] is True, v_rev
+        assert v_rev["alt_reviewer"]["key"] == "antigravity:gemini-4-neon", v_rev["alt_reviewer"]
+    finally:
+        subprocess.check_call(["git", "-C", repo, "checkout", "--", "src/auth/login.ts"], stdout=subprocess.DEVNULL)
+
+    # 5. CLI `t3-dispatch priority` & MCP `dispatch_customize` (set_instance_priority, set_subscription+priority, list_models)
+    env13 = dict(os.environ)
+    env13["HOME"] = h1
+    env13["T3_DISPATCH_HOME"] = rdir
+    env13["T3_DISPATCH_STATE_DIR"] = s13
+    env13["T3_SETTINGS_PATH"] = st_json
+    env13.pop("BASH_ENV", None)
+
+    out_p = subprocess.check_output([cli_bin, "priority", "codex_alt", "12"], env=env13, text=True)
+    assert "P12" in out_p, out_p
+    out_m = subprocess.check_output([cli_bin, "models"], env=env13, text=True)
+    assert "P12" in out_m, out_m
+    bad_cli = subprocess.run([cli_bin, "priority", "codex_alt", "0"], env=env13, capture_output=True, text=True)
+    assert bad_cli.returncode != 0, bad_cli
+    out_clr = subprocess.check_output([cli_bin, "priority", "codex_alt", "clear"], env=env13, text=True)
+    assert "P100" in out_clr, out_clr
+
+    def mcp13(calls):
+        p = subprocess.Popen([mcp_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env13)
+        res_list = []
+        for idx, (tool_name, args) in enumerate(calls, start=1):
+            req = {"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}
+            p.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+            p.stdin.flush()
+            resp = json.loads(p.stdout.readline().decode("utf-8"))
+            res_list.append(json.loads(resp["result"]["content"][0]["text"]))
+        p.stdin.close()
+        p.wait(timeout=5)
+        return res_list
+
+    h_res, sp_res, lm1, sub_p_res, clr_res, lm2 = mcp13([
+        ("dispatch_customize", {"action": "help", "target": "set_instance_priority"}),
+        ("dispatch_customize", {"action": "set_instance_priority", "target": "antigravity", "params": {"priority": 7}}),
+        ("dispatch_customize", {"action": "list_models"}),
+        ("dispatch_customize", {"action": "set_subscription", "target": "antigravity", "params": {"subscription_tier": "premium", "priority": 9}}),
+        ("dispatch_customize", {"action": "set_instance_priority", "target": "antigravity", "params": {"priority": "clear"}}),
+        ("dispatch_customize", {"action": "list_models"}),
+    ])
+    assert h_res["action"] == "set_instance_priority", h_res
+    assert sp_res["instance_priority"] == 7 and sp_res["priority_customized"] is True, sp_res
+    ag_m1 = next(m for m in lm1["models"] if m["key"] == "antigravity:gemini-4-neon")
+    ag_i1 = next(i for i in lm1["instances"] if i["instance_id"] == "antigravity")
+    assert ag_m1["instance_priority"] == 7 and ag_m1["priority_customized"] is True, ag_m1
+    assert ag_i1["instance_priority"] == 7 and ag_i1["priority_customized"] is True, ag_i1
+    assert sub_p_res["subscription_tier"] == "premium" and sub_p_res["instance_priority"] == 9, sub_p_res
+    assert clr_res["instance_priority"] == 100 and clr_res["priority_customized"] is False, clr_res
+    ag_m2 = next(m for m in lm2["models"] if m["key"] == "antigravity:gemini-4-neon")
+    assert ag_m2["instance_priority"] == 100 and ag_m2["priority_customized"] is False, ag_m2
+
+    # 6. Atomicity & non-destructive priority-only set_subscription regressions
+    def mcp13_raw(tool_name, args):
+        p = subprocess.Popen([mcp_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env13)
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}
+        p.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+        p.stdin.flush()
+        resp = json.loads(p.stdout.readline().decode("utf-8"))
+        p.stdin.close()
+        p.wait(timeout=5)
+        return resp
+
+    # Invalid priority in set_subscription must fail atomically without mutating existing 'premium' tier
+    bad_sub = mcp13_raw("dispatch_customize", {"action": "set_subscription", "target": "antigravity", "params": {"subscription_tier": "minimal", "priority": 0}})
+    assert bad_sub["result"].get("isError") is True, bad_sub
+    qs_after_bad = core.load_quota_state(state_dir=s13)
+    assert qs_after_bad["subscriptions"].get("antigravity") == "premium", qs_after_bad
+
+    # Priority-only set_subscription must update priority while preserving existing 'premium' tier
+    prio_only, = mcp13([
+        ("dispatch_customize", {"action": "set_subscription", "target": "antigravity", "params": {"priority": 5}}),
+    ])
+    assert prio_only["instance_priority"] == 5 and prio_only["priority_customized"] is True, prio_only
+    qs_after_po = core.load_quota_state(state_dir=s13)
+    assert qs_after_po["subscriptions"].get("antigravity") == "premium" and qs_after_po["priorities"].get("antigravity") == 5, qs_after_po
+PYEOF
+pass "Two-layer independent routing & explicit provider priority (plan, preferred, user_directive, Stage-2 critics, failover, CLI/MCP) verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
 echo ""
-echo "ALL $PASS_SUITES/12 COMPREHENSIVE V3.2 E2E SUITES PASSED."
+echo "ALL $PASS_SUITES/13 COMPREHENSIVE V3.2 E2E SUITES PASSED."

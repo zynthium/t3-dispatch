@@ -699,6 +699,8 @@
         const sn = inst.quota_snooze_info;
         const isSn = Boolean(inst.quota_snoozed && sn);
         const tier = inst.subscription_tier || "standard";
+        const prio = Number(inst.instance_priority ?? 100);
+        const prioCustom = Boolean(inst.priority_customized);
         const statusLine = isSn
           ? `<div style="font-size:12px;color:var(--warn);"><strong>配额挂起中</strong> · 剩余 ${fmtRem(sn.remaining_minutes)}（至 <span class="mono">${esc(sn.reset_at)}</span>）</div>`
           : `<div style="font-size:12px;color:var(--muted);">${inst.model_count} 个模型${inst.base_url ? ' · 自定义网关' : ''}</div>`;
@@ -712,11 +714,12 @@
         const stateBadge = !inst.enabled
           ? '<span class="badge b-err">DISABLED</span>'
           : (isSn ? '<span class="badge b-warn">SNOOZED</span>' : '<span class="badge b-ok">ACTIVE</span>');
+        const prioBadge = `<span class="badge ${prioCustom ? 'b-info' : 'b-neutral'}" title="同模型多实例优先级（1..999，越小越优先，默认 100；不影响跨模型选型）">P${prio}${prioCustom ? '' : ' 默认'}</span>`;
 
         return `<div class="inst-box ${isSn ? 'snoozed' : ''}" ${!inst.enabled ? 'style="opacity:0.65;"' : ''}>
           <div class="inst-top">
             <span style="font-size:14px;"><strong>${esc(inst.display_name || inst.instance_id)}</strong></span>
-            ${stateBadge}
+            <span>${prioBadge}${stateBadge}</span>
           </div>
           ${statusLine}
           <div class="inst-actions">
@@ -726,6 +729,11 @@
               <option value="minimal" ${tier === 'minimal' ? 'selected' : ''}>水位: minimal (惜售保额)</option>
               <option value="metered" ${tier === 'metered' ? 'selected' : ''}>水位: metered (按量 API)</option>
             </select>
+            <label style="display:inline-flex; align-items:center; gap:4px; font-size:12px; color:var(--muted);" title="同模型多实例优先级（1..999，越小越优先，留空恢复默认 100）">
+              <span>优先级</span>
+              <input type="number" min="1" max="999" step="1" aria-label="实例优先级" value="${prio}" onchange="changeInstancePriority('${esc(inst.instance_id)}', this.value)" style="width:68px; font-size:12px; padding:4px 6px;">
+            </label>
+            ${prioCustom ? `<button type="button" class="sm" onclick="changeInstancePriority('${esc(inst.instance_id)}', 'clear')" title="恢复默认优先级 100">重置</button>` : ''}
             ${btns}
           </div>
         </div>`;
@@ -799,7 +807,7 @@
       const rows = [];
 
       for (const [mid, members] of sortedGroups) {
-        members.sort((a, b) => (a.instance_display_name || a.instance_id).localeCompare(b.instance_display_name || b.instance_id));
+        members.sort((a, b) => (Number(a.instance_priority ?? 100) - Number(b.instance_priority ?? 100)) || (a.instance_display_name || a.instance_id).localeCompare(b.instance_display_name || b.instance_id));
         const rep = members.find(m => m.enabled) || members[0];
         const anyEnabled = members.some(m => m.enabled);
         const allSnoozed = members.every(m => Boolean(m.quota_snoozed && m.quota_snooze_info));
@@ -823,8 +831,9 @@
           const nm = m.instance_display_name || instDisplayName(m.instance_id);
           const isSn = Boolean(m.quota_snoozed && m.quota_snooze_info);
           const cls = !m.enabled ? "b-err" : (isSn ? "b-warn" : (m.hidden_in_t3 ? "b-neutral" : "b-ok"));
+          const pTag = m.priority_customized ? ` · P${Number(m.instance_priority ?? 100)}` : "";
           const suf = !m.enabled ? " (禁用)" : (isSn ? " (挂起)" : (m.hidden_in_t3 ? " (隐藏)" : ""));
-          return `<span class="badge ${cls}" title="${esc(m.key)}">${esc(nm)}${suf}</span>`;
+          return `<span class="badge ${cls}" title="${esc(m.key)} (P${Number(m.instance_priority ?? 100)})">${esc(nm)}${pTag}${suf}</span>`;
         }).join("");
 
         const p = rep.personalization;
@@ -891,9 +900,10 @@
             const sn = m.quota_snooze_info;
             const isSn = Boolean(m.quota_snoozed && sn);
             const nm = m.instance_display_name || instDisplayName(m.instance_id);
+            const mPrio = `<span class="badge ${m.priority_customized ? 'b-info' : 'b-neutral'}">P${Number(m.instance_priority ?? 100)}</span>`;
             const mQuota = isSn
-              ? `<span class="badge b-warn">挂起至 ${esc(sn.reset_at)} (${fmtRem(sn.remaining_minutes)})</span>`
-              : tierBadgeHtml(m.subscription_tier);
+              ? `${mPrio}<span class="badge b-warn">挂起至 ${esc(sn.reset_at)} (${fmtRem(sn.remaining_minutes)})</span>`
+              : `${mPrio}${tierBadgeHtml(m.subscription_tier)}`;
             const mSnBtn = isSn
               ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('${esc(sn.scope)}')">恢复</button>`
               : `<button type="button" class="sm warn-btn" onclick="quickSnooze('${esc(m.key)}', '5h')">挂起 5h</button>`;
@@ -1025,6 +1035,32 @@
         await loadState();
       } catch (e) {
         toast("更新订阅水位失败: " + e.message);
+      }
+    }
+
+    async function changeInstancePriority(instanceId, rawVal) {
+      const s = String(rawVal ?? "").trim();
+      const payload = { instance_id: instanceId };
+      if (!s || ["clear", "reset", "default"].includes(s.toLowerCase())) {
+        payload.priority = null;
+      } else {
+        const n = Number(s);
+        if (!Number.isInteger(n) || n < 1 || n > 999) {
+          toast("优先级须为 1..999 的整数（越小越优先）");
+          await loadState();
+          return;
+        }
+        payload.priority = n;
+      }
+      try {
+        const res = await apiPost("/api/instance-priority", payload);
+        toast(res.priority_customized
+          ? `实例 ${instDisplayName(instanceId)} 优先级已设为 P${res.instance_priority}（越小越优先）`
+          : `实例 ${instDisplayName(instanceId)} 优先级已恢复默认 P${res.instance_priority}`);
+        await loadState();
+      } catch (e) {
+        toast("更新实例优先级失败: " + e.message);
+        await loadState();
       }
     }
 
