@@ -24,14 +24,11 @@ DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 TOOLS_MANIFEST = [
     {
         "name": "dispatch_plan",
-        "description": "Top-level orchestrator ONLY. Gate caller/tier, select non-snoozed worker, lock scope ticket, return delegate_task_args (or delegation_blocked). user_directive overrides gates; pass tasks for batch fan-out; capabilities_stale is advisory.",
+        "description": "Top-level orchestrator ONLY. Gate caller/tier, select worker, lock scope ticket, return delegate_task_args (or delegation_blocked). user_directive overrides gates; tasks for batch fan-out.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "caller_model": {
-                    "type": "string",
-                    "description": "Active orchestrator model ID or instance:model.",
-                },
+                "caller_model": {"type": "string", "description": "Active model ID or instance:model."},
                 "goal": {"type": "string", "description": "Task goal (required unless tasks set)."},
                 "mode": {"type": "string", "enum": ["edit", "read_only"], "default": "edit"},
                 "role": {"type": "string", "enum": ["AUTO", "SCANNER", "MAPPER", "BUILDER", "DEEP_RCA", "VISUAL_DATA"], "default": "AUTO"},
@@ -39,21 +36,14 @@ TOOLS_MANIFEST = [
                 "anchors": {"type": "array", "items": {"type": "string"}},
                 "allow_globs": {"type": "array", "items": {"type": "string"}},
                 "deny_globs": {"type": "array", "items": {"type": "string"}},
-                "frozen_globs": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Read-only contract globs (added to anchors + deny_globs).",
-                },
+                "frozen_globs": {"type": "array", "items": {"type": "string"}, "description": "Read-only contract globs."},
                 "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
                 "non_goals": {"type": "array", "items": {"type": "string"}},
-                "artifact_out": {
-                    "type": "boolean",
-                    "description": "Allocate handoff artifact (default true for MAPPER/DEEP_RCA).",
-                },
+                "artifact_out": {"type": "boolean", "description": "Handoff artifact (default true for MAPPER/DEEP_RCA)."},
                 "verify_cmds": {"type": "array", "items": {"type": "string"}},
                 "gate_exemptions": {
                     "type": "object",
-                    "description": "Stage-1 diff-gate exemptions.",
+                    "description": "Stage-1 exemptions.",
                     "properties": {
                         "allow_empty_diff": {"type": "boolean"},
                         "allow_assertion_drop": {"type": "boolean"},
@@ -65,10 +55,10 @@ TOOLS_MANIFEST = [
                     },
                 },
                 "parallel": {"type": "boolean"},
-                "preferred_model": {"type": "string", "description": "Soft hint (gated; user-named model uses user_directive.model)."},
+                "preferred_model": {"type": "string", "description": "Soft hint (user-named model uses user_directive.model)."},
                 "user_directive": {
                     "type": "object",
-                    "description": "Explicit user chat asks ONLY; bypasses routing gates.",
+                    "description": "Explicit user asks ONLY; bypasses gates.",
                     "properties": {
                         "model": {"type": "string"},
                         "effort": {"type": "string"},
@@ -76,47 +66,50 @@ TOOLS_MANIFEST = [
                         "reason": {"type": "string"},
                     },
                 },
-                "tasks": {
-                    "type": "array",
-                    "description": "Batch fan-out (max 20); inherits top-level fields (multi-edit auto-uses worktrees).",
-                    "items": {"type": "object"},
-                },
-                "supersedes": {"type": "string", "description": "Replaced undispatched task_id."},
+                "tasks": {"type": "array", "description": "Batch fan-out (max 20); inherits shared fields.", "items": {"type": "object"}},
+                "supersedes": {"type": "string", "description": "Replaced task_id."},
                 "repo_path": {"type": "string"},
                 "retry_of": {"type": "string"},
-                "sync_capabilities": {"description": "orchestrator_capabilities payload (only if stale or model rejected)."},
+                "verified_facts": {"type": "array", "items": {"type": "string"}},
+                "disproven_approaches": {"type": "array", "items": {"type": "string"}},
+                "parent_thread_id": {"type": "string"},
+                "sync_capabilities": {"description": "orchestrator_capabilities payload (only if stale/rejected)."},
             },
             "required": ["caller_model"],
         },
     },
     {
         "name": "dispatch_verify",
-        "description": "Top-level orchestrator ONLY. Verify subagent diff against ticket, record alt-review verdict, or snooze + reroute when quota_exhausted=true.",
+        "description": "Top-level orchestrator ONLY. Verify diff, emit warm_followup or cold-restart/RCA escalation, record review verdicts, or snooze + reroute on quota_exhausted=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task_id": {"type": "string"},
-                "repo_path": {"type": "string", "description": "Repo or child worktree path."},
+                "repo_path": {"type": "string", "description": "Repo or worktree path."},
                 "base_ref": {"type": "string"},
                 "turns": {"type": "integer"},
                 "ctx_k": {"type": "integer"},
                 "http_429": {"type": "integer"},
-                "quota_exhausted": {"type": "boolean", "description": "Quota stop (0% win-rate penalty)."},
-                "reset_in": {"type": "string", "default": "5h", "description": "Snooze duration (e.g. 5h, 24h, 30m)."},
-                "reset_at": {"type": "string", "description": "ISO-8601 UTC reset time."},
+                "quota_exhausted": {"type": "boolean", "description": "Quota stop (0% penalty)."},
+                "reset_in": {"type": "string", "default": "5h", "description": "Snooze duration (e.g. 5h, 24h)."},
+                "reset_at": {"type": "string", "description": "ISO-8601 UTC reset."},
                 "snooze_scope": {"type": "string", "enum": ["instance", "model"], "default": "instance"},
                 "quota_reason": {"type": "string"},
-                "inline_bundle": {"type": "boolean", "description": "Inline diff for remote-machine reviewer."},
-                "review_verdict": {"type": "string", "enum": ["approve", "reject"], "description": "Alt-reviewer verdict (skips Stage-1 gate)."},
-                "review_notes": {"type": "string", "description": "Reviewer evidence (path:line)."},
+                "inline_bundle": {"type": "boolean", "description": "Inline diff for remote reviewer."},
+                "review_verdict": {"type": "string", "enum": ["approve", "reject"], "description": "Alt-reviewer verdict."},
+                "review_notes": {"type": "string", "description": "Reviewer path:line evidence."},
                 "critic_verdicts": {"type": "array", "items": {"type": "object", "properties": {"reviewer": {"type": "string"}, "verdict": {"type": "string", "enum": ["approve", "reject"]}, "notes": {"type": "string"}}, "required": ["reviewer", "verdict"]}},
+                "child_thread_id": {"type": "string"},
+                "idle_s": {"type": "integer"},
+                "context_noisy": {"type": "boolean"},
+                "parent_thread_id": {"type": "string"},
             },
             "required": ["task_id"],
         },
     },
     {
         "name": "dispatch_customize",
-                "description": "Manage models, global/role policy, quota, prompts, channels, inbox and digest. Use action=help for schemas.",
+        "description": "Manage models, policy, quota, prompts, channels, inbox and digest. Use action=help for schemas.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -129,11 +122,8 @@ TOOLS_MANIFEST = [
                         "add_inbox_note", "sync_capabilities", "weekly_digest", "help"
                     ],
                 },
-                "target": {"type": "string", "description": "instance, instance:model, *:glob, all, inbox topic, or action name for help."},
-                "params": {
-                    "type": "object",
-                    "description": "Action-specific values; help returns schemas.",
-                },
+                "target": {"type": "string", "description": "instance, instance:model, *:glob, all, topic, or help action."},
+                "params": {"type": "object", "description": "Action-specific values; help lists schemas."},
             },
             "required": ["action"],
         },
@@ -147,7 +137,7 @@ CUSTOMIZE_ACTION_SCHEMAS = {
         "params": {"can_orchestrate?": "bool", "can_delegate?": "bool", "capability_tier?": "1|2|3", "reset_default?": "bool"},
     },
     "set_global_policy": {
-        "params": {"forbid_uphill_edit?": "bool", "allow_t2_readonly_t3?": "bool", "block_unknown_caller?": "bool", "max_critics?": "int 1..3", "allow_native_readonly_scouts?": "bool"},
+        "params": {"forbid_uphill_edit?": "bool", "allow_t2_readonly_t3?": "bool", "block_unknown_caller?": "bool", "max_critics?": "int 1..3", "allow_native_readonly_scouts?": "bool", "warm_cache_ttl_s?": "int 0..3600 (default 300; 0 disables)"},
     },
     "snooze_quota": {
         "target": "instance|instance:model",
@@ -377,6 +367,9 @@ def _plan_kwargs(args):
         preferred_model=str(args.get("preferred_model") or ""),
         repo_path=str(args.get("repo_path") or ""),
         retry_of=str(args.get("retry_of") or ""),
+        verified_facts=args.get("verified_facts") or [],
+        disproven_approaches=args.get("disproven_approaches") or [],
+        parent_thread_id=str(args.get("parent_thread_id") or ""),
         user_directive=args.get("user_directive") or None,
     )
 
@@ -427,6 +420,10 @@ def dispatch_tool_call(name, arguments):
             review_verdict=str(args.get("review_verdict") or ""),
             review_notes=str(args.get("review_notes") or ""),
             critic_verdicts=args.get("critic_verdicts"),
+            child_thread_id=str(args.get("child_thread_id") or ""),
+            idle_s=int(args["idle_s"]) if args.get("idle_s") is not None else None,
+            context_noisy=bool(args.get("context_noisy", False)),
+            parent_thread_id=str(args.get("parent_thread_id") or ""),
         )
     if name == "dispatch_customize":
         return _handle_customize(args)

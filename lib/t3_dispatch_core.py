@@ -577,6 +577,7 @@ DEFAULT_ROLE_POLICY_GLOBAL = {
     "auto_sync_provider_symlinks": True,
     "max_critics": 3,
     "allow_native_readonly_scouts": True,
+    "warm_cache_ttl_s": 300,
 }
 
 TIER_LABELS = {1: "T1", 2: "T2", 3: "T3"}
@@ -670,6 +671,10 @@ def load_role_policy(state_dir=None):
                             elif k == "allow_native_readonly_scouts":
                                 if isinstance(raw_g[k], bool):
                                     glob_cfg[k] = raw_g[k]
+                            elif k == "warm_cache_ttl_s":
+                                value = raw_g[k]
+                                if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 3600:
+                                    glob_cfg[k] = value
                             else:
                                 glob_cfg[k] = bool(raw_g[k])
                 raw_m = loaded.get("models")
@@ -689,6 +694,9 @@ def _save_role_policy_raw(rpath, glob_cfg, models_cfg):
     allow_scouts = glob_cfg.get("allow_native_readonly_scouts", True)
     if not isinstance(allow_scouts, bool):
         raise ValueError("allow_native_readonly_scouts must be a boolean")
+    warm_ttl = glob_cfg.get("warm_cache_ttl_s", 300)
+    if not isinstance(warm_ttl, int) or isinstance(warm_ttl, bool) or not 0 <= warm_ttl <= 3600:
+        raise ValueError("warm_cache_ttl_s must be an integer from 0 to 3600")
     clean_models = {}
     for mk, mv in sorted(models_cfg.items()):
         if not isinstance(mv, dict) or not mv:
@@ -711,7 +719,15 @@ def _save_role_policy_raw(rpath, glob_cfg, models_cfg):
             k: (
                 max_critics
                 if k == "max_critics"
-                else (allow_scouts if k == "allow_native_readonly_scouts" else bool(glob_cfg.get(k, DEFAULT_ROLE_POLICY_GLOBAL[k])))
+                else (
+                    allow_scouts
+                    if k == "allow_native_readonly_scouts"
+                    else (
+                        warm_ttl
+                        if k == "warm_cache_ttl_s"
+                        else bool(glob_cfg.get(k, DEFAULT_ROLE_POLICY_GLOBAL[k]))
+                    )
+                )
             )
             for k in DEFAULT_ROLE_POLICY_GLOBAL
         },
@@ -1000,6 +1016,11 @@ def set_global_role_policy(updates, state_dir=None, runtime_dir=None, t3_setting
                     value = updates[k]
                     if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 3:
                         raise ValueError("max_critics must be an integer from 1 to 3")
+                    rp["global"][k] = value
+                elif k == "warm_cache_ttl_s":
+                    value = updates[k]
+                    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 3600:
+                        raise ValueError("warm_cache_ttl_s must be an integer from 0 to 3600")
                     rp["global"][k] = value
                 else:
                     if not isinstance(updates[k], bool):
@@ -2190,11 +2211,24 @@ def _resolve_caller_entry(caller_raw, models_list):
 # Retry chains, failure escalation & review verdicts (removes LLM bookkeeping)
 # ---------------------------------------------------------------------------
 MAX_EDIT_ATTEMPTS = 4
+DEFAULT_WARM_CACHE_TTL_S = 300
+WARM_CTX_HARD_CAP_K = 120
+WARM_CTX_WINDOW_RATIO = 0.5
+MAX_WARM_ROUNDS = 2
+TIERED_PRICING_THRESHOLD_K = {"anthropic": 200, "google": 200}
+MAX_ATTEMPT_HISTORY = 8
 REPLAN_KEYS = (
     "goal", "caller_model", "mode", "domain", "anchors", "allow_globs", "deny_globs",
     "frozen_globs", "acceptance_criteria", "non_goals", "verify_cmds", "parallel", "user_directive",
+    "parent_thread_id",
 )
 EDIT_TURN_BUDGET_BY_ROLE = {"SCANNER": 8, "BUILDER": 20, "VISUAL_DATA": 15, "MAPPER": 12, "DEEP_RCA": 12}
+
+WARM_REUSE_GUARDS = [
+    "Same parent thread only — NEVER send to a childThreadId from before a parent thread fork.",
+    "Do NOT switch model or reasoning_effort in-thread; if escalating model or changing strategy, cold-restart via fallback_plan_args.",
+    "If the child thread is bloated with unrelated build/terminal noise or cache_expires_at has passed, use fallback_plan_args instead.",
+]
 
 FAILURE_GUIDANCE = {
     "FAIL_SCOPE": "Scope violation — revert out-of-scope files and confine all edits strictly to allowlisted globs.",
@@ -2223,10 +2257,12 @@ def ticket_failed(ticket):
 
 
 def resolve_retry_chain(sdir, retry_of, new_mode="edit"):
-    """Attempt number, root id, failed models & failure fingerprints inherited from a parent ticket (retry_of)."""
+    """Attempt number, root id, failed models, fingerprints & compact history inherited from a parent ticket (retry_of)."""
     chain = {
         "attempt": 1, "root_task_id": "", "parent_task_id": "",
         "failed_models": [], "failure_fingerprints": [], "resume_edit": None,
+        "original_goal": "", "attempt_history": [], "last_failure_fingerprint": "",
+        "same_root_cause_streak": 0, "parent_thread_id": "", "parent_artifact_path": "",
     }
     parent = load_ticket(sdir, str(retry_of or "").strip())
     if not parent:
@@ -2239,11 +2275,16 @@ def resolve_retry_chain(sdir, retry_of, new_mode="edit"):
     pfp = str(parent.get("failure_fingerprint") or "").strip()
     if pfp and pfp not in fps:
         fps.append(pfp)
+    orig_goal = str(parent.get("original_goal") or parent.get("goal") or "").strip()
     resume = parent.get("resume_edit")
     if parent.get("mode") == "edit" and new_mode == "read_only":
         resume = {k: parent.get(k) for k in REPLAN_KEYS}
+        resume["goal"] = orig_goal
         resume["role"] = parent.get("role")
         resume["repo_path"] = parent.get("repo_root") or ""
+    parent_art = str(parent.get("artifact_path") or "").strip()
+    if parent_art and not os.path.isfile(parent_art):
+        parent_art = ""
     chain.update(
         attempt=int(parent.get("attempt") or 1) + 1,
         root_task_id=parent.get("root_task_id") or parent["task_id"],
@@ -2251,8 +2292,121 @@ def resolve_retry_chain(sdir, retry_of, new_mode="edit"):
         failed_models=failed,
         failure_fingerprints=fps,
         resume_edit=resume,
+        original_goal=orig_goal,
+        attempt_history=list(parent.get("attempt_history") or [])[-MAX_ATTEMPT_HISTORY:],
+        last_failure_fingerprint=str(parent.get("last_failure_fingerprint") or pfp or "").strip(),
+        same_root_cause_streak=int(parent.get("same_root_cause_streak") or 0),
+        parent_thread_id=str(parent.get("parent_thread_id") or "").strip(),
+        parent_artifact_path=parent_art if parent.get("mode") == "read_only" else "",
     )
     return chain
+
+
+def compute_healthy_ctx_cap_k(max_input_k=200, family=""):
+    """Healthy context ceiling (in K tokens) for warm subagent reuse:
+    min(120K hard ceiling, 50% of model context window, provider stepped-pricing threshold).
+    """
+    win_k = int(max_input_k or 200)
+    if win_k <= 0:
+        win_k = 200
+    ratio_cap = max(32, int(win_k * WARM_CTX_WINDOW_RATIO))
+    tiered_cap = TIERED_PRICING_THRESHOLD_K.get(str(family or "").lower(), WARM_CTX_HARD_CAP_K)
+    return min(WARM_CTX_HARD_CAP_K, ratio_cap, tiered_cap)
+
+
+def evaluate_warm_reuse(
+    ticket,
+    failure,
+    ctx_k=0,
+    child_thread_id="",
+    idle_s=None,
+    max_input_k=200,
+    family="",
+    warm_cache_ttl_s=DEFAULT_WARM_CACHE_TTL_S,
+    doom_loop=False,
+    same_root_cause_streak=1,
+    context_noisy=False,
+    parent_thread_id="",
+):
+    """Deterministically decides whether a failing edit worker may be warmly continued via t3_thread_send."""
+    healthy_cap = compute_healthy_ctx_cap_k(max_input_k=max_input_k, family=family)
+    ttl = int(warm_cache_ttl_s if warm_cache_ttl_s is not None else DEFAULT_WARM_CACHE_TTL_S)
+    if ttl <= 0:
+        return False, "warm_reuse_disabled", healthy_cap
+    if not str(child_thread_id or "").strip():
+        return False, "missing_child_thread_id", healthy_cap
+    saved_parent = str(ticket.get("parent_thread_id") or "").strip()
+    cur_parent = str(parent_thread_id or "").strip()
+    if saved_parent and cur_parent and saved_parent != cur_parent:
+        return False, "cross_fork_parent_mismatch", healthy_cap
+    slot = str(ticket.get("role") or "").upper()
+    if str(ticket.get("mode") or "edit") != "edit" or slot in ("MAPPER", "DEEP_RCA"):
+        return False, "ephemeral_readonly_task", healthy_cap
+    if slot == "SCANNER":
+        return False, "role_upgrade_requires_cold_restart", healthy_cap
+    if str(failure) == "FAIL_EMPTY_DIFF":
+        return False, "empty_diff_stall", healthy_cap
+    if doom_loop or int(same_root_cause_streak or 0) >= 2:
+        return False, "same_root_cause_circuit_breaker", healthy_cap
+    if int(ticket.get("warm_rounds") or 0) >= MAX_WARM_ROUNDS:
+        return False, "warm_round_cap_reached", healthy_cap
+    if bool(context_noisy):
+        return False, "context_noisy_rot", healthy_cap
+    if idle_s is not None and int(idle_s) > ttl:
+        return False, "prefix_cache_cold", healthy_cap
+    if int(ctx_k or 0) > healthy_cap:
+        return False, "context_budget_exceeded", healthy_cap
+    return True, "eligible", healthy_cap
+
+
+def _append_attempt_history(ticket, failure, summary="", fail_log_path="", fingerprint="", disproven=""):
+    hist = list(ticket.get("attempt_history") or [])
+    excerpt = _extract_failure_excerpt(summary, max_chars=240)
+    entry = {
+        "attempt": int(ticket.get("attempt") or 1),
+        "warm_round": int(ticket.get("warm_rounds") or 0),
+        "model": f"{ticket.get('instance_id')}:{ticket.get('model_id')}" if ticket.get("instance_id") else str(ticket.get("model_id") or ""),
+        "role": str(ticket.get("role") or ""),
+        "outcome": str(failure or ""),
+        "fingerprint": str(fingerprint or ""),
+        "excerpt": excerpt,
+    }
+    if fail_log_path:
+        entry["fail_log_path"] = str(fail_log_path)
+    if disproven:
+        entry["disproven"] = str(disproven)[:240]
+    hist.append(entry)
+    ticket["attempt_history"] = hist[-MAX_ATTEMPT_HISTORY:]
+    return ticket["attempt_history"]
+
+
+def _format_warm_followup_message(ticket, failure, why, guidance, fail_log_path="", critic_report_path="", extra_evidence=""):
+    lines = [
+        f"[t3-dispatch Warm Follow-Up | Task `{ticket['task_id']}` | Failure: `{failure}`]",
+        "Continue in this same thread (do NOT restart from scratch or expand scope). Fix the localized gate/review failure below and re-run verification:",
+        f"- **Failure Summary**: {why}",
+        f"- **Guidance**: {guidance}",
+    ]
+    if fail_log_path:
+        lines.append(f"- **Full Failure Log**: `{fail_log_path}` (inspect directly instead of guessing).")
+    if critic_report_path:
+        lines.append(f"- **Consolidated Critic Report**: `{critic_report_path}` (address every cited `path:line` defect).")
+    elif extra_evidence:
+        lines.append(f"- **Critic Evidence**:\n{extra_evidence}")
+    allow_g = ticket.get("allow_globs") or []
+    deny_g = ticket.get("deny_globs") or []
+    frozen_g = ticket.get("frozen_globs") or []
+    if allow_g:
+        lines.append(f"- **Allowlisted Globs**: `{', '.join(allow_g)}`")
+    if deny_g:
+        lines.append(f"- **Forbidden Globs**: `{', '.join(deny_g)}`")
+    if frozen_g:
+        lines.append(f"- **Frozen Contract (Read-Only)**: `{', '.join(frozen_g)}`")
+    vcmds = ticket.get("verify_cmds") or []
+    if vcmds:
+        lines.append(f"- **Required Verification Commands**: `{' && '.join(vcmds)}`")
+    lines.append("If this same root cause fails again with no new evidence, stop immediately as `Blocked` with exact `path:line` details.")
+    return "\n".join(lines)
 
 
 def _extract_failure_excerpt(summary, max_chars=480):
@@ -2283,6 +2437,9 @@ def _compute_failure_fingerprint(failure, summary, repo_path="", base_used="", i
 
 def _replan_args(ticket, **overrides):
     args = {k: ticket.get(k) for k in REPLAN_KEYS if ticket.get(k) not in (None, "", [], {})}
+    base_goal = str(ticket.get("original_goal") or ticket.get("goal") or "").strip()
+    if base_goal:
+        args["goal"] = base_goal
     if ticket.get("gate_exemptions"):
         args["gate_exemptions"] = ticket["gate_exemptions"]
     args["role"] = ticket.get("role")
@@ -2297,16 +2454,73 @@ def _replan_args(ticket, **overrides):
     return args
 
 
-def build_escalation_plan(ticket, failure, summary="", fail_log_path="", prev_fingerprints=None, cur_fingerprint=""):
-    """Deterministic next step after a failed attempt (Stage-1 failure or reviewer REJECT)."""
+def build_escalation_plan(
+    ticket,
+    failure,
+    summary="",
+    fail_log_path="",
+    prev_fingerprints=None,
+    cur_fingerprint="",
+    child_thread_id="",
+    ctx_k=0,
+    idle_s=None,
+    context_noisy=False,
+    parent_thread_id="",
+    warm_cache_ttl_s=DEFAULT_WARM_CACHE_TTL_S,
+    same_root_cause_streak=None,
+    now_dt=None,
+):
+    """Deterministic next step after a failed attempt (Stage-1 failure or reviewer REJECT).
+    Supports bounded warm reuse (t3_thread_send) when cache & context are healthy, and immediate
+    circuit-breaking to cancel_and_rca on 2 consecutive same-root-cause failures.
+    """
+    now_dt = now_dt or utc_now()
     attempt = int(ticket.get("attempt") or 1)
+    warm_rounds = int(ticket.get("warm_rounds") or 0)
     slot = str(ticket.get("role") or "").upper()
+    base_goal = str(ticket.get("original_goal") or ticket.get("goal") or "").strip()
     excerpt = _extract_failure_excerpt(summary, max_chars=480)
     why = f"{failure}: {excerpt}".strip() if excerpt else str(failure)
     guidance = FAILURE_GUIDANCE.get(str(failure), "Fix the root cause and re-verify.")
     log_hint = f"\nFull failure log: `{fail_log_path}`" if fail_log_path else ""
-    prev_fps = list(prev_fingerprints or ticket.get("failure_fingerprints") or [])
+    prev_fps = list(prev_fingerprints if prev_fingerprints is not None else (ticket.get("failure_fingerprints") or []))
     doom_loop = bool(cur_fingerprint and cur_fingerprint in prev_fps)
+    if same_root_cause_streak is None:
+        streak = 2 if doom_loop else 1
+    else:
+        streak = int(same_root_cause_streak)
+
+    eff_child_tid = str(child_thread_id or "").strip() or str(ticket.get("child_thread_id") or "").strip()
+    warm_ok, warm_reason, healthy_cap = evaluate_warm_reuse(
+        ticket,
+        failure,
+        ctx_k=ctx_k,
+        child_thread_id=eff_child_tid,
+        idle_s=idle_s,
+        max_input_k=ticket.get("max_input_k") or 200,
+        family=ticket.get("family") or "",
+        warm_cache_ttl_s=warm_cache_ttl_s,
+        doom_loop=doom_loop,
+        same_root_cause_streak=streak,
+        context_noisy=context_noisy,
+        parent_thread_id=parent_thread_id,
+    )
+
+    def _annotate_cold(out):
+        if eff_child_tid:
+            out["cold_restart_reason"] = warm_reason
+            out["healthy_ctx_cap_k"] = healthy_cap
+            if warm_reason in (
+                "same_root_cause_circuit_breaker",
+                "context_noisy_rot",
+                "context_budget_exceeded",
+                "role_upgrade_requires_cold_restart",
+                "cross_fork_parent_mismatch",
+            ):
+                out["cancel_child_recommended"] = True
+        if streak >= 2:
+            out["same_root_cause_streak"] = streak
+        return out
 
     if attempt >= MAX_EDIT_ATTEMPTS - 1 or (attempt >= 2 and slot == "DEEP_RCA"):
         out = {
@@ -2317,33 +2531,94 @@ def build_escalation_plan(ticket, failure, summary="", fail_log_path="", prev_fi
             out["fail_log_path"] = fail_log_path
         if doom_loop:
             out["doom_loop_detected"] = True
-        return out
-    if attempt == 1 and slot == "SCANNER":
+        return _annotate_cold(out)
+
+    # Immediate circuit-breaker: 2 consecutive failures on the same root cause (even during warm rounds at attempt == 1).
+    if streak >= 2 or (doom_loop and warm_rounds >= 1):
+        shift_note = (
+            "\nFORCED PERSPECTIVE SHIFT (circuit-breaker: identical failure fingerprint repeated): "
+            "discard the prior hypothesis completely and diagnose from first principles."
+        )
         out = {
-            "attempt": attempt, "action": "replan_role",
-            "message": f"SCANNER missed once ({failure}): re-plan as BUILDER with the gate feedback.",
+            "attempt": attempt, "action": "cancel_and_rca",
+            "doom_loop_detected": True,
+            "message": (
+                "Circuit-breaker tripped (same root cause failed 2 consecutive times): "
+                "task_cancel the child thread, run a clean read-only DEEP_RCA first, then cold-restart "
+                "the edit with a compact Anti-Drift Brief (dispatch_verify on the RCA returns resume_plan_args)."
+            ),
             "next_plan_args": _replan_args(
-                ticket, role="BUILDER",
-                goal=f"{ticket['goal']}\n\nPrevious attempt failed ({why}). {guidance}{log_hint}",
+                ticket, mode="read_only", role="DEEP_RCA", allow_globs=None, verify_cmds=None, parallel=None, gate_exemptions=None,
+                goal=(
+                    f"Root-cause why {attempt} attempt(s) failed ({why}).{shift_note}{log_hint}\n"
+                    f"Do not edit files; report the root cause with path:line evidence.\n\nOriginal goal: {base_goal}"
+                ),
             ),
         }
         if fail_log_path:
             out["fail_log_path"] = fail_log_path
+        return _annotate_cold(out)
+
+    if attempt == 1 and slot == "SCANNER":
+        out = {
+            "attempt": attempt, "action": "replan_role",
+            "message": f"SCANNER missed once ({failure}): cold-restart as BUILDER with targeted gate feedback (no in-thread role upgrade).",
+            "next_plan_args": _replan_args(
+                ticket, role="BUILDER",
+                goal=f"{base_goal}\n\nPrevious attempt failed ({why}). {guidance}{log_hint}",
+            ),
+        }
+        if fail_log_path:
+            out["fail_log_path"] = fail_log_path
+        return _annotate_cold(out)
+
+    if attempt == 1 and warm_ok:
+        ttl = int(warm_cache_ttl_s if warm_cache_ttl_s is not None else DEFAULT_WARM_CACHE_TTL_S)
+        expires_at = (now_dt + datetime.timedelta(seconds=ttl)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fallback_args = _replan_args(
+            ticket,
+            goal=f"{base_goal}\n\nPrevious attempt failed ({why}). {guidance}{log_hint}",
+        )
+        out = {
+            "attempt": attempt,
+            "warm_round": warm_rounds + 1,
+            "action": "warm_followup",
+            "reuse_eligible": True,
+            "healthy_ctx_cap_k": healthy_cap,
+            "cache_ttl_s": ttl,
+            "cache_expires_at": expires_at,
+            "message": (
+                f"Warm reuse eligible (round {warm_rounds + 1}/{MAX_WARM_ROUNDS}, ctx cap <= {healthy_cap}K, cache warm until {expires_at}): "
+                "send targeted gate feedback via t3_thread_send_args instead of paying cold-start cache overhead. "
+                "If parent thread was forked or child context is noisy/stale, use fallback_plan_args instead."
+            ),
+            "t3_thread_send_args": {
+                "threadId": eff_child_tid,
+                "mode": "auto",
+                "message": _format_warm_followup_message(ticket, failure, why, guidance, fail_log_path=fail_log_path),
+            },
+            "warm_reuse_guards": list(WARM_REUSE_GUARDS),
+            "fallback_plan_args": fallback_args,
+        }
+        if fail_log_path:
+            out["fail_log_path"] = fail_log_path
         return out
+
     if attempt == 1:
         out = {
             "attempt": attempt, "action": "retry",
-            "message": f"First failure ({failure}): retry once with targeted gate feedback.",
+            "message": f"First failure ({failure}): cold-restart once with targeted gate feedback.",
             "next_plan_args": _replan_args(
                 ticket,
-                goal=f"{ticket['goal']}\n\nPrevious attempt failed ({why}). {guidance}{log_hint}",
+                goal=f"{base_goal}\n\nPrevious attempt failed ({why}). {guidance}{log_hint}",
             ),
         }
         if failure == "FAIL_EMPTY_DIFF":
             out["stalled_empty_diff"] = True
         if fail_log_path:
             out["fail_log_path"] = fail_log_path
-        return out
+        return _annotate_cold(out)
+
     shift_note = (
         "\nFORCED PERSPECTIVE SHIFT (doom loop detected — identical failure fingerprint repeated): "
         "discard the prior hypothesis completely and diagnose from first principles."
@@ -2360,7 +2635,7 @@ def build_escalation_plan(ticket, failure, summary="", fail_log_path="", prev_fi
             ticket, mode="read_only", role="DEEP_RCA", allow_globs=None, verify_cmds=None, parallel=None, gate_exemptions=None,
             goal=(
                 f"Root-cause why {attempt} attempts failed ({why}).{shift_note}{log_hint}\n"
-                f"Do not edit files; report the root cause with path:line evidence.\n\nOriginal goal: {ticket['goal']}"
+                f"Do not edit files; report the root cause with path:line evidence.\n\nOriginal goal: {base_goal}"
             ),
         ),
     }
@@ -2368,7 +2643,7 @@ def build_escalation_plan(ticket, failure, summary="", fail_log_path="", prev_fi
         out["doom_loop_detected"] = True
     if fail_log_path:
         out["fail_log_path"] = fail_log_path
-    return out
+    return _annotate_cold(out)
 
 
 def append_review_verdict(sdir, ticket, verdict, notes="", now_dt=None, reviewer=None, lens="", critic_index=0, aggregate_verdict="", batch_review_id=""):
@@ -2859,6 +3134,9 @@ def _plan_and_lock_task_impl(
     retry_of="",
     user_directive=None,
     artifact_out=None,
+    verified_facts=None,
+    disproven_approaches=None,
+    parent_thread_id="",
     batch_id="",
     batch_index=0,
     state_dir=None,
@@ -3219,6 +3497,10 @@ def _plan_and_lock_task_impl(
     acceptance_criteria = [str(x).strip() for x in (acceptance_criteria or []) if str(x).strip()]
     non_goals = [str(x).strip() for x in (non_goals or []) if str(x).strip()]
     verify_cmds = list(verify_cmds or [])
+    verified_facts_list = [str(x).strip() for x in (verified_facts or []) if str(x).strip()]
+    disproven_list = [str(x).strip() for x in (disproven_approaches or []) if str(x).strip()]
+    eff_parent_thread_id = str(parent_thread_id or "").strip() or str(chain.get("parent_thread_id") or "").strip()
+    orig_goal = str(chain.get("original_goal") or goal.strip()).strip()
 
     # Contract-First / Interface Freeze: frozen_globs are readable reference contracts and strictly forbidden to edit.
     for fg in frozen_globs:
@@ -3243,6 +3525,56 @@ def _plan_and_lock_task_impl(
         custom_rules = prof["edit_rules"]
 
     brief_lines = [header, "", f"## Goal (Domain: `{domain}`)", goal.strip()]
+    anti_drift_handoff = False
+    if chain["attempt"] >= 2:
+        anti_drift_handoff = True
+        scope_parts = []
+        if allow_globs:
+            scope_parts.append(f"allow=`{', '.join(allow_globs)}`")
+        if anchors:
+            scope_parts.append(f"anchors=`{', '.join(anchors[:6])}`")
+        scope_str = "; ".join(scope_parts) if scope_parts else "(repo-wide bounded to goal)"
+
+        facts_parts = list(verified_facts_list[:4])
+        if chain.get("parent_artifact_path"):
+            facts_parts.append(f"Prior RCA artifact: `{chain['parent_artifact_path']}`")
+        facts_str = "; ".join(facts_parts) if facts_parts else "Verify directly from anchors (no raw log dumps)."
+
+        falsified_parts = list(disproven_list[:4])
+        for h in (chain.get("attempt_history") or [])[-4:]:
+            lbl = f"attempt {h.get('attempt', '?')}"
+            if h.get("warm_round"):
+                lbl += f".w{h['warm_round']}"
+            note = f"{lbl} [{h.get('model') or '?'} -> {h.get('outcome') or '?'}]: {str(h.get('excerpt') or '').replace(chr(10), ' ')[:140]}"
+            if h.get("fail_log_path"):
+                note += f" (log: `{h['fail_log_path']}`)"
+            falsified_parts.append(note)
+        falsified_str = "; ".join(falsified_parts) if falsified_parts else "Previous attempt failed; avoid repeating the same approach."
+
+        constraint_parts = []
+        if frozen_globs:
+            constraint_parts.append(f"frozen_globs=`{', '.join(frozen_globs)}`")
+        if non_goals:
+            constraint_parts.append(f"non_goals={'; '.join(non_goals[:3])}")
+        if deny_globs:
+            constraint_parts.append(f"deny=`{', '.join(deny_globs[:4])}`")
+        constraints_str = "; ".join(constraint_parts) if constraint_parts else "Respect strict scope boundaries and zero shortcuts."
+
+        verify_parts = []
+        if verify_cmds:
+            verify_parts.append(f"cmds=`{' && '.join(verify_cmds)}`")
+        if acceptance_criteria:
+            verify_parts.append(f"criteria={'; '.join(acceptance_criteria[:3])}")
+        verify_str = "; ".join(verify_parts) if verify_parts else "Pass Stage-1 scope/shortcut gate and report real exit codes."
+
+        brief_lines.extend([
+            "\n## Cold-Restart Handoff (Anti-Drift Brief)",
+            f"1. **Scope & Core Anchors**: {scope_str}",
+            f"2. **Verified Facts & Artifacts**: {facts_str}",
+            f"3. **Falsified Approaches (Do NOT Repeat)**: {falsified_str}",
+            f"4. **Immutable Constraints**: {constraints_str}",
+            f"5. **Acceptance & Verification**: {verify_str}",
+        ])
     if native_scouts:
         brief_lines.append("\n## Bounded Native Read-Only Scouts\n- You may use at most 3 native read-only research/explore subagents. Scouts may inspect and report only; no edits. Keep all file edits and verification in this current thread.")
     elif mode == "read_only":
@@ -3324,6 +3656,7 @@ def _plan_and_lock_task_impl(
         "created_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "caller_model": caller_entry["key"] if caller_entry else caller_raw,
         "goal": goal,
+        "original_goal": orig_goal,
         "mode": mode,
         "role": slot,
         "domain": domain,
@@ -3333,6 +3666,7 @@ def _plan_and_lock_task_impl(
         "t3_provider": chosen["t3_provider"],
         "model_id": chosen["model_id"],
         "family": chosen["family"],
+        "max_input_k": int(chosen.get("max_input_k") or 200),
         "effort": effort,
         "channel": ch_id,
         "allow_globs": allow_globs,
@@ -3341,6 +3675,12 @@ def _plan_and_lock_task_impl(
         "acceptance_criteria": acceptance_criteria,
         "non_goals": non_goals,
         "verify_cmds": verify_cmds,
+        "verified_facts": verified_facts_list,
+        "disproven_approaches": disproven_list,
+        "parent_thread_id": eff_parent_thread_id,
+        "child_thread_id": "",
+        "warm_rounds": 0,
+        "warm_followup_pending": False,
         "artifact_path": artifact_path,
         "batch_id": batch_id,
         "batch_index": int(batch_index or 0),
@@ -3353,6 +3693,9 @@ def _plan_and_lock_task_impl(
         "parent_task_id": chain["parent_task_id"],
         "failed_models": chain["failed_models"],
         "failure_fingerprints": chain["failure_fingerprints"],
+        "last_failure_fingerprint": chain["last_failure_fingerprint"],
+        "same_root_cause_streak": chain["same_root_cause_streak"],
+        "attempt_history": chain["attempt_history"],
         "resume_edit": chain["resume_edit"],
     }
     if norm_exemptions:
@@ -3397,6 +3740,7 @@ def _plan_and_lock_task_impl(
         **({"user_override": user_override} if user_override else {}),
         **({"artifact_path": artifact_path} if artifact_path else {}),
         **({"batch_id": batch_id} if batch_id else {}),
+        **({"anti_drift_handoff": True, "handoff_items": 5} if anti_drift_handoff else {}),
         "delegate_task_args": delegate_args,
     }
     if norm_exemptions:
@@ -3459,6 +3803,10 @@ def verify_locked_task(
     review_verdict="",
     review_notes="",
     critic_verdicts=None,
+    child_thread_id="",
+    idle_s=None,
+    context_noisy=False,
+    parent_thread_id="",
     state_dir=None,
     runtime_dir=None,
     t3_settings_path=None,
@@ -3476,6 +3824,43 @@ def verify_locked_task(
         ticket = json.load(f)
 
     repo_path = str(repo_path or "").strip() or str(ticket.get("repo_root") or "").strip() or "."
+    warm_cache_ttl_s = int(load_role_policy(sdir).get("global", {}).get("warm_cache_ttl_s", DEFAULT_WARM_CACHE_TTL_S))
+
+    eff_child_tid = str(child_thread_id or "").strip() or str(ticket.get("child_thread_id") or "").strip()
+    if eff_child_tid:
+        ticket["child_thread_id"] = eff_child_tid
+    eff_ctx_k = int(ctx_k or 0) or int(ticket.get("last_ctx_k") or 0)
+    if int(ctx_k or 0) > 0:
+        ticket["last_ctx_k"] = int(ctx_k)
+    eff_parent_tid = str(parent_thread_id or "").strip()
+
+    def _compute_idle_for_review():
+        if idle_s is not None:
+            return int(idle_s)
+        prev_v = parse_iso_utc(str(ticket.get("verified_at") or ""))
+        if prev_v is not None:
+            return max(0, int((now_dt - prev_v).total_seconds()))
+        return None
+
+    def _record_failure_state(failure_cls, summary_txt, fail_log_p=""):
+        prev_fps = list(ticket.get("failure_fingerprints") or [])
+        prev_last_fp = str(ticket.get("last_failure_fingerprint") or ticket.get("failure_fingerprint") or "").strip()
+        if prev_last_fp and prev_last_fp not in prev_fps:
+            prev_fps.append(prev_last_fp)
+        fp = _compute_failure_fingerprint(failure_cls, summary_txt, repo_path)
+        doom_hit = bool(fp and (fp in prev_fps or fp == prev_last_fp))
+        if fp and fp == prev_last_fp:
+            streak = int(ticket.get("same_root_cause_streak") or 1) + 1
+        elif doom_hit:
+            streak = 2
+        else:
+            streak = 1
+        ticket["failure_fingerprints"] = prev_fps
+        ticket["failure_fingerprint"] = fp
+        ticket["last_failure_fingerprint"] = fp
+        ticket["same_root_cause_streak"] = streak
+        _append_attempt_history(ticket, failure_cls, summary_txt, fail_log_path=fail_log_p, fingerprint=fp)
+        return prev_fps, fp, streak
 
     # Branch R: record the cross-family reviewer's verdict (no re-run of the Stage-1 gate).
     verdict = str(review_verdict or "").strip().lower()
@@ -3537,14 +3922,37 @@ def verify_locked_task(
                 if report_path:
                     summary_notes = f"Combined critic evidence is in `{report_path}`."
                     out["critic_report_path"] = report_path
-            esc = build_escalation_plan(ticket, "REVIEW_REJECT", summary_notes)
+            prev_fps, fp, streak = _record_failure_state("REVIEW_REJECT", summary_notes)
+            esc = build_escalation_plan(
+                ticket, "REVIEW_REJECT", summary_notes,
+                prev_fingerprints=prev_fps,
+                cur_fingerprint=fp,
+                child_thread_id=eff_child_tid,
+                ctx_k=eff_ctx_k,
+                idle_s=_compute_idle_for_review(),
+                context_noisy=context_noisy,
+                parent_thread_id=eff_parent_tid,
+                warm_cache_ttl_s=warm_cache_ttl_s,
+                same_root_cause_streak=streak,
+                now_dt=now_dt,
+            )
             if report_path:
                 esc["critic_report_path"] = report_path
-            if "next_plan_args" in esc:
+            for plan_key in ("next_plan_args", "fallback_plan_args"):
+                if plan_key in esc:
+                    if report_path:
+                        esc[plan_key]["goal"] += f"\n\nRead consolidated critic report: `{report_path}`"
+                    elif len(combined_notes) > 480:
+                        esc[plan_key]["goal"] += f"\n\nConsolidated critic evidence:\n{combined_notes}"
+            if esc.get("action") == "warm_followup":
+                ticket["warm_followup_pending"] = True
                 if report_path:
-                    esc["next_plan_args"]["goal"] += f"\n\nRead consolidated critic report: `{report_path}`"
+                    esc["t3_thread_send_args"]["message"] += f"\n- **Consolidated Critic Report**: `{report_path}`"
                 elif len(combined_notes) > 480:
-                    esc["next_plan_args"]["goal"] += f"\n\nConsolidated critic evidence:\n{combined_notes}"
+                    esc["t3_thread_send_args"]["message"] += f"\n- **Consolidated Critic Evidence**:\n{combined_notes}"
+            else:
+                ticket["warm_followup_pending"] = False
+            save_ticket(sdir, ticket)
             out["escalation_plan"] = esc
         return out
     if verdict:
@@ -3552,10 +3960,25 @@ def verify_locked_task(
             raise ValueError("review_verdict must be 'approve' or 'reject'")
         rec = append_review_verdict(sdir, ticket, verdict, review_notes, now_dt=now_dt)
         ticket["review_verdict"] = verdict
-        save_ticket(sdir, ticket)
         out = {"task_id": task_id, "review_recorded": True, "verdict": verdict, "reviewer": rec["reviewer"]}
         if verdict == "reject":
-            out["escalation_plan"] = build_escalation_plan(ticket, "REVIEW_REJECT", review_notes)
+            prev_fps, fp, streak = _record_failure_state("REVIEW_REJECT", review_notes)
+            esc = build_escalation_plan(
+                ticket, "REVIEW_REJECT", review_notes,
+                prev_fingerprints=prev_fps,
+                cur_fingerprint=fp,
+                child_thread_id=eff_child_tid,
+                ctx_k=eff_ctx_k,
+                idle_s=_compute_idle_for_review(),
+                context_noisy=context_noisy,
+                parent_thread_id=eff_parent_tid,
+                warm_cache_ttl_s=warm_cache_ttl_s,
+                same_root_cause_streak=streak,
+                now_dt=now_dt,
+            )
+            ticket["warm_followup_pending"] = (esc.get("action") == "warm_followup")
+            out["escalation_plan"] = esc
+        save_ticket(sdir, ticket)
         return out
 
     # Branch A: Out-of-Quota / Usage-Limit Abort -> Park via Quota Snooze, 0% Quality Penalty, Auto-Reroute!
@@ -3632,7 +4055,11 @@ def verify_locked_task(
         # A quota stop is not a quality failure: the rerouted ticket keeps this attempt's chain position.
         new_t = load_ticket(sdir, rerouted.get("task_id", "")) if isinstance(rerouted, dict) else None
         if new_t:
-            for k in ("attempt", "root_task_id", "parent_task_id", "failed_models", "failure_fingerprints", "resume_edit"):
+            for k in (
+                "attempt", "root_task_id", "parent_task_id", "failed_models", "failure_fingerprints",
+                "resume_edit", "original_goal", "attempt_history", "last_failure_fingerprint",
+                "same_root_cause_streak", "parent_thread_id",
+            ):
                 new_t[k] = ticket.get(k, new_t.get(k))
             new_t["root_task_id"] = new_t.get("root_task_id") or task_id
             save_ticket(sdir, new_t)
@@ -3650,6 +4077,10 @@ def verify_locked_task(
         }
 
     # Branch B: Standard Deterministic Git & Test Verification Gate
+    if ticket.get("warm_followup_pending"):
+        ticket["warm_rounds"] = int(ticket.get("warm_rounds") or 0) + 1
+        ticket["warm_followup_pending"] = False
+
     verify_script = os.path.join(rdir, "scripts", "verify-diff.sh")
     if not os.path.isfile(verify_script):
         raise RuntimeError(f"Missing verify-diff.sh at {verify_script}")
@@ -3753,6 +4184,9 @@ def verify_locked_task(
 
     ticket["outcome"] = resp["stage1_status"]
     ticket["worker_elapsed_s"] = worker_elapsed_s
+    ticket["verified_at"] = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if int(ticket.get("warm_rounds") or 0) > 0:
+        resp["warm_rounds"] = int(ticket["warm_rounds"])
     if not passed:
         fail_log_published = ""
         if os.path.isfile(fail_log_tmp):
@@ -3761,16 +4195,30 @@ def verify_locked_task(
         if fail_log_published:
             resp["fail_log_path"] = fail_log_published
             ticket["fail_log_path"] = fail_log_published
-        fp = _compute_failure_fingerprint(resp["stage1_status"], stdout_txt or stderr_txt, repo_path, base_used, ignore_paths)
-        ticket["failure_fingerprint"] = fp
+        prev_fps, fp, streak = _record_failure_state(
+            resp["stage1_status"], stdout_txt or stderr_txt, fail_log_p=fail_log_published
+        )
         resp["failure_fingerprint"] = fp
-        resp["escalation_plan"] = build_escalation_plan(
+        resp["same_root_cause_streak"] = streak
+        esc = build_escalation_plan(
             ticket, resp["stage1_status"], stdout_txt or stderr_txt,
             fail_log_path=fail_log_published,
-            prev_fingerprints=ticket.get("failure_fingerprints") or [],
+            prev_fingerprints=prev_fps,
             cur_fingerprint=fp,
+            child_thread_id=eff_child_tid,
+            ctx_k=eff_ctx_k,
+            idle_s=idle_s,
+            context_noisy=context_noisy,
+            parent_thread_id=eff_parent_tid,
+            warm_cache_ttl_s=warm_cache_ttl_s,
+            same_root_cause_streak=streak,
+            now_dt=now_dt,
         )
+        ticket["warm_followup_pending"] = (esc.get("action") == "warm_followup")
+        resp["escalation_plan"] = esc
     else:
+        ticket["warm_followup_pending"] = False
+        ticket["same_root_cause_streak"] = 0
         art_p = str(ticket.get("artifact_path") or "").strip()
         art_exists = bool(art_p and os.path.isfile(art_p))
         if art_exists:

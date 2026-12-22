@@ -311,6 +311,281 @@ with open(old_ticket, "w", encoding="utf-8") as f:
 os.utime(old_ticket, (time.time() - 40 * 86400, time.time() - 40 * 86400))
 gc_res = core.prune_stale_state(state_dir=sdir, keep_days=30)
 assert gc_res["tickets"] == 1 and not os.path.exists(old_ticket), gc_res
+
+# 7. Subagent Context Lifecycle: Warm Reuse, Health/TTL/Noise/Fork/Cache Guards, Same-Root-Cause Circuit-Breaker & Anti-Drift Brief
+import datetime
+import mcp_server
+
+lc_root = tempfile.mkdtemp(prefix="t3d-lifecycle-")
+try:
+    lc_repo = os.path.join(lc_root, "repo")
+    lc_sdir = os.path.join(lc_root, "state")
+    lc_t3s = os.path.join(lc_root, "settings.json")
+    os.makedirs(lc_repo, exist_ok=True)
+    os.makedirs(lc_sdir, exist_ok=True)
+    subprocess.run(["git", "-C", lc_repo, "init", "-q"], check=True)
+    subprocess.run(["git", "-C", lc_repo, "config", "user.email", "t3@example.com"], check=True)
+    subprocess.run(["git", "-C", lc_repo, "config", "user.name", "T3"], check=True)
+    with open(os.path.join(lc_repo, "app.py"), "w", encoding="utf-8") as f:
+        f.write("VAL = 1\n")
+    subprocess.run(["git", "-C", lc_repo, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", lc_repo, "commit", "-q", "-m", "init"], check=True)
+    with open(lc_t3s, "w", encoding="utf-8") as f:
+        json.dump({
+            "providerInstances": {
+                "antigravity": {"driver": "antigravity", "enabled": True},
+                "codex": {"driver": "codex", "enabled": True},
+            }
+        }, f)
+    core.save_capabilities_snapshot({
+        "providers": [
+            {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+             "models": [{"id": "gemini-4-carbon", "contextWindow": 1000, "options": [{"id": "thought_level", "values": ["high"]}]}]},
+            {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+             "models": [{"id": "gpt-6.3-astra", "contextWindow": 200, "options": [{"id": "reasoningEffort", "values": ["medium", "high"]}]}]},
+        ]
+    }, state_dir=lc_sdir, t3_settings_path=lc_t3s)
+
+    t0 = datetime.datetime(2026, 12, 23, 10, 0, 0, tzinfo=datetime.timezone.utc)
+    # 7a. Warm reuse happy path + normal dev iteration (distinct failure fingerprint) + warm round cap
+    check_script = (
+        "python3 -c 'import pathlib, sys; txt = pathlib.Path(\"app.py\").read_text(); "
+        "sys.exit(0) if \"OK\" in txt else (print(txt.strip()), sys.exit(1))'"
+    )
+    pl = core.plan_and_lock_task(
+        goal="Fix app.py value",
+        caller_model="antigravity:gemini-4-carbon",
+        mode="edit",
+        role="BUILDER",
+        allow_globs=["app.py"],
+        frozen_globs=["README.md"],
+        non_goals=["Do not touch unrelated configs"],
+        verify_cmds=[check_script],
+        parent_thread_id="parent-orig",
+        repo_path=lc_repo,
+        state_dir=lc_sdir,
+        runtime_dir=rdir,
+        t3_settings_path=lc_t3s,
+        now_dt=t0,
+    )
+    with open(os.path.join(lc_repo, "app.py"), "w", encoding="utf-8") as f:
+        f.write("ERR_SYNTAX_A\n")
+    v_w1 = core.verify_locked_task(
+        pl["task_id"], repo_path=lc_repo, child_thread_id="child-th-1", ctx_k=40, idle_s=45,
+        parent_thread_id="parent-orig", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    e_w1 = v_w1["escalation_plan"]
+    assert e_w1["action"] == "warm_followup" and e_w1["warm_round"] == 1 and e_w1["reuse_eligible"] is True, e_w1
+    assert e_w1["t3_thread_send_args"]["threadId"] == "child-th-1" and e_w1["t3_thread_send_args"]["mode"] == "auto", e_w1
+    assert "fallback_plan_args" in e_w1 and e_w1["cache_expires_at"] == "2026-12-23T10:05:00Z", e_w1
+    assert any("fork" in g.lower() for g in e_w1["warm_reuse_guards"]), e_w1
+
+    # Warm round 1 fixes ERR_SYNTAX_A and hits a NEW distinct error ERR_EDGE_B -> normal iteration allowed (warm round 2)!
+    with open(os.path.join(lc_repo, "app.py"), "w", encoding="utf-8") as f:
+        f.write("ERR_EDGE_B\n")
+    v_w2 = core.verify_locked_task(
+        pl["task_id"], repo_path=lc_repo, ctx_k=60, idle_s=60, parent_thread_id="parent-orig",
+        state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0 + datetime.timedelta(seconds=60),
+    )
+    e_w2 = v_w2["escalation_plan"]
+    assert v_w2.get("warm_rounds") == 1 and v_w2.get("same_root_cause_streak") == 1, v_w2
+    assert e_w2["action"] == "warm_followup" and e_w2["warm_round"] == 2, e_w2
+
+    # Warm round 2 hits a 3rd distinct error ERR_EDGE_C -> warm_round_cap_reached forces cold restart (retry)
+    with open(os.path.join(lc_repo, "app.py"), "w", encoding="utf-8") as f:
+        f.write("ERR_EDGE_C\n")
+    v_w3 = core.verify_locked_task(
+        pl["task_id"], repo_path=lc_repo, ctx_k=70, idle_s=60, parent_thread_id="parent-orig",
+        state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0 + datetime.timedelta(seconds=120),
+    )
+    e_w3 = v_w3["escalation_plan"]
+    assert e_w3["action"] == "retry" and e_w3.get("cold_restart_reason") == "warm_round_cap_reached", e_w3
+
+    # 7b. Cold-Restart Anti-Drift Brief & non-bloating original_goal via MCP dispatch_plan
+    cold_args = dict(e_w3["next_plan_args"])
+    cold_args["verified_facts"] = ["app.py is read by check_script"]
+    cold_args["disproven_approaches"] = ["Setting raw ERR_SYNTAX_A string fails check"]
+    p_cold = core.plan_and_lock_task(
+        state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0 + datetime.timedelta(seconds=150),
+        **cold_args,
+    )
+    assert p_cold.get("anti_drift_handoff") is True and p_cold.get("handoff_items") == 5, p_cold
+    task_txt = p_cold["delegate_task_args"]["task"]
+    assert "## Cold-Restart Handoff (Anti-Drift Brief)" in task_txt, task_txt
+    assert "app.py is read by check_script" in task_txt and "Setting raw ERR_SYNTAX_A string fails check" in task_txt, task_txt
+    assert "ERR_EDGE_C" in task_txt and "README.md" in task_txt, task_txt
+    t_cold = core.load_ticket(lc_sdir, p_cold["task_id"])
+    assert t_cold["original_goal"] == "Fix app.py value", t_cold
+    assert t_cold["goal"].count("Previous attempt failed") == 1, t_cold["goal"]
+
+    # 7c. Same-root-cause x2 circuit-breaker on warm follow-up (trips cancel_and_rca even at attempt == 1!)
+    pl_cb = core.plan_and_lock_task(
+        goal="Fix circuit breaker target", caller_model="antigravity:gemini-4-carbon", mode="edit", role="BUILDER",
+        allow_globs=["app.py"], verify_cmds=[check_script], parent_thread_id="parent-cb",
+        repo_path=lc_repo, state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    with open(os.path.join(lc_repo, "app.py"), "w", encoding="utf-8") as f:
+        f.write("SAME_ROOT_ERR\n")
+    v_cb1 = core.verify_locked_task(
+        pl_cb["task_id"], repo_path=lc_repo, child_thread_id="child-cb", ctx_k=30, idle_s=20,
+        parent_thread_id="parent-cb", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    assert v_cb1["escalation_plan"]["action"] == "warm_followup", v_cb1
+    v_cb2 = core.verify_locked_task(
+        pl_cb["task_id"], repo_path=lc_repo, child_thread_id="child-cb", ctx_k=35, idle_s=25,
+        parent_thread_id="parent-cb", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0 + datetime.timedelta(seconds=30),
+    )
+    e_cb2 = v_cb2["escalation_plan"]
+    assert e_cb2["action"] == "cancel_and_rca" and e_cb2.get("doom_loop_detected") is True, e_cb2
+    assert e_cb2.get("cold_restart_reason") == "same_root_cause_circuit_breaker" and e_cb2.get("cancel_child_recommended") is True, e_cb2
+    assert e_cb2.get("same_root_cause_streak") == 2 and e_cb2["next_plan_args"]["role"] == "DEEP_RCA", e_cb2
+
+    # 7d. Health / TTL / Noise / Cross-Fork / Empty-Diff / Role-Upgrade Cache Guards
+    _guard_seq = [0]
+    def _fresh_builder(content=None):
+        p = core.plan_and_lock_task(
+            goal="Guard test", caller_model="antigravity:gemini-4-carbon", mode="edit", role="BUILDER",
+            allow_globs=["app.py"], verify_cmds=[check_script], parent_thread_id="parent-guard",
+            repo_path=lc_repo, state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+        )
+        if content is not None:
+            _guard_seq[0] += 1
+            with open(os.path.join(lc_repo, "app.py"), "w", encoding="utf-8") as f:
+                f.write(f"{content}_{_guard_seq[0]}\n")
+        return p
+
+    # Empty-diff stall forces cold restart even with child_thread_id
+    pg_empty = _fresh_builder(content=None)
+    vg_empty = core.verify_locked_task(
+        pg_empty["task_id"], repo_path=lc_repo, child_thread_id="ch-empty", ctx_k=20, idle_s=10,
+        parent_thread_id="parent-guard", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    assert vg_empty["stage1_status"] == "FAIL_EMPTY_DIFF" and vg_empty["escalation_plan"]["cold_restart_reason"] == "empty_diff_stall", vg_empty
+
+    # Context budget exceeded (gpt-6.3-astra has 200K window -> 50% healthy cap = 100K; ctx_k=105 exceeds cap)
+    pg_ctx = _fresh_builder("ERR_CTX")
+    vg_ctx = core.verify_locked_task(
+        pg_ctx["task_id"], repo_path=lc_repo, child_thread_id="ch-ctx", ctx_k=105, idle_s=20,
+        parent_thread_id="parent-guard", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    assert vg_ctx["escalation_plan"]["action"] == "retry" and vg_ctx["escalation_plan"]["cold_restart_reason"] == "context_budget_exceeded", vg_ctx
+    assert vg_ctx["escalation_plan"]["healthy_ctx_cap_k"] == 100 and vg_ctx["escalation_plan"].get("cancel_child_recommended") is True, vg_ctx
+
+    # Prefix cache cold (idle_s=360 > 300s)
+    pg_ttl = _fresh_builder("ERR_TTL")
+    vg_ttl = core.verify_locked_task(
+        pg_ttl["task_id"], repo_path=lc_repo, child_thread_id="ch-ttl", ctx_k=40, idle_s=360,
+        parent_thread_id="parent-guard", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    assert vg_ttl["escalation_plan"]["action"] == "retry" and vg_ttl["escalation_plan"]["cold_restart_reason"] == "prefix_cache_cold", vg_ttl
+
+    # Context noisy rot
+    pg_noise = _fresh_builder("ERR_NOISE")
+    vg_noise = core.verify_locked_task(
+        pg_noise["task_id"], repo_path=lc_repo, child_thread_id="ch-noise", ctx_k=40, idle_s=20, context_noisy=True,
+        parent_thread_id="parent-guard", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    assert vg_noise["escalation_plan"]["action"] == "retry" and vg_noise["escalation_plan"]["cold_restart_reason"] == "context_noisy_rot", vg_noise
+    assert vg_noise["escalation_plan"].get("cancel_child_recommended") is True, vg_noise
+
+    # Cross-fork parent thread mismatch
+    pg_fork = _fresh_builder("ERR_FORK")
+    vg_fork = core.verify_locked_task(
+        pg_fork["task_id"], repo_path=lc_repo, child_thread_id="ch-fork", ctx_k=40, idle_s=20,
+        parent_thread_id="parent-FORKED-NEW", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    assert vg_fork["escalation_plan"]["action"] == "retry" and vg_fork["escalation_plan"]["cold_restart_reason"] == "cross_fork_parent_mismatch", vg_fork
+    assert vg_fork["escalation_plan"].get("cancel_child_recommended") is True, vg_fork
+
+    # SCANNER -> BUILDER role upgrade forces cold restart (Cache Guard: no in-thread model/role switch)
+    pg_scan = core.plan_and_lock_task(
+        goal="Scanner guard test", caller_model="antigravity:gemini-4-carbon", mode="edit", role="SCANNER",
+        allow_globs=["app.py"], verify_cmds=[check_script], parent_thread_id="parent-guard",
+        repo_path=lc_repo, state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    with open(os.path.join(lc_repo, "app.py"), "w", encoding="utf-8") as f:
+        f.write("ERR_SCAN\n")
+    vg_scan = core.verify_locked_task(
+        pg_scan["task_id"], repo_path=lc_repo, child_thread_id="ch-scan", ctx_k=25, idle_s=15,
+        parent_thread_id="parent-guard", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    assert vg_scan["escalation_plan"]["action"] == "replan_role" and vg_scan["escalation_plan"]["cold_restart_reason"] == "role_upgrade_requires_cold_restart", vg_scan
+
+    # 7e. Review reject auto-idle check: warm within TTL (+120s), cold past TTL (+420s)
+    pg_rev = _fresh_builder("OK_REV1")
+    v_pass = core.verify_locked_task(
+        pg_rev["task_id"], repo_path=lc_repo, child_thread_id="ch-rev", ctx_k=50,
+        parent_thread_id="parent-guard", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    assert v_pass["passed"] is True, v_pass
+    rv_warm = core.verify_locked_task(
+        pg_rev["task_id"], repo_path=lc_repo,
+        critic_verdicts=[{"reviewer": "antigravity:gemini-4-carbon", "verdict": "reject", "notes": "app.py:1 add doc"}],
+        parent_thread_id="parent-guard", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s,
+        now_dt=t0 + datetime.timedelta(seconds=120),
+    )
+    assert rv_warm["escalation_plan"]["action"] == "warm_followup" and "app.py:1 add doc" in rv_warm["escalation_plan"]["t3_thread_send_args"]["message"], rv_warm
+
+    pg_rev_cold = _fresh_builder("OK_REV2")
+    core.verify_locked_task(
+        pg_rev_cold["task_id"], repo_path=lc_repo, child_thread_id="ch-rev2", ctx_k=50,
+        parent_thread_id="parent-guard", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    rv_cold = core.verify_locked_task(
+        pg_rev_cold["task_id"], repo_path=lc_repo,
+        critic_verdicts=[{"reviewer": "antigravity:gemini-4-carbon", "verdict": "reject", "notes": "app.py:1 edge"}],
+        parent_thread_id="parent-guard", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s,
+        now_dt=t0 + datetime.timedelta(seconds=420),
+    )
+    assert rv_cold["escalation_plan"]["action"] == "retry" and rv_cold["escalation_plan"]["cold_restart_reason"] == "prefix_cache_cold", rv_cold
+
+    # 7f. Global policy warm_cache_ttl_s=0 disables warm reuse; invalid values fail fast
+    core.set_global_role_policy({"warm_cache_ttl_s": 0}, state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s)
+    assert core.load_role_policy(lc_sdir)["global"]["warm_cache_ttl_s"] == 0
+    pg_dis = _fresh_builder("ERR_DISABLED")
+    vg_dis = core.verify_locked_task(
+        pg_dis["task_id"], repo_path=lc_repo, child_thread_id="ch-dis", ctx_k=20, idle_s=10,
+        parent_thread_id="parent-guard", state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s, now_dt=t0,
+    )
+    assert vg_dis["escalation_plan"]["action"] == "retry" and vg_dis["escalation_plan"]["cold_restart_reason"] == "warm_reuse_disabled", vg_dis
+    for bad_ttl in (-1, 3601, True, "300"):
+        try:
+            core.set_global_role_policy({"warm_cache_ttl_s": bad_ttl}, state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s)
+            raise AssertionError(f"Expected ValueError for warm_cache_ttl_s={bad_ttl!r}")
+        except ValueError:
+            pass
+
+    # 7g. MCP schema roundtrip sanity for new parameters
+    core.set_global_role_policy({"warm_cache_ttl_s": 300}, state_dir=lc_sdir, runtime_dir=rdir, t3_settings_path=lc_t3s)
+    prev_sdir = os.environ.get("T3_DISPATCH_STATE_DIR")
+    prev_t3s = os.environ.get("T3_SETTINGS_PATH")
+    os.environ["T3_DISPATCH_STATE_DIR"] = lc_sdir
+    os.environ["T3_SETTINGS_PATH"] = lc_t3s
+    try:
+        mcp_p = mcp_server.dispatch_tool_call("dispatch_plan", {
+            "caller_model": "antigravity:gemini-4-carbon", "goal": "MCP check", "mode": "edit", "role": "BUILDER",
+            "allow_globs": ["app.py"], "verify_cmds": [check_script], "repo_path": lc_repo,
+            "parent_thread_id": "mcp-parent", "verified_facts": ["fact-1"], "disproven_approaches": ["bad-1"],
+        })
+        with open(os.path.join(lc_repo, "app.py"), "w", encoding="utf-8") as f:
+            f.write("ERR_MCP_1\n")
+        mcp_v = mcp_server.dispatch_tool_call("dispatch_verify", {
+            "task_id": mcp_p["task_id"], "repo_path": lc_repo,
+            "child_thread_id": "mcp-child", "ctx_k": 30, "idle_s": 10, "context_noisy": False,
+            "parent_thread_id": "mcp-parent",
+        })
+        assert mcp_v["escalation_plan"]["action"] == "warm_followup", mcp_v
+    finally:
+        if prev_sdir is None:
+            os.environ.pop("T3_DISPATCH_STATE_DIR", None)
+        else:
+            os.environ["T3_DISPATCH_STATE_DIR"] = prev_sdir
+        if prev_t3s is None:
+            os.environ.pop("T3_SETTINGS_PATH", None)
+        else:
+            os.environ["T3_SETTINGS_PATH"] = prev_t3s
+finally:
+    shutil.rmtree(lc_root, ignore_errors=True)
 PYEOF
 
 echo "  [PASS] Suite 13: All P0 + P1 + P2 upgrades verified!"
