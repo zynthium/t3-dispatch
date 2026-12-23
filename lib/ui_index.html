@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>t3-dispatch · 双维调度控制台</title>
+  <title>t3-dispatch · 优先级调度控制台</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -352,12 +352,12 @@
     </header>
 
     <div class="tabs" role="tablist" aria-label="主视图">
-      <button type="button" role="tab" aria-selected="true" aria-controls="panel-models" class="tab active" data-tab="models" onclick="switchTab('models')">模型维度</button>
-      <button type="button" role="tab" aria-selected="false" aria-controls="panel-providers" class="tab" data-tab="providers" onclick="switchTab('providers')">供应商维度</button>
+      <button type="button" role="tab" aria-selected="true" aria-controls="panel-models" class="tab active" data-tab="models" onclick="switchTab('models')">模型优先级</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="panel-providers" class="tab" data-tab="providers" onclick="switchTab('providers')">供应商优先级</button>
       <button type="button" role="tab" aria-selected="false" aria-controls="panel-advanced" class="tab" data-tab="advanced" onclick="switchTab('advanced')">日志与高级</button>
     </div>
 
-    <!-- Tab 1: 模型维度 (Layer 1) -->
+    <!-- Tab 1: 模型优先级 (Layer 1) -->
     <div id="panel-models" class="panel active" role="tabpanel">
       <!-- Compact 1-strip Orchestrators bar -->
       <div class="orch-bar">
@@ -377,7 +377,7 @@
       </div>
 
       <div class="sec-note">
-        <span><strong>工作模型与终验顺位</strong> · 拖动 <span class="mono">⋮⋮</span> 或用 <span class="mono">↑/↓</span> 排序；自定义后启用严格顺位优先，点击模型名可编辑提示词。</span>
+        <span><strong>工作模型优先级</strong> · 拖动 <span class="mono">⋮⋮</span> 或用 <span class="mono">↑/↓</span> 调整排序；手动调整后严格按从上到下优先调度，不可用时自动顺延。点击模型名可编辑提示词。</span>
       </div>
 
       <div class="role-queues-grid" id="role-queues"></div>
@@ -385,7 +385,7 @@
       <div class="card" id="reviewer-queues-card">
         <div class="card-hd">
           <div>
-            <span class="card-hd-title">跨家族终验顺位 (REVIEWER)</span>
+            <span class="card-hd-title">跨家族终验优先级 (REVIEWER)</span>
             <span class="card-hd-sub" style="margin-left:8px;">按被审代码作者家族隔离 · 自动过滤同家族与禁审模型</span>
           </div>
         </div>
@@ -393,20 +393,20 @@
       </div>
     </div>
 
-    <!-- Tab 2: 供应商维度 (Layer 2) -->
+    <!-- Tab 2: 供应商优先级 (Layer 2) -->
     <div id="panel-providers" class="panel" role="tabpanel">
       <div class="card">
         <div class="card-hd">
           <div>
-            <div class="card-hd-title">供应商实例顺位与配额</div>
-            <div class="card-hd-sub">仅同模型 ID 多实例时按从上到下顺位选择（不跨模型抢单）；挂起或 <span class="mono">minimal</span> 常规任务自动后置。</div>
+            <div class="card-hd-title">供应商优先级排序</div>
+            <div class="card-hd-sub">同一模型在多个供应商可用时，按从上到下优先级依次选择（不跨模型抢单）；挂起或设为 <span class="mono">minimal</span> 的供应商在常规任务中自动降级。</div>
           </div>
           <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
             <label style="font-size:12px; color:var(--muted); display:inline-flex; align-items:center; gap:4px;">
               <input type="checkbox" id="q-show-disabled" onchange="toggleShowDisabled()"> 显示已禁用
             </label>
             <div id="clear-all-snooze-wrap"></div>
-            <button type="button" class="sm" onclick="resetInstancePriorities()">重置同权</button>
+            <button type="button" class="sm" onclick="resetInstancePriorities()">恢复默认优先级</button>
           </div>
         </div>
         <div id="inst-list" class="dnd-list inst-list" data-reorder-list data-kind="instance"></div>
@@ -747,6 +747,32 @@
       );
     }
 
+    function stripModelPrefix(mid) {
+      const s = String(mid || "").trim();
+      const idx = s.lastIndexOf("/");
+      return idx >= 0 && idx < s.length - 1 ? s.slice(idx + 1) : s;
+    }
+
+    function buildModelDisplayMap(modelIds) {
+      const counts = new Map();
+      const uniqueIds = Array.from(new Set((modelIds || []).map(x => String(x || ""))));
+      for (const id of uniqueIds) {
+        const short = stripModelPrefix(id);
+        counts.set(short, (counts.get(short) || 0) + 1);
+      }
+      const map = new Map();
+      for (const id of uniqueIds) {
+        const short = stripModelPrefix(id);
+        if ((counts.get(short) || 0) > 1 && id.includes("/")) {
+          const prefix = id.slice(0, id.lastIndexOf("/"));
+          map.set(id, `${short} (${prefix})`);
+        } else {
+          map.set(id, short);
+        }
+      }
+      return map;
+    }
+
     function instDisplayName(instId) {
       if (!instId) return "";
       if (STATE && Array.isArray(STATE.instances)) {
@@ -994,24 +1020,28 @@
         if (members.some(m => m.can_orchestrate)) orchEntries.push(item);
         else nonOrchEntries.push(item);
       }
-      orchEntries.sort((a, b) => (b.tier - a.tier) || a.mid.localeCompare(b.mid));
-      nonOrchEntries.sort((a, b) => (b.tier - a.tier) || a.mid.localeCompare(b.mid));
+      orchEntries.sort((a, b) => (b.tier - a.tier) || stripModelPrefix(a.mid).localeCompare(stripModelPrefix(b.mid)));
+      nonOrchEntries.sort((a, b) => (b.tier - a.tier) || stripModelPrefix(a.mid).localeCompare(stripModelPrefix(b.mid)));
+      const orchDispMap = buildModelDisplayMap(orchEntries.map(o => o.mid));
+      const nonOrchDispMap = buildModelDisplayMap(nonOrchEntries.map(o => o.mid));
 
       document.getElementById("orch-chips").innerHTML = orchEntries.length
         ? orchEntries.map(o => {
             const nextTier = o.tier === 3 ? 2 : (o.tier === 2 ? 1 : 3);
-            return `<span class="orch-chip">
-              <span class="mono">${esc(o.mid)}</span>
+            const label = orchDispMap.get(o.mid) || stripModelPrefix(o.mid);
+            return `<span class="orch-chip" title="${esc(o.mid)}">
+              <span class="mono">${esc(label)}</span>
               <button type="button" class="orch-chip-tier" title="点击切换能力水位（当前 T${o.tier}）" onclick="changeModelTier(${escJsAttr(o.targetKey)}, ${nextTier})">T${o.tier}</button>
-              <button type="button" class="orch-chip-rm" title="关闭主控权限" aria-label="关闭 ${esc(o.mid)} 主控权限" onclick="toggleModelRole(${escJsAttr(o.targetKey)}, 'can_orchestrate', false)">×</button>
+              <button type="button" class="orch-chip-rm" title="关闭主控权限" aria-label="关闭 ${esc(label)} 主控权限" onclick="toggleModelRole(${escJsAttr(o.targetKey)}, 'can_orchestrate', false)">×</button>
             </span>`;
           }).join("")
         : `<span style="font-size:12px; color:var(--muted);">当前未启用任何主控模型，请从右侧下拉启用。</span>`;
 
       const addSel = document.getElementById("orch-add-select");
-      addSel.innerHTML = `<option value="">+ 启用主控…</option>` + nonOrchEntries.map(o =>
-        `<option value="${esc(o.targetKey)}">${esc(o.mid)} · T${o.tier}</option>`
-      ).join("");
+      addSel.innerHTML = `<option value="">+ 启用主控…</option>` + nonOrchEntries.map(o => {
+        const label = nonOrchDispMap.get(o.mid) || stripModelPrefix(o.mid);
+        return `<option value="${esc(o.targetKey)}">${esc(label)} · T${o.tier}</option>`;
+      }).join("");
     }
 
     async function addOrchestratorModel(targetKey) {
@@ -1044,7 +1074,8 @@
       return `<span class="rank-pill rank-other">#${idx + 1}</span>`;
     }
 
-    function renderQueueRow(mid, idx, total, kind, key, info) {
+    function renderQueueRow(mid, displayLabel, idx, total, kind, key, info) {
+      const label = displayLabel || stripModelPrefix(mid);
       const upDis = idx === 0 ? "disabled" : "";
       const dnDis = idx === total - 1 ? "disabled" : "";
       const rmDis = total <= 1 ? "disabled" : "";
@@ -1052,19 +1083,20 @@
       const rmCall = kind === "role"
         ? `removeRoleQueueModel(${escJsAttr(key)}, ${escJsAttr(mid)})`
         : `removeReviewerQueueModel(${escJsAttr(key)}, ${escJsAttr(mid)})`;
-      return `<div class="dnd-item" data-id="${esc(mid)}" data-label="${esc(mid)}">
-        <button type="button" class="drag-handle" aria-label="拖动调整 ${esc(mid)} 顺位">⋮⋮</button>
+      const fullTip = `${mid}\n${info.tooltip}`;
+      return `<div class="dnd-item" data-id="${esc(mid)}" data-label="${esc(label)}">
+        <button type="button" class="drag-handle" aria-label="拖动调整 ${esc(label)} 优先级">⋮⋮</button>
         ${rankPillHtml(idx)}
-        <div class="dnd-main" title="${esc(info.tooltip)}">
+        <div class="dnd-main" title="${esc(fullTip)}">
           <span class="dot ${info.dotCls}"></span>
-          <button type="button" class="link-btn dnd-mid" onclick="openPromptModal(${escJsAttr('*:' + mid)})" title="点击编辑个性化提示词\n${esc(info.tooltip)}">${esc(mid)}</button>
+          <button type="button" class="link-btn dnd-mid" onclick="openPromptModal(${escJsAttr('*:' + mid)})" title="点击编辑个性化提示词\n${esc(fullTip)}">${esc(label)}</button>
           <span class="meta-muted">T${info.tier}</span>
           ${wr}
         </div>
         <div class="row-actions">
-          <button type="button" class="ghost icon-btn" data-move="-1" onclick="moveListItemBtn(this, -1)" aria-label="上移 ${esc(mid)}" ${upDis}>↑</button>
-          <button type="button" class="ghost icon-btn" data-move="1" onclick="moveListItemBtn(this, 1)" aria-label="下移 ${esc(mid)}" ${dnDis}>↓</button>
-          <button type="button" class="ghost danger icon-btn" onclick="${rmCall}" aria-label="移除 ${esc(mid)}" ${rmDis}>×</button>
+          <button type="button" class="ghost icon-btn" data-move="-1" onclick="moveListItemBtn(this, -1)" aria-label="提高 ${esc(label)} 优先级" ${upDis}>↑</button>
+          <button type="button" class="ghost icon-btn" data-move="1" onclick="moveListItemBtn(this, 1)" aria-label="降低 ${esc(label)} 优先级" ${dnDis}>↓</button>
+          <button type="button" class="ghost danger icon-btn" onclick="${rmCall}" aria-label="移除 ${esc(label)}" ${rmDis}>×</button>
         </div>
       </div>`;
     }
@@ -1079,15 +1111,17 @@
         const slot = rq.slot;
         const models = rq.models || [];
         const customBadge = rq.priority_customized
-          ? `<span class="badge b-info">严格顺位</span>`
+          ? `<span class="badge b-info">手动优先</span>`
           : `<span class="badge b-neutral">默认</span>`;
         const effOpts = EFFORT_OPTIONS.map(e => `<option value="${e}" ${rq.default_effort === e ? 'selected' : ''}>${e}</option>`).join("");
         const resetBtn = rq.customized
           ? `<button type="button" class="sm ghost" onclick="resetRoleQueue(${escJsAttr(slot)})" title="恢复跟随 routing.toml">重置</button>`
           : "";
-        const itemsHtml = models.map((mid, idx) => renderQueueRow(mid, idx, models.length, "role", slot, getModelSummary(mid, modelGroups))).join("");
+        const rowDispMap = buildModelDisplayMap(models);
+        const itemsHtml = models.map((mid, idx) => renderQueueRow(mid, rowDispMap.get(mid), idx, models.length, "role", slot, getModelSummary(mid, modelGroups))).join("");
         const addCands = eligible.filter(c => !models.includes(c.model_id));
-        const addOpts = addCands.map(c => `<option value="${esc(c.model_id)}">${esc(c.model_id)} · T${c.tier}</option>`).join("");
+        const addDispMap = buildModelDisplayMap(addCands.map(c => c.model_id));
+        const addOpts = addCands.map(c => `<option value="${esc(c.model_id)}">${esc(addDispMap.get(c.model_id) || stripModelPrefix(c.model_id))} · T${c.tier}</option>`).join("");
 
         return `<div class="queue-card">
           <div class="queue-hd">
@@ -1125,11 +1159,13 @@
       document.getElementById("reviewer-queues").innerHTML = rqs.map(rq => {
         const fam = rq.author_family;
         const models = rq.models || [];
-        const badge = rq.customized ? `<span class="badge b-info">严格顺位</span>` : `<span class="badge b-neutral">默认</span>`;
+        const badge = rq.customized ? `<span class="badge b-info">手动优先</span>` : `<span class="badge b-neutral">默认</span>`;
         const resetBtn = rq.customized ? `<button type="button" class="sm ghost" onclick="resetReviewerQueue(${escJsAttr(fam)})">重置</button>` : "";
-        const itemsHtml = models.map((mid, idx) => renderQueueRow(mid, idx, models.length, "reviewer", fam, getModelSummary(mid, modelGroups))).join("");
+        const rowDispMap = buildModelDisplayMap(models);
+        const itemsHtml = models.map((mid, idx) => renderQueueRow(mid, rowDispMap.get(mid), idx, models.length, "reviewer", fam, getModelSummary(mid, modelGroups))).join("");
         const addCands = eligible.filter(c => c.family !== String(fam || "").toLowerCase() && !c.disqualified_from_review && !models.includes(c.model_id));
-        const addOpts = addCands.map(c => `<option value="${esc(c.model_id)}">${esc(c.model_id)} · T${c.tier}</option>`).join("");
+        const addDispMap = buildModelDisplayMap(addCands.map(c => c.model_id));
+        const addOpts = addCands.map(c => `<option value="${esc(c.model_id)}">${esc(addDispMap.get(c.model_id) || stripModelPrefix(c.model_id))} · T${c.tier}</option>`).join("");
 
         return `<div class="rev-subcard">
           <div class="rev-subhd">
@@ -1156,7 +1192,7 @@
 
     async function saveRoleQueueModels(slot, models) {
       await apiPost("/api/role-priorities", { slot, models });
-      toast(`${slot} 首选已更新为 ${models[0]}`);
+      toast(`${slot} 优先级已更新：首选 ${stripModelPrefix(models[0])}`);
     }
 
     async function changeRoleEffort(slot, eff) {
@@ -1198,7 +1234,7 @@
 
     async function saveReviewerQueueModels(fam, models) {
       await apiPost("/api/reviewer-priorities", { author_family: fam, models });
-      toast(`${fam.toUpperCase()} 终验首选：${models[0]}`);
+      toast(`${fam.toUpperCase()} 终验优先级已更新：首选 ${stripModelPrefix(models[0])}`);
     }
 
     async function resetReviewerQueue(fam) {
@@ -1240,7 +1276,7 @@
     async function resetInstancePriorities() {
       try {
         await apiPost("/api/instance-priorities", { clear: true });
-        toast("供应商实例已恢复默认同权");
+        toast("供应商优先级已恢复默认");
         await loadState();
       } catch (e) { toast("重置失败: " + e.message); }
     }
@@ -1265,7 +1301,7 @@
         const dotCls = !inst.enabled ? "dot-err" : (isSn ? "dot-warn" : "dot-ok");
 
         const snChip = isSn ? `<span class="badge b-warn" title="至 ${esc(sn.reset_at)}">挂起 ${fmtRem(sn.remaining_minutes)}</span>` : "";
-        const minChip = tier === "minimal" ? `<span class="badge b-warn">惜售后置</span>` : "";
+        const minChip = tier === "minimal" ? `<span class="badge b-warn">惜售降级</span>` : "";
         const snoozeAction = isSn
           ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope(${escJsAttr(inst.instance_id)})">恢复</button>`
           : `<button type="button" class="sm warn-btn" onclick="quickSnooze(${escJsAttr(inst.instance_id)}, '5h')">挂起 5h</button>`;
@@ -1273,15 +1309,17 @@
         let drawerHtml = "";
         if (isExp) {
           const hosted = (STATE.models || []).filter(m => m.instance_id === inst.instance_id);
+          const hostedDispMap = buildModelDisplayMap(hosted.map(m => m.model_id));
           const mItems = hosted.map(m => {
             const mSn = m.quota_snooze_info;
             const mIsSn = Boolean(m.quota_snoozed && mSn);
             const mBtn = mIsSn
               ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope(${escJsAttr(mSn.scope)})">恢复</button>`
               : `<button type="button" class="sm warn-btn" onclick="quickSnooze(${escJsAttr(m.key)}, '5h')">挂起 5h</button>`;
+            const mLabel = hostedDispMap.get(m.model_id) || stripModelPrefix(m.model_id);
             return `<div class="inst-model-item">
               <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                <span class="mono">${esc(m.model_id)}</span>
+                <span class="mono" title="${esc(m.model_id)}">${esc(mLabel)}</span>
                 <span class="meta-muted">T${m.capability_tier}</span>
                 ${mIsSn ? `<span class="badge b-warn">挂起 ${fmtRem(mSn.remaining_minutes)}</span>` : ""}
               </div>
@@ -1309,7 +1347,7 @@
 
         return `<div class="dnd-item inst-row ${isSn ? 'snoozed' : ''} ${!inst.enabled ? 'disabled-inst' : ''}" data-id="${esc(inst.instance_id)}" data-label="${esc(disp)}">
           <div class="inst-row-main">
-            <button type="button" class="drag-handle" aria-label="拖动调整 ${esc(disp)} 顺位">⋮⋮</button>
+            <button type="button" class="drag-handle" aria-label="拖动调整 ${esc(disp)} 优先级">⋮⋮</button>
             <span class="rank-pill ${idx === 0 ? 'rank-1' : 'rank-other'}" title="当前优先级 P${prio}">#${idx + 1}</span>
             <div class="inst-row-info">
               <span class="dot ${dotCls}"></span>
@@ -1400,10 +1438,12 @@
       });
 
       const groupsMap = buildModelGroupsById(filtered);
-      const sortedGroups = Array.from(groupsMap.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+      const sortedGroups = Array.from(groupsMap.entries()).sort((a, b) => stripModelPrefix(a[0]).localeCompare(stripModelPrefix(b[0])));
+      const modelDispMap = buildModelDisplayMap(sortedGroups.map(([mid]) => mid));
       const rows = [];
 
       for (const [mid, members] of sortedGroups) {
+        const displayMid = modelDispMap.get(mid) || stripModelPrefix(mid);
         const rep = members.find(m => m.enabled) || members[0];
         const anyEnabled = members.some(m => m.enabled);
         const allSnoozed = members.every(m => Boolean(m.quota_snoozed && m.quota_snooze_info));
@@ -1444,7 +1484,7 @@
 
         rows.push(`<tr class="${allSnoozed ? 'row-snoozed' : ''}">
           <td>
-            <div class="mono"><strong>${esc(mid)}</strong></div>
+            <div class="mono" title="${esc(mid)}"><strong>${esc(displayMid)}</strong></div>
             <div style="margin-top:3px;">${instChips}</div>
           </td>
           <td>${renderRoleControlsHtml(groupTarget, groupRoleState, !anyEnabled, roleMixed)}</td>
@@ -1653,13 +1693,13 @@
           else if (kind === "reviewer") reqPromise = saveReviewerQueueModels(key, job.orderedIds);
           else if (kind === "instance") {
             reqPromise = apiPost("/api/instance-priorities", { instance_ids: job.orderedIds }).then(() => {
-              toast(`供应商首选已更新：${instDisplayName(job.orderedIds[0])}`);
+              toast(`供应商优先级已更新：首选 ${instDisplayName(job.orderedIds[0])}`);
             });
           } else return;
           await Promise.all([reqPromise, job.animPromise]);
         }
       } catch (e) {
-        toast("保存顺位失败: " + e.message);
+        toast("保存优先级失败: " + e.message);
       } finally {
         entry.running = false;
       }
@@ -1709,7 +1749,7 @@
       d.item.style.translate = "";
       d.item.scrollIntoView({ block: "nearest", inline: "nearest" });
       runFlipAnimations([d.item], new Map([[d.item, fromRect]]), 0, d.item, d.seq);
-      announceLive(`已取消调整 ${label} 顺位`);
+      announceLive(`已取消调整 ${label} 优先级`);
     }
 
     function updateDraggedVisual(d) {
