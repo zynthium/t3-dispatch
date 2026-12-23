@@ -337,13 +337,14 @@ def _quota_state_path(state_dir=None):
 def load_quota_state(state_dir=None, now_dt=None):
     """Loads active quota snoozes (auto-expiring any entry with reset_at <= now_dt),
     per-instance subscription headroom tiers (premium | standard | minimal | metered),
-    and optional per-instance routing priorities (1..999, smaller = higher priority).
+    optional per-instance routing priorities (1..999, smaller = higher priority),
+    and optional per-model provider priority overrides (model_id -> ordered instance_ids).
     """
     now_dt = now_dt or utc_now()
     qpath = _quota_state_path(state_dir)
 
     def _read_and_prune():
-        raw = {"subscriptions": {}, "priorities": {}, "snoozes": {}}
+        raw = {"subscriptions": {}, "priorities": {}, "model_priorities": {}, "snoozes": {}}
         if os.path.isfile(qpath):
             try:
                 with open(qpath, "r", encoding="utf-8") as f:
@@ -360,6 +361,22 @@ def load_quota_state(state_dir=None, now_dt=None):
                                 raw["priorities"][iid] = _parse_instance_priority(v, allow_clear=False)
                             except ValueError:
                                 continue
+                    if isinstance(loaded.get("model_priorities"), dict):
+                        for k, v in loaded["model_priorities"].items():
+                            mid = str(k or "").strip()
+                            if not mid or not isinstance(v, list):
+                                continue
+                            deduped = []
+                            seen = set()
+                            for item in v:
+                                if not isinstance(item, str):
+                                    continue
+                                iid = item.strip()
+                                if iid and iid not in seen:
+                                    seen.add(iid)
+                                    deduped.append(iid)
+                            if deduped:
+                                raw["model_priorities"][mid] = deduped
             except Exception:
                 pass
 
@@ -386,28 +403,53 @@ def load_quota_state(state_dir=None, now_dt=None):
             # Re-read under lock so concurrent subscription/priority writes are never lost.
             raw, active_snoozes, expired_removed = _read_and_prune()
             if expired_removed and os.path.isfile(qpath):
-                _save_quota_state_raw(qpath, raw["subscriptions"], active_snoozes, raw["priorities"])
+                _save_quota_state_raw(
+                    qpath,
+                    raw["subscriptions"],
+                    active_snoozes,
+                    raw["priorities"],
+                    raw["model_priorities"],
+                )
 
     return {
         "subscriptions": raw["subscriptions"],
         "priorities": raw["priorities"],
+        "model_priorities": raw["model_priorities"],
         "snoozes": active_snoozes,
     }
 
 
-def _save_quota_state_raw(qpath, subscriptions, snoozes, priorities=None):
+def _save_quota_state_raw(qpath, subscriptions, snoozes, priorities=None, model_priorities=None):
     clean_snoozes = {}
     for scope, info in sorted(snoozes.items()):
         c = dict(info)
         c.pop("remaining_minutes", None)
         clean_snoozes[scope] = c
     clean_priorities = {str(k): int(v) for k, v in sorted((priorities or {}).items())}
+    clean_model_priorities = {}
+    for mk, mv in sorted((model_priorities or {}).items()):
+        mid = str(mk or "").strip()
+        if not mid or not isinstance(mv, list):
+            continue
+        deduped = []
+        seen = set()
+        for item in mv:
+            if not isinstance(item, str):
+                continue
+            iid = item.strip()
+            if iid and iid not in seen:
+                seen.add(iid)
+                deduped.append(iid)
+        if deduped:
+            clean_model_priorities[mid] = deduped
     doc = {
         "updated_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
         "subscriptions": dict(sorted(subscriptions.items())),
         "priorities": clean_priorities,
         "snoozes": clean_snoozes,
     }
+    if clean_model_priorities:
+        doc["model_priorities"] = clean_model_priorities
     atomic_write_text(qpath, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
 
 
@@ -431,7 +473,13 @@ def set_quota_snooze(scope, reset_in="5h", reset_at="", reason="", state_dir=Non
             "reason": str(reason or "Subscription quota window exhausted").strip(),
         }
         qs["snoozes"][scope_clean] = entry
-        _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"], qs["priorities"])
+        _save_quota_state_raw(
+            _quota_state_path(sdir),
+            qs["subscriptions"],
+            qs["snoozes"],
+            qs["priorities"],
+            qs["model_priorities"],
+        )
     entry["remaining_minutes"] = max(1, int(round((target_dt - now_dt).total_seconds() / 60.0)))
     return entry
 
@@ -451,7 +499,13 @@ def clear_quota_snooze(scope, state_dir=None, now_dt=None):
                 if k == scope_clean or k.startswith(scope_clean + ":"):
                     removed.append(k)
                     qs["snoozes"].pop(k, None)
-        _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"], qs["priorities"])
+        _save_quota_state_raw(
+            _quota_state_path(sdir),
+            qs["subscriptions"],
+            qs["snoozes"],
+            qs["priorities"],
+            qs["model_priorities"],
+        )
     return {"cleared": removed, "active_snoozes": len(qs["snoozes"])}
 
 
@@ -482,7 +536,13 @@ def set_instance_subscription(instance_id, tier, priority=_PRIORITY_UNSET, state
                 qs["priorities"].pop(iid, None)
             else:
                 qs["priorities"][iid] = parsed_prio
-        _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"], qs["priorities"])
+        _save_quota_state_raw(
+            _quota_state_path(sdir),
+            qs["subscriptions"],
+            qs["snoozes"],
+            qs["priorities"],
+            qs["model_priorities"],
+        )
     out = {"instance_id": iid}
     if tier_l is not None:
         out["subscription_tier"] = tier_l
@@ -512,7 +572,13 @@ def set_instance_priority(instance_id, priority=None, state_dir=None, now_dt=Non
             qs["priorities"][iid] = parsed
             effective = parsed
             customized = True
-        _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"], qs["priorities"])
+        _save_quota_state_raw(
+            _quota_state_path(sdir),
+            qs["subscriptions"],
+            qs["snoozes"],
+            qs["priorities"],
+            qs["model_priorities"],
+        )
     return {
         "instance_id": iid,
         "instance_priority": effective,
@@ -530,7 +596,13 @@ def set_instance_priorities_order(instance_ids=None, clear=False, step=10, state
         with state_lock(sdir):
             qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
             qs["priorities"] = {}
-            _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"], qs["priorities"])
+            _save_quota_state_raw(
+                _quota_state_path(sdir),
+                qs["subscriptions"],
+                qs["snoozes"],
+                qs["priorities"],
+                qs["model_priorities"],
+            )
         return {"cleared": True, "priorities": {}}
 
     if not isinstance(instance_ids, list) or not instance_ids:
@@ -561,9 +633,79 @@ def set_instance_priorities_order(instance_ids=None, clear=False, step=10, state
             prio = (idx + 1) * effective_step
             qs["priorities"][iid] = prio
             updated.append({"instance_id": iid, "instance_priority": prio})
-        _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"], qs["priorities"])
+        _save_quota_state_raw(
+            _quota_state_path(sdir),
+            qs["subscriptions"],
+            qs["snoozes"],
+            qs["priorities"],
+            qs["model_priorities"],
+        )
         prios_out = dict(qs["priorities"])
     return {"priorities": prios_out, "updated": updated}
+
+
+def set_model_provider_priority(model_id, instance_ids=None, reset_default=False, state_dir=None, now_dt=None):
+    """Pins an ordered list of provider instance_ids for a specific model_id (overriding global
+    instance_priority in Layer 2), or resets that model_id (or 'all') back to global priority.
+    """
+    sdir = state_dir or get_state_dir()
+    now_dt = now_dt or utc_now()
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise ValueError("'model_id' must be a non-empty string.")
+    mid = model_id.strip()
+
+    if reset_default:
+        with state_lock(sdir):
+            qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
+            if mid.lower() == "all":
+                qs["model_priorities"] = {}
+                mid = "all"
+            else:
+                qs["model_priorities"].pop(mid, None)
+            _save_quota_state_raw(
+                _quota_state_path(sdir),
+                qs["subscriptions"],
+                qs["snoozes"],
+                qs["priorities"],
+                qs["model_priorities"],
+            )
+        return {"model_id": mid, "instance_ids": [], "customized": False}
+
+    if mid.lower() == "all":
+        raise ValueError("'all' is only allowed when reset_default=True.")
+    if not isinstance(instance_ids, list) or not instance_ids:
+        raise ValueError("'instance_ids' must be a non-empty list of non-empty strings.")
+    deduped = []
+    seen = set()
+    for raw in instance_ids:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("Every item in 'instance_ids' must be a non-empty string.")
+        iid = raw.strip()
+        if iid not in seen:
+            seen.add(iid)
+            deduped.append(iid)
+    if not deduped:
+        raise ValueError("'instance_ids' must be a non-empty list of non-empty strings.")
+
+    with state_lock(sdir):
+        qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
+        qs["model_priorities"][mid] = deduped
+        _save_quota_state_raw(
+            _quota_state_path(sdir),
+            qs["subscriptions"],
+            qs["snoozes"],
+            qs["priorities"],
+            qs["model_priorities"],
+        )
+    return {"model_id": mid, "instance_ids": list(deduped), "customized": True}
+
+
+def _effective_provider_order_key(m):
+    """Layer 2 provider ordering key: per-model override rank (0, idx) beats global instance_priority (1, prio)."""
+    rank = m.get("model_provider_rank")
+    if rank is not None:
+        return (0, int(rank))
+    return (1, int(m.get("instance_priority", DEFAULT_INSTANCE_PRIORITY)))
 
 
 def append_quota_unavailable_ledger(model_id, channel_id, effort, domain, task_id="", detail="quota_window_exhausted", state_dir=None, now_dt=None):
@@ -2331,6 +2473,9 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
         sub_tier = q_state["subscriptions"].get(iid) or ("metered" if entry["base_url"] else "standard")
         prio_custom = iid in q_state["priorities"]
         inst_prio = int(q_state["priorities"].get(iid, DEFAULT_INSTANCE_PRIORITY))
+        mid_prio_list = q_state["model_priorities"].get(entry["model_id"])
+        model_prov_customized = mid_prio_list is not None
+        model_prov_rank = mid_prio_list.index(iid) if (mid_prio_list is not None and iid in mid_prio_list) else None
         snooze_info = resolve_snooze_for_model(q_state["snoozes"], iid, t3p, entry["model_id"])
 
         base_cfg_obj = entry.pop("_base_cfg", {})
@@ -2365,6 +2510,8 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
         entry["subscription_tier"] = sub_tier
         entry["instance_priority"] = inst_prio
         entry["priority_customized"] = prio_custom
+        entry["model_provider_customized"] = model_prov_customized
+        entry["model_provider_rank"] = model_prov_rank
         entry["quota_snoozed"] = snooze_info is not None
         entry["quota_snooze_info"] = snooze_info
         entry["personalization"] = prof
@@ -2485,6 +2632,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
         "orchestrator_candidates": [m["key"] for m in models_out if m["enabled"] and m["can_orchestrate"]],
         "worker_candidates": [m["key"] for m in models_out if m["enabled"] and m["can_delegate"]],
         "instances": sorted_instances,
+        "model_provider_priorities": {k: list(v) for k, v in sorted(q_state["model_priorities"].items())},
         "active_snoozes": list(q_state["snoozes"].values()),
         "models": models_out,
         "channels": _evaluate_channels(cfgs["channels_doc"].get("channels", []), telemetry["channels"], now_dt),
@@ -3461,7 +3609,7 @@ def _resolve_user_pinned_model(raw, models_list):
     runnable.sort(
         key=lambda m: (
             m["quota_snoozed"],
-            int(m.get("instance_priority", DEFAULT_INSTANCE_PRIORITY)),
+            _effective_provider_order_key(m),
             -SUBSCRIPTION_TIER_PRIORITY.get(m.get("subscription_tier", "standard"), 2),
             m["key"],
         )
@@ -3578,17 +3726,16 @@ def _plan_and_lock_task_impl(
     top_orchestrators = [
         m["key"]
         for m in sorted(
-            reg["models"],
+            (m for m in reg["models"] if m["enabled"] and m["can_orchestrate"]),
             key=lambda x: (
-                not x["quota_snoozed"],
-                x["capability_tier"],
-                (x["telemetry_7d"]["win_rate_pct"] or 80.0),
-                -int(x.get("instance_priority", DEFAULT_INSTANCE_PRIORITY)),
-                SUBSCRIPTION_TIER_PRIORITY.get(x.get("subscription_tier", "standard"), 2),
+                1 if x["quota_snoozed"] else 0,
+                -int(x["capability_tier"]),
+                -(x["telemetry_7d"]["win_rate_pct"] or 80.0),
+                _effective_provider_order_key(x),
+                -SUBSCRIPTION_TIER_PRIORITY.get(x.get("subscription_tier", "standard"), 2),
+                x["key"],
             ),
-            reverse=True,
         )
-        if m["enabled"] and m["can_orchestrate"]
     ][:4]
 
     # Gate 1: Orchestrator Eligibility Verification on caller_model
@@ -3837,7 +3984,7 @@ def _plan_and_lock_task_impl(
                 avoid_counts.get(m["key"], 0),
                 -_channel_health_rank(m),
                 1 if _is_conserved_minimal(m) else 0,
-                int(m.get("instance_priority", DEFAULT_INSTANCE_PRIORITY)),
+                _effective_provider_order_key(m),
                 -SUBSCRIPTION_TIER_PRIORITY.get(m.get("subscription_tier", "standard"), 2),
                 _channel_cost(m),
                 m["key"],
@@ -4700,7 +4847,7 @@ def verify_locked_task(
         def _rev_instance_key(m):
             return (
                 1 if m.get("quota_snoozed") else 0,
-                int(m.get("instance_priority", DEFAULT_INSTANCE_PRIORITY)),
+                _effective_provider_order_key(m),
                 -SUBSCRIPTION_TIER_PRIORITY.get(m.get("subscription_tier", "standard"), 2),
                 m["key"],
             )
@@ -5170,6 +5317,15 @@ def _validate_staged_json_file(rel, path):
                     raise ValueError(
                         f"priorities['{iid}'] must be an integer between {MIN_INSTANCE_PRIORITY} and {MAX_INSTANCE_PRIORITY} (got {pval!r})"
                     )
+        if "model_priorities" in doc and doc["model_priorities"] is not None:
+            mp = doc["model_priorities"]
+            if not isinstance(mp, dict):
+                raise ValueError("'model_priorities' must be an object")
+            for mid, insts in mp.items():
+                if not str(mid).strip():
+                    raise ValueError("model_priorities keys must be non-empty model_id strings")
+                if not isinstance(insts, list) or not insts or not all(isinstance(x, str) and x.strip() for x in insts):
+                    raise ValueError(f"model_priorities['{mid}'] must be a non-empty list of non-empty strings")
     return doc
 
 
@@ -5316,6 +5472,7 @@ def build_audit_snapshot(state_dir=None, runtime_dir=None, t3_settings_path=None
         "role_efforts": dict(role_pol.get("role_efforts") or {}),
         "reviewers": cfgs["routing_doc"].get("reviewers", {}),
         "reviewer_priorities": dict(role_pol.get("reviewer_priorities") or {}),
+        "model_provider_priorities": dict(reg.get("model_provider_priorities") or {}),
         "user_overrides": [{"key": k, **v} for k, v in sorted(overrides.items())],
         "budget_overflows": [m["key"] for m in models if not m["budget_ok"]],
         "expiring_7d": expiring,
@@ -5357,6 +5514,11 @@ def format_audit_snapshot(snap):
         out.append("\n## reviewer_priorities (role-policy.json overrides)")
         for fam in sorted(rev_ov):
             out.append(f"- {fam}: {' -> '.join(rev_ov[fam])}")
+    mp_ov = snap.get("model_provider_priorities") or {}
+    if mp_ov:
+        out.append("\n## model_provider_priorities (quota-state.json overrides)")
+        for mid in sorted(mp_ov):
+            out.append(f"- {mid}: {' -> '.join(mp_ov[mid])}")
     out.append(f"\n## user overrides ({len(snap['user_overrides'])}) — never change without explicit user approval")
     out.extend(f"- {o['key']} (routing.toml:{o['line']}): {o['reason'] or '(no reason)'}" for o in snap["user_overrides"])
     out.append(f"\n## expiring within {EXPIRY_HORIZON_DAYS}d ({len(snap['expiring_7d'])})")
@@ -5418,6 +5580,8 @@ def stage_proposal(topic="routing", reuse=False, with_json=False, state_dir=None
                 "priorities": dict(sorted(qs["priorities"].items())),
                 "snoozes": clean_sn,
             }
+            if qs.get("model_priorities"):
+                doc_qs["model_priorities"] = {k: list(v) for k, v in sorted(qs["model_priorities"].items())}
             atomic_write_text(qs_dst, json.dumps(doc_qs, indent=2, ensure_ascii=False) + "\n")
 
     return {"staged_dir": dest, "files": _state_file_list(dest, include_json=True), "reused": reused}
@@ -5523,6 +5687,7 @@ def apply_proposal(
                     if (
                         (st_doc.get("subscriptions") or {}) == qs_def["subscriptions"]
                         and (st_doc.get("priorities") or {}) == qs_def["priorities"]
+                        and (st_doc.get("model_priorities") or {}) == qs_def["model_priorities"]
                         and (st_doc.get("snoozes") or {}) == qs_def["snoozes"]
                     ):
                         continue

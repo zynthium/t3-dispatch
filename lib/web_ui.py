@@ -195,6 +195,15 @@ def create_handler(csrf_token, html_template_path):
                     self._send_json(200, {"ok": True, **res})
                     return
 
+                if parsed.path == "/api/model-provider-priorities":
+                    res = core.set_model_provider_priority(
+                        model_id=body.get("model_id") if "model_id" in body else "",
+                        instance_ids=body.get("instance_ids") if "instance_ids" in body else None,
+                        reset_default=bool(body.get("reset_default", False)),
+                    )
+                    self._send_json(200, {"ok": True, **res})
+                    return
+
                 if parsed.path == "/api/role-priorities":
                     res = core.set_role_priority(
                         slot=str(body.get("slot") or "").strip(),

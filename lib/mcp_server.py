@@ -118,6 +118,7 @@ TOOLS_MANIFEST = [
                     "enum": [
                         "list_models", "set_role_policy", "set_global_policy",
                         "set_role_priority", "set_reviewer_priority", "reorder_instances",
+                        "set_model_provider_priority",
                         "snooze_quota", "clear_snooze", "set_subscription", "set_instance_priority",
                         "set_prompt", "remove_prompt", "set_channel",
                         "add_inbox_note", "sync_capabilities", "weekly_digest", "help"
@@ -150,6 +151,10 @@ CUSTOMIZE_ACTION_SCHEMAS = {
     },
     "reorder_instances": {
         "params": {"instance_ids?": "str[]", "clear?": "bool", "step?": "int (default 10)"},
+    },
+    "set_model_provider_priority": {
+        "target": "model_id|all",
+        "params": {"instance_ids?": "str[]", "reset_default?": "bool"},
     },
     "snooze_quota": {
         "target": "instance|instance:model",
@@ -253,6 +258,14 @@ def _handle_customize(raw_args):
         )
         return {"status": "saved", **res}
 
+    if act == "set_model_provider_priority":
+        res = core.set_model_provider_priority(
+            model_id=args.get("target") if args.get("target") not in (None, "") else (args.get("model_id") if "model_id" in args else ""),
+            instance_ids=args.get("instance_ids") if "instance_ids" in args else None,
+            reset_default=bool(args.get("reset_default", False)),
+        )
+        return {"status": "saved", **res}
+
     if act == "snooze_quota":
         entry = core.set_quota_snooze(
             scope=str(args.get("target") or ""),
@@ -309,6 +322,8 @@ def _handle_customize(raw_args):
                 "subscription_tier": m["subscription_tier"],
                 "instance_priority": m["instance_priority"],
                 "priority_customized": m["priority_customized"],
+                "model_provider_customized": m["model_provider_customized"],
+                "model_provider_rank": m["model_provider_rank"],
                 "quota_snoozed": m["quota_snoozed"],
                 "quota_snooze_info": m["quota_snooze_info"],
                 "enabled": m["enabled"],
@@ -336,6 +351,7 @@ def _handle_customize(raw_args):
             "orchestrator_candidates": reg["orchestrator_candidates"],
             "worker_candidates": reg["worker_candidates"],
             "instances": reg["instances"],
+            "model_provider_priorities": reg["model_provider_priorities"],
             "role_queues": reg["role_queues"],
             "reviewer_queues": reg["reviewer_queues"],
             "active_snoozes": reg["active_snoozes"],

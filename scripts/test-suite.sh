@@ -424,6 +424,10 @@ try:
         "/api/role-priorities",
         "/api/reviewer-priorities",
         "/api/instance-priorities",
+        "/api/model-provider-priorities",
+        "model-prov-modal",
+        "openModelProviderModal",
+        "自定账号",
         "dnd-live",
         "setPointerCapture",
         "moveBefore",
@@ -523,6 +527,7 @@ try:
         ("/api/role-priorities", {"slot": "BUILDER", "models": ["gpt-6.1-sol"]}),
         ("/api/reviewer-priorities", {"author_family": "openai", "models": ["gemini-4-carbon"]}),
         ("/api/instance-priorities", {"instance_ids": ["claudex", "antigravity"]}),
+        ("/api/model-provider-priorities", {"model_id": "gemini-4-neon", "instance_ids": ["antigravity", "claudex"]}),
     ):
         req_unauth = urllib.request.Request(
             f"{url}{ep}",
@@ -544,6 +549,10 @@ try:
         ("/api/reviewer-priorities", {"author_family": "reviewer_effort", "models": ["gemini-4-carbon"]}),
         ("/api/reviewer-priorities", {"author_family": "openai", "models": []}),
         ("/api/instance-priorities", {"instance_ids": []}),
+        ("/api/model-provider-priorities", {"model_id": "", "instance_ids": ["claudex"]}),
+        ("/api/model-provider-priorities", {"model_id": "all", "instance_ids": ["claudex"]}),
+        ("/api/model-provider-priorities", {"model_id": "gemini-4-neon", "instance_ids": []}),
+        ("/api/model-provider-priorities", {"model_id": "gemini-4-neon", "instance_ids": [""]}),
     ):
         req_bad = urllib.request.Request(
             f"{url}{ep}",
@@ -583,6 +592,20 @@ try:
     assert oai_rq["models"] == ["gemini-4-carbon", "gemini-4-neon"] and oai_rq["customized"] is True, oai_rq
     revq_rst = ui_post("/api/reviewer-priorities", {"author_family": "openai", "reset_default": True})
     assert revq_rst["ok"] is True and revq_rst["customized"] is False, revq_rst
+
+    # Authenticated POST /api/model-provider-priorities (set + verify /api/state + reset)
+    mpp_res = ui_post("/api/model-provider-priorities", {"model_id": "gemini-4-neon", "instance_ids": ["antigravity", "claudex", "antigravity"]})
+    assert mpp_res["ok"] is True and mpp_res["model_id"] == "gemini-4-neon" and mpp_res["instance_ids"] == ["antigravity", "claudex"] and mpp_res["customized"] is True, mpp_res
+    st_mpp = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]
+    assert st_mpp["model_provider_priorities"].get("gemini-4-neon") == ["antigravity", "claudex"], st_mpp["model_provider_priorities"]
+    ag_neon = next(m for m in st_mpp["models"] if m["key"] == "antigravity:gemini-4-neon")
+    assert ag_neon["model_provider_customized"] is True and ag_neon["model_provider_rank"] == 0, ag_neon
+    mpp_rst = ui_post("/api/model-provider-priorities", {"model_id": "gemini-4-neon", "reset_default": True})
+    assert mpp_rst["ok"] is True and mpp_rst["customized"] is False and mpp_rst["instance_ids"] == [], mpp_rst
+    st_mpp2 = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]
+    assert "gemini-4-neon" not in st_mpp2["model_provider_priorities"], st_mpp2["model_provider_priorities"]
+    ag_neon2 = next(m for m in st_mpp2["models"] if m["key"] == "antigravity:gemini-4-neon")
+    assert ag_neon2["model_provider_customized"] is False and ag_neon2["model_provider_rank"] is None, ag_neon2
 
     sn_res = ui_post("/api/quota-snooze", {"scope": "antigravity:gemini-4-carbon", "reset_in": "5h", "reason": "UI test"})
     assert sn_res["ok"] is True and sn_res["snooze"]["scope"] == "antigravity:gemini-4-carbon"
@@ -2397,5 +2420,216 @@ PYEOF
 pass "Strict role-slot & reviewer priority queues, failover, batch instance reorder, audit snapshot & MCP verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
+# ---------------------------------------------------------------------------
+# Suite 15: Per-Model Provider Priority Override (Layer-2 Isolation, Failover, Critic, Directive, Audit & MCP)
+# ---------------------------------------------------------------------------
+banner "Suite 15: Per-model provider priority override (Layer-2 precedence, zero Layer-1 leakage, critic/directive/failover/MCP)"
+python3 - "$H1" "$REPO12" "$REPO_ROOT" <<'PYEOF'
+import ast, json, os, pathlib, shutil, subprocess, sys, tempfile
+
+h1, repo, repo_root = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, f"{h1}/.local/share/t3-dispatch/lib")
+import t3_dispatch_core as core
+
+rdir = f"{h1}/.local/share/t3-dispatch"
+mcp_bin = f"{h1}/.local/bin/t3-dispatch-mcp"
+
+with tempfile.TemporaryDirectory() as tmp15:
+    s15 = os.path.join(tmp15, "state15")
+    st15 = os.path.join(tmp15, "settings15.json")
+    shutil.copytree(f"{h1}/.config/t3-dispatch", s15, ignore=shutil.ignore_patterns("tickets", "backups", "telemetry"))
+    os.makedirs(os.path.join(s15, "telemetry"), exist_ok=True)
+    for fn in ("quota-state.json", "role-policy.json"):
+        fp = os.path.join(s15, fn)
+        if os.path.exists(fp):
+            os.unlink(fp)
+
+    json.dump({
+        "providerInstances": {
+            "antigravity": {"driver": "antigravity", "displayName": "Antigravity", "enabled": True},
+            "antigravity_shared": {"driver": "antigravity", "displayName": "Antigravity-Shared", "enabled": True},
+            "codex": {"driver": "codex", "displayName": "Codex", "enabled": True},
+            "codex_alt": {"driver": "codex", "displayName": "Codex-Alt", "enabled": True},
+        }
+    }, open(st15, "w"))
+
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}]},
+        {"providerInstanceId": "antigravity_shared", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}]},
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra"}, {"id": "gpt-6.1-sol"}]},
+        {"providerInstanceId": "codex_alt", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra"}, {"id": "gpt-6.1-sol"}]},
+    ]}, state_dir=s15, t3_settings_path=st15)
+
+    now15 = core.parse_iso_utc("2026-12-20T12:00:00Z")
+
+    # Global provider order: codex (P10) > codex_alt (P20), antigravity (P10) > antigravity_shared (P20)
+    core.set_instance_priorities_order(["codex", "codex_alt"], state_dir=s15, now_dt=now15)
+    core.set_instance_priority("antigravity", 10, state_dir=s15, now_dt=now15)
+    core.set_instance_priority("antigravity_shared", 20, state_dir=s15, now_dt=now15)
+
+    # 1. Per-model override beats global instance_priority for THAT model ONLY
+    r_pin = core.set_model_provider_priority(
+        "gpt-6.3-astra", ["codex_alt", "codex", "codex_alt"], state_dir=s15, now_dt=now15
+    )
+    assert r_pin == {"model_id": "gpt-6.3-astra", "instance_ids": ["codex_alt", "codex"], "customized": True}, r_pin
+
+    # Ensure model_priorities survives all existing quota-state writes & staged validation
+    core.set_quota_snooze("antigravity_shared:gemini-4-carbon", reset_in="5h", state_dir=s15, now_dt=now15)
+    core.clear_quota_snooze("antigravity_shared:gemini-4-carbon", state_dir=s15, now_dt=now15)
+    core.set_instance_subscription("codex", "premium", state_dir=s15, now_dt=now15)
+    core.set_instance_priority("codex", 10, state_dir=s15, now_dt=now15)
+    core.set_instance_priorities_order(["codex", "codex_alt"], state_dir=s15, now_dt=now15)
+    qs15 = core.load_quota_state(state_dir=s15, now_dt=now15)
+    assert qs15["model_priorities"] == {"gpt-6.3-astra": ["codex_alt", "codex"]}, qs15
+
+    staged_qs = os.path.join(tmp15, "quota-state.json")
+    shutil.copy2(os.path.join(s15, "quota-state.json"), staged_qs)
+    core._validate_staged_json_file("quota-state.json", staged_qs)
+    for bad_mp in (
+        {"model_priorities": "not-a-dict"},
+        {"model_priorities": {"": ["codex"]}},
+        {"model_priorities": {"gpt-6.3-astra": []}},
+        {"model_priorities": {"gpt-6.3-astra": [123]}},
+    ):
+        json.dump({"subscriptions": {}, "priorities": {}, "snoozes": {}, **bad_mp}, open(staged_qs, "w"))
+        try:
+            core._validate_staged_json_file("quota-state.json", staged_qs)
+            raise AssertionError(f"Expected validation error for {bad_mp}")
+        except ValueError:
+            pass
+
+    # For gpt-6.3-astra (pinned codex_alt > codex): picks codex_alt even though codex is P10 premium!
+    p_astra = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Implement parser",
+        mode="edit", role="BUILDER", domain="general",
+        state_dir=s15, runtime_dir=rdir, t3_settings_path=st15, now_dt=now15,
+    )
+    assert p_astra["selected"]["key"] == "codex_alt:gpt-6.3-astra", p_astra["selected"]
+
+    # For gpt-6.1-sol (unpinned): STILL follows global codex (P10) > codex_alt (P20)!
+    p_sol = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Implement helper",
+        mode="edit", role="BUILDER", domain="general", preferred_model="gpt-6.1-sol",
+        state_dir=s15, runtime_dir=rdir, t3_settings_path=st15, now_dt=now15,
+    )
+    assert p_sol["selected"]["key"] == "codex:gpt-6.1-sol", p_sol["selected"]
+
+    # 2. Snoozed #1 provider in per-model override gracefully fails over to #2
+    core.set_quota_snooze("codex_alt:gpt-6.3-astra", reset_in="5h", state_dir=s15, now_dt=now15)
+    p_fo = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Implement parser with failover",
+        mode="edit", role="BUILDER", domain="general",
+        state_dir=s15, runtime_dir=rdir, t3_settings_path=st15, now_dt=now15,
+    )
+    assert p_fo["selected"]["key"] == "codex:gpt-6.3-astra", p_fo["selected"]
+    core.clear_quota_snooze("all", state_dir=s15, now_dt=now15)
+
+    # 3. top_orchestrators honors per-model override within same model_id (codex_alt:gpt-6.3-astra before codex:gpt-6.3-astra)
+    blk = core.plan_and_lock_task(
+        caller_model="unknown:phantom-model", goal="Big architecture refactor",
+        mode="edit", role="BUILDER", anchors=["a.py", "b.py", "c.py"],
+        state_dir=s15, runtime_dir=rdir, t3_settings_path=st15, now_dt=now15,
+    )
+    assert blk["delegation_blocked"] is True, blk
+    recs = blk["recommended_orchestrators"]
+    assert "codex_alt:gpt-6.3-astra" in recs, recs
+    if "codex:gpt-6.3-astra" in recs:
+        assert recs.index("codex_alt:gpt-6.3-astra") < recs.index("codex:gpt-6.3-astra"), recs
+
+    # 4. Zero Layer-1 cross-model leakage: pinning gpt-6.1-sol NEVER lets it beat primary gpt-6.3-astra in Layer 1
+    core.set_model_provider_priority("gpt-6.3-astra", reset_default=True, state_dir=s15, now_dt=now15)
+    core.set_model_provider_priority("gpt-6.1-sol", ["codex_alt", "codex"], state_dir=s15, now_dt=now15)
+    p_noleak = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Implement core logic",
+        mode="edit", role="BUILDER", domain="general",
+        state_dir=s15, runtime_dir=rdir, t3_settings_path=st15, now_dt=now15,
+    )
+    assert p_noleak["selected"]["model"] == "gpt-6.3-astra" and p_noleak["selected"]["key"] == "codex:gpt-6.3-astra", p_noleak["selected"]
+
+    # 5. user_directive bare model honors per-model provider override
+    p_ud = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Use pinned sol",
+        mode="edit", role="BUILDER", user_directive={"model": "gpt-6.1-sol"},
+        state_dir=s15, runtime_dir=rdir, t3_settings_path=st15, now_dt=now15,
+    )
+    assert p_ud["selected"]["key"] == "codex_alt:gpt-6.1-sol", p_ud["selected"]
+
+    # 6. Stage-2 cross-family critic honors per-model provider override (beats global antigravity P10)
+    core.set_model_provider_priority("gemini-4-neon", ["antigravity_shared", "antigravity"], state_dir=s15, now_dt=now15)
+    p_crit = core.plan_and_lock_task(
+        caller_model="codex:gpt-6.3-astra", goal="Harden auth login check s15", mode="edit", role="BUILDER",
+        allow_globs=["src/auth/**"], repo_path=repo, state_dir=s15, runtime_dir=rdir, t3_settings_path=st15, now_dt=now15,
+    )
+    with open(os.path.join(repo, "src/auth/login.ts"), "w") as lf:
+        lf.write("export function login(u: string) { return Boolean(u && u.trim().length > 2); }\n")
+    try:
+        v_crit = core.verify_locked_task(
+            task_id=p_crit["task_id"], repo_path=repo, state_dir=s15, runtime_dir=rdir, t3_settings_path=st15, now_dt=now15,
+        )
+        assert v_crit["passed"] is True and v_crit["needs_alt_review"] is True, v_crit
+        assert v_crit["alt_reviewer"]["key"] == "antigravity_shared:gemini-4-neon", v_crit["alt_reviewer"]
+    finally:
+        subprocess.check_call(["git", "-C", repo, "checkout", "--", "src/auth/login.ts"], stdout=subprocess.DEVNULL)
+
+    # 7. Audit snapshot exposes model_provider_priorities
+    snap15 = core.build_audit_snapshot(state_dir=s15, runtime_dir=rdir, t3_settings_path=st15, now_dt=now15)
+    assert snap15["model_provider_priorities"].get("gemini-4-neon") == ["antigravity_shared", "antigravity"], snap15
+    snap15_txt = core.format_audit_snapshot(snap15)
+    assert "## model_provider_priorities (quota-state.json overrides)" in snap15_txt, snap15_txt
+    assert "gemini-4-neon: antigravity_shared -> antigravity" in snap15_txt, snap15_txt
+
+    # 8. MCP dispatch_customize(action="set_model_provider_priority") roundtrip & TOOLS_MANIFEST < 4800B
+    t_ast = ast.parse((pathlib.Path(repo_root) / "lib/mcp_server.py").read_text(encoding="utf-8"))
+    manifest_node = next(
+        n.value for n in t_ast.body
+        if isinstance(n, ast.Assign) and any(isinstance(x, ast.Name) and x.id == "TOOLS_MANIFEST" for x in n.targets)
+    )
+    manifest_bytes = json.dumps(ast.literal_eval(manifest_node), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(manifest_bytes) < 4800, f"TOOLS_MANIFEST exceeded 4800B: {len(manifest_bytes)}B"
+
+    env15 = dict(os.environ)
+    env15["HOME"] = h1
+    env15["T3_DISPATCH_HOME"] = rdir
+    env15["T3_DISPATCH_STATE_DIR"] = s15
+    env15["T3_SETTINGS_PATH"] = st15
+    env15.pop("BASH_ENV", None)
+
+    def mcp15(calls):
+        p = subprocess.Popen([mcp_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env15)
+        outs = []
+        for idx, (tool_name, args) in enumerate(calls, start=1):
+            req = {"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}
+            p.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+            p.stdin.flush()
+            resp = json.loads(p.stdout.readline().decode("utf-8"))
+            outs.append(json.loads(resp["result"]["content"][0]["text"]))
+        p.stdin.close()
+        p.wait(timeout=5)
+        return outs
+
+    hm, set_m, lm15, rst_one, rst_all, lm15_after = mcp15([
+        ("dispatch_customize", {"action": "help", "target": "set_model_provider_priority"}),
+        ("dispatch_customize", {"action": "set_model_provider_priority", "target": "gemini-4-carbon", "params": {"instance_ids": ["antigravity_shared", "antigravity"]}}),
+        ("dispatch_customize", {"action": "list_models"}),
+        ("dispatch_customize", {"action": "set_model_provider_priority", "target": "gemini-4-carbon", "params": {"reset_default": True}}),
+        ("dispatch_customize", {"action": "set_model_provider_priority", "target": "all", "params": {"reset_default": True}}),
+        ("dispatch_customize", {"action": "list_models"}),
+    ])
+    assert hm["action"] == "set_model_provider_priority", hm
+    assert set_m["status"] == "saved" and set_m["model_id"] == "gemini-4-carbon" and set_m["instance_ids"] == ["antigravity_shared", "antigravity"] and set_m["customized"] is True, set_m
+    assert lm15["model_provider_priorities"].get("gemini-4-carbon") == ["antigravity_shared", "antigravity"], lm15["model_provider_priorities"]
+    ag_sh_c = next(m for m in lm15["models"] if m["key"] == "antigravity_shared:gemini-4-carbon")
+    assert ag_sh_c["model_provider_customized"] is True and ag_sh_c["model_provider_rank"] == 0, ag_sh_c
+    assert rst_one["customized"] is False and rst_one["model_id"] == "gemini-4-carbon", rst_one
+    assert rst_all["customized"] is False and rst_all["model_id"] == "all", rst_all
+    assert lm15_after["model_provider_priorities"] == {}, lm15_after["model_provider_priorities"]
+PYEOF
+pass "Per-model provider priority override (Layer-2 precedence, zero Layer-1 leakage, critic/directive/failover/MCP) verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
 echo ""
-echo "ALL $PASS_SUITES/14 COMPREHENSIVE V3.2 E2E SUITES PASSED."
+echo "ALL $PASS_SUITES/15 COMPREHENSIVE V3.2 E2E SUITES PASSED."

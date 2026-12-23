@@ -190,14 +190,14 @@
     /* Minimal Drag-and-Drop Rows */
     .dnd-list { position: relative; display: flex; flex-direction: column; gap: 5px; }
     .dnd-list[data-drop="1"]::before {
-      content: ""; position: fixed; pointer-events: none; z-index: 60;
+      content: ""; position: fixed; pointer-events: none; z-index: 82;
       left: calc(var(--drop-x, 0px) - (var(--drop-ring-size) / 2));
       top: calc(var(--drop-y, 0px) - (var(--drop-ring-size) / 2));
       width: var(--drop-ring-size); height: var(--drop-ring-size);
       border-radius: 999px; background: var(--card); border: 2px solid var(--drop-marker-color);
     }
     .dnd-list[data-drop="1"]::after {
-      content: ""; position: fixed; pointer-events: none; z-index: 59;
+      content: ""; position: fixed; pointer-events: none; z-index: 81;
       left: var(--drop-x, 0px);
       top: calc(var(--drop-y, 0px) - (var(--drop-line-size) / 2));
       width: var(--drop-w, 0px); height: var(--drop-line-size);
@@ -251,6 +251,19 @@
     .dot-warn { background: var(--warn); }
     .dot-err { background: var(--err); }
     .dot-off { background: var(--muted); opacity: 0.5; }
+    .dot-btn {
+      border: none; background: transparent; padding: 3px; margin: -3px; border-radius: 999px;
+      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .dot-btn:hover { background: var(--surface); }
+    .prov-pill {
+      flex-shrink: 0; font-size: 10.5px; line-height: 1.25; padding: 1px 6px;
+      border-radius: 999px; white-space: nowrap; border: 1px solid transparent;
+    }
+    .prov-pill-custom { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+    .prov-pill-custom:hover { filter: brightness(0.96); }
+    .prov-pill-ghost { background: transparent; color: var(--muted); }
+    .prov-pill-ghost:hover { background: var(--surface); color: var(--ink); border-color: var(--line); }
 
     .row-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; opacity: 0.55; transition: opacity 0.12s ease; }
     .dnd-item:hover .row-actions, .dnd-item:focus-within .row-actions { opacity: 1; }
@@ -716,6 +729,25 @@
     </div>
   </div>
 
+  <div class="modal-bg" id="model-prov-modal">
+    <div class="modal">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0;">
+          <h2 id="mpm-title" style="margin:0;">供应商优先级</h2>
+          <span id="mpm-badge" class="badge b-neutral">跟随全局供应商优先级</span>
+        </div>
+        <div id="mpm-reset-wrap"></div>
+      </div>
+      <div class="meta-muted" style="white-space:normal; margin-bottom:12px;">
+        仅对当前模型生效，覆盖全局供应商优先级；未自定义时跟随「供应商优先级」Tab 的顺序。
+      </div>
+      <div id="model-prov-list" class="dnd-list" data-reorder-list data-kind="model-provider" data-key=""></div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
+        <button type="button" onclick="closeModal('model-prov-modal')">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div id="dnd-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   <div class="toast" id="toast"></div>
 
@@ -724,6 +756,7 @@
     let STATE = null;
     let TICKETS_FEED = null;
     let STATE_LOAD_SEQ = 0;
+    let ACTIVE_MODEL_PROV_ID = null;
     const EXPANDED_MODELS = new Set();
     const EXPANDED_INSTANCES = new Set();
     const SLOT_LABELS = {
@@ -912,6 +945,10 @@
       renderModels();
       renderRules();
       renderChannels();
+      const mpm = document.getElementById("model-prov-modal");
+      if (ACTIVE_MODEL_PROV_ID && mpm && mpm.classList.contains("open")) {
+        renderModelProviderModal(ACTIVE_MODEL_PROV_ID);
+      }
     }
 
     function showDisabledEnabled() {
@@ -954,6 +991,21 @@
       if (prev && list.some(i => i.instance_id === prev)) provSel.value = prev;
     }
 
+    function effectiveProviderOrderPair(m) {
+      if (m && m.model_provider_rank !== null && m.model_provider_rank !== undefined) {
+        return [0, Number(m.model_provider_rank)];
+      }
+      return [1, Number((m && m.instance_priority) ?? 100)];
+    }
+
+    function compareEffectiveProvider(a, b) {
+      const pa = effectiveProviderOrderPair(a);
+      const pb = effectiveProviderOrderPair(b);
+      if (pa[0] !== pb[0]) return pa[0] - pb[0];
+      if (pa[1] !== pb[1]) return pa[1] - pb[1];
+      return (a.instance_display_name || a.instance_id || "").localeCompare(b.instance_display_name || b.instance_id || "");
+    }
+
     function buildModelGroupsById(models) {
       const map = new Map();
       for (const m of (models || [])) {
@@ -961,15 +1013,23 @@
         map.get(m.model_id).push(m);
       }
       for (const list of map.values()) {
-        list.sort((a, b) => (Number(a.instance_priority ?? 100) - Number(b.instance_priority ?? 100)) || (a.instance_display_name || a.instance_id).localeCompare(b.instance_display_name || b.instance_id));
+        list.sort(compareEffectiveProvider);
       }
       return map;
     }
 
     function getModelSummary(mid, modelGroups) {
       const members = modelGroups.get(mid) || [];
+      const modelProviderCustomized = Boolean(
+        (STATE && STATE.model_provider_priorities && STATE.model_provider_priorities[mid]) ||
+        members.some(m => m.model_provider_customized)
+      );
       if (!members.length) {
-        return { exists: false, tier: 2, telemetry: { runs: 0, passes: 0, win_rate_pct: null }, dotCls: "dot-err", tooltip: "未在当前目录中找到可用实例（将顺延）", targetKey: `*:${mid}` };
+        return {
+          exists: false, tier: 2, telemetry: { runs: 0, passes: 0, win_rate_pct: null },
+          dotCls: "dot-err", tooltip: "未在当前目录中找到可用实例（将顺延）", targetKey: `*:${mid}`,
+          enabledCount: 0, totalCount: 0, modelProviderCustomized
+        };
       }
       const rep = members.find(m => m.enabled) || members[0];
       const enabledMembers = members.filter(m => m.enabled);
@@ -983,7 +1043,10 @@
       const tipLines = members.map(m => {
         const nm = m.instance_display_name || instDisplayName(m.instance_id);
         const st = !m.enabled ? "禁用" : (!m.can_delegate ? "禁子" : (m.quota_snoozed ? `挂起(${fmtRem((m.quota_snooze_info || {}).remaining_minutes)})` : "就绪"));
-        return `${nm} [P${Number(m.instance_priority ?? 100)}]: ${st}`;
+        const ordTag = (m.model_provider_rank !== null && m.model_provider_rank !== undefined)
+          ? `自定#${Number(m.model_provider_rank) + 1}`
+          : `P${Number(m.instance_priority ?? 100)}`;
+        return `${nm} [${ordTag}]: ${st}`;
       });
       return {
         exists: true,
@@ -991,7 +1054,10 @@
         telemetry: rep.telemetry_7d || { runs: 0, passes: 0, win_rate_pct: null },
         dotCls,
         tooltip: tipLines.join("\n"),
-        targetKey: members.length === 1 ? rep.key : `*:${mid}`
+        targetKey: members.length === 1 ? rep.key : `*:${mid}`,
+        enabledCount: enabledMembers.length,
+        totalCount: members.length,
+        modelProviderCustomized
       };
     }
 
@@ -1084,14 +1150,20 @@
         ? `removeRoleQueueModel(${escJsAttr(key)}, ${escJsAttr(mid)})`
         : `removeReviewerQueueModel(${escJsAttr(key)}, ${escJsAttr(mid)})`;
       const fullTip = `${mid}\n${info.tooltip}`;
+      const provBadge = info.modelProviderCustomized
+        ? `<button type="button" class="prov-pill prov-pill-custom" onclick="openModelProviderModal(${escJsAttr(mid)})" title="已自定义该模型的供应商优先级，点击调整">自定账号</button>`
+        : (info.enabledCount >= 2
+            ? `<button type="button" class="prov-pill prov-pill-ghost" onclick="openModelProviderModal(${escJsAttr(mid)})" title="该模型有 ${info.enabledCount} 个可用供应商，点击调整优先级">${info.enabledCount}账号</button>`
+            : "");
       return `<div class="dnd-item" data-id="${esc(mid)}" data-label="${esc(label)}">
         <button type="button" class="drag-handle" aria-label="拖动调整 ${esc(label)} 优先级">⋮⋮</button>
         ${rankPillHtml(idx)}
         <div class="dnd-main" title="${esc(fullTip)}">
-          <span class="dot ${info.dotCls}"></span>
+          <button type="button" class="dot-btn" onclick="openModelProviderModal(${escJsAttr(mid)})" title="配置 ${esc(label)} 供应商优先级&#10;${esc(fullTip)}" aria-label="配置 ${esc(label)} 供应商优先级"><span class="dot ${info.dotCls}"></span></button>
           <button type="button" class="link-btn dnd-mid" onclick="openPromptModal(${escJsAttr('*:' + mid)})" title="点击编辑个性化提示词\n${esc(fullTip)}">${esc(label)}</button>
           <span class="meta-muted">T${info.tier}</span>
           ${wr}
+          ${provBadge}
         </div>
         <div class="row-actions">
           <button type="button" class="ghost icon-btn" data-move="-1" onclick="moveListItemBtn(this, -1)" aria-label="提高 ${esc(label)} 优先级" ${upDis}>↑</button>
@@ -1475,6 +1547,10 @@
           : `<span style="color:var(--muted); font-size:11.5px;">—</span>`;
 
         const isExpanded = !isSingle && EXPANDED_MODELS.has(mid);
+        const mpCustomized = Boolean((STATE.model_provider_priorities && STATE.model_provider_priorities[mid]) || members.some(m => m.model_provider_customized));
+        const provOrderBtn = (!isSingle || mpCustomized)
+          ? `<button type="button" class="sm" onclick="openModelProviderModal(${escJsAttr(mid)})">${mpCustomized ? "自定账号" : "供应商排序"}</button>`
+          : "";
         const expandBtn = isSingle ? "" : `<button type="button" class="sm" onclick="toggleExpandModel(${escJsAttr(mid)})">${isExpanded ? "收起" : `展开(${members.length})`}</button>`;
         const snBtn = isSingle
           ? (allSnoozed && rep.quota_snooze_info
@@ -1494,7 +1570,7 @@
           <td>
             <div style="display:flex; gap:4px; flex-wrap:wrap;">
               <button type="button" class="sm" onclick="openPromptModal(${escJsAttr(groupTarget)})">提示</button>
-              ${snBtn}${expandBtn}
+              ${provOrderBtn}${snBtn}${expandBtn}
             </div>
           </td>
         </tr>`);
@@ -1695,6 +1771,10 @@
             reqPromise = apiPost("/api/instance-priorities", { instance_ids: job.orderedIds }).then(() => {
               toast(`供应商优先级已更新：首选 ${instDisplayName(job.orderedIds[0])}`);
             });
+          } else if (kind === "model-provider") {
+            reqPromise = apiPost("/api/model-provider-priorities", { model_id: key, instance_ids: job.orderedIds }).then(() => {
+              toast(`${stripModelPrefix(key)} 供应商优先级已更新：首选 ${instDisplayName(job.orderedIds[0])}`);
+            });
           } else return;
           await Promise.all([reqPromise, job.animPromise]);
         }
@@ -1846,6 +1926,7 @@
         if (ACTIVE_DRAG) return;
         if (e.key === "Escape") {
           document.querySelectorAll(".modal-bg.open").forEach(m => m.classList.remove("open"));
+          ACTIVE_MODEL_PROV_ID = null;
           closeMoreMenu();
           return;
         }
@@ -2084,7 +2165,82 @@
       document.getElementById("prompt-modal").classList.add("open");
     }
 
-    function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+    function closeModal(id) {
+      document.getElementById(id).classList.remove("open");
+      if (id === "model-prov-modal") ACTIVE_MODEL_PROV_ID = null;
+    }
+
+    function openModelProviderModal(mid) {
+      if (!STATE || !mid) return;
+      ACTIVE_MODEL_PROV_ID = mid;
+      renderModelProviderModal(mid);
+      document.getElementById("model-prov-modal").classList.add("open");
+    }
+
+    function renderModelProviderModal(mid) {
+      if (!STATE || !mid) return;
+      const allMembers = (STATE.models || []).filter(m => m.model_id === mid);
+      const showDis = showDisabledEnabled();
+      const visibleMembers = showDis ? allMembers : allMembers.filter(m => m.enabled);
+      const ordered = (visibleMembers.length ? visibleMembers : allMembers).slice().sort(compareEffectiveProvider);
+      const customized = Boolean(
+        (STATE.model_provider_priorities && STATE.model_provider_priorities[mid]) ||
+        allMembers.some(m => m.model_provider_customized)
+      );
+
+      const titleEl = document.getElementById("mpm-title");
+      titleEl.textContent = `${stripModelPrefix(mid)} · 供应商优先级`;
+      titleEl.title = mid;
+
+      const badgeEl = document.getElementById("mpm-badge");
+      badgeEl.className = customized ? "badge b-info" : "badge b-neutral";
+      badgeEl.textContent = customized ? "单模型自定义" : "跟随全局供应商优先级";
+
+      document.getElementById("mpm-reset-wrap").innerHTML = customized
+        ? `<button type="button" class="sm" onclick="resetModelProviderPriority(${escJsAttr(mid)})">恢复跟随全局</button>`
+        : "";
+
+      const listEl = document.getElementById("model-prov-list");
+      listEl.dataset.key = mid;
+      listEl.innerHTML = ordered.length
+        ? ordered.map((m, idx) => {
+            const iid = m.instance_id;
+            const disp = m.instance_display_name || instDisplayName(iid);
+            const sn = m.quota_snooze_info;
+            const isSn = Boolean(m.quota_snoozed && sn);
+            const dotCls = !m.enabled ? "dot-err" : (!m.can_delegate ? "dot-off" : (isSn ? "dot-warn" : "dot-ok"));
+            const snChip = isSn ? `<span class="badge b-warn" title="至 ${esc(sn.reset_at)}">挂起 ${fmtRem(sn.remaining_minutes)}</span>` : "";
+            const snBtn = isSn
+              ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope(${escJsAttr(sn.scope)})">恢复</button>`
+              : `<button type="button" class="sm warn-btn" onclick="quickSnooze(${escJsAttr(m.key)}, '5h')">挂起 5h</button>`;
+            const upDis = idx === 0 ? "disabled" : "";
+            const dnDis = idx === ordered.length - 1 ? "disabled" : "";
+            return `<div class="dnd-item" data-id="${esc(iid)}" data-label="${esc(disp)}">
+              <button type="button" class="drag-handle" aria-label="拖动调整 ${esc(disp)} 优先级">⋮⋮</button>
+              ${rankPillHtml(idx)}
+              <div class="dnd-main" title="${esc(m.key)}">
+                <span class="dot ${dotCls}"></span>
+                <strong style="font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(disp)}</strong>
+                ${tierBadgeHtml(m.subscription_tier)}
+                ${snChip}
+              </div>
+              <div class="row-actions" style="opacity:1;">
+                <button type="button" class="ghost icon-btn" data-move="-1" onclick="moveListItemBtn(this, -1)" aria-label="上移 ${esc(disp)}" ${upDis}>↑</button>
+                <button type="button" class="ghost icon-btn" data-move="1" onclick="moveListItemBtn(this, 1)" aria-label="下移 ${esc(disp)}" ${dnDis}>↓</button>
+                ${snBtn}
+              </div>
+            </div>`;
+          }).join("")
+        : `<div style="color:var(--muted); font-size:12px; padding:8px;">暂无可用供应商托管此模型</div>`;
+    }
+
+    async function resetModelProviderPriority(mid) {
+      try {
+        await apiPost("/api/model-provider-priorities", { model_id: mid, reset_default: true });
+        toast(`${stripModelPrefix(mid)} 已恢复跟随全局供应商优先级`);
+        await loadState();
+      } catch (e) { toast("重置失败: " + e.message); }
+    }
 
     function openInboxModal() {
       document.getElementById("im-topic").value = "";
