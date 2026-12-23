@@ -117,6 +117,7 @@ TOOLS_MANIFEST = [
                     "type": "string",
                     "enum": [
                         "list_models", "set_role_policy", "set_global_policy",
+                        "set_role_priority", "set_reviewer_priority", "reorder_instances",
                         "snooze_quota", "clear_snooze", "set_subscription", "set_instance_priority",
                         "set_prompt", "remove_prompt", "set_channel",
                         "add_inbox_note", "sync_capabilities", "weekly_digest", "help"
@@ -138,6 +139,17 @@ CUSTOMIZE_ACTION_SCHEMAS = {
     },
     "set_global_policy": {
         "params": {"forbid_uphill_edit?": "bool", "allow_t2_readonly_t3?": "bool", "block_unknown_caller?": "bool", "max_critics?": "int 1..3", "allow_native_readonly_scouts?": "bool", "warm_cache_ttl_s?": "int 0..3600 (default 300; 0 disables)"},
+    },
+    "set_role_priority": {
+        "target": "SCANNER|MAPPER|BUILDER|DEEP_RCA|VISUAL_DATA|ALL",
+        "params": {"models?": "str[]", "default_effort?": "low|medium|high|xhigh|default", "reset_default?": "bool"},
+    },
+    "set_reviewer_priority": {
+        "target": "openai|gemini|anthropic|all",
+        "params": {"models?": "str[]", "reset_default?": "bool"},
+    },
+    "reorder_instances": {
+        "params": {"instance_ids?": "str[]", "clear?": "bool", "step?": "int (default 10)"},
     },
     "snooze_quota": {
         "target": "instance|instance:model",
@@ -214,6 +226,31 @@ def _handle_customize(raw_args):
 
     if act == "set_global_policy":
         res = core.set_global_role_policy(args)
+        return {"status": "saved", **res}
+
+    if act == "set_role_priority":
+        res = core.set_role_priority(
+            slot=str(args.get("target") or args.get("slot") or ""),
+            models=args.get("models") if "models" in args else None,
+            default_effort=args.get("default_effort") if "default_effort" in args else None,
+            reset_default=bool(args.get("reset_default", False)),
+        )
+        return {"status": "saved", **res}
+
+    if act == "set_reviewer_priority":
+        res = core.set_reviewer_priority(
+            author_family=str(args.get("target") or args.get("author_family") or ""),
+            models=args.get("models") if "models" in args else None,
+            reset_default=bool(args.get("reset_default", False)),
+        )
+        return {"status": "saved", **res}
+
+    if act == "reorder_instances":
+        res = core.set_instance_priorities_order(
+            instance_ids=args.get("instance_ids") if "instance_ids" in args else None,
+            clear=bool(args.get("clear", False)),
+            step=args.get("step", 10),
+        )
         return {"status": "saved", **res}
 
     if act == "snooze_quota":
@@ -299,6 +336,8 @@ def _handle_customize(raw_args):
             "orchestrator_candidates": reg["orchestrator_candidates"],
             "worker_candidates": reg["worker_candidates"],
             "instances": reg["instances"],
+            "role_queues": reg["role_queues"],
+            "reviewer_queues": reg["reviewer_queues"],
             "active_snoozes": reg["active_snoozes"],
             "models": compact_models,
             "channels": reg["channels"],

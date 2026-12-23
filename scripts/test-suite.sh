@@ -417,6 +417,19 @@ try:
     assert token in html and "允许做主控" in html and "允许做子模型" in html
     assert "instDisplayName" in html and "formatScopeDisplay" in html and "q-show-disabled" in html
     assert "q-show-unrouted" in html and "toggleExpandModel" in html
+    for needle in (
+        "panel-providers",
+        "role-queues",
+        "reviewer-queues",
+        "/api/role-priorities",
+        "/api/reviewer-priorities",
+        "/api/instance-priorities",
+        "dnd-live",
+        "setPointerCapture",
+        "moveBefore",
+        "prefers-reduced-motion",
+    ):
+        assert needle in html, f"Missing expected UI token in index.html: {needle}"
 
     # 2. GET /api/state
     st = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode("utf-8"))
@@ -504,6 +517,72 @@ try:
 
     prio_clr = ui_post("/api/instance-priority", {"instance_id": "claudex", "priority": "clear"})
     assert prio_clr["ok"] is True and prio_clr["instance_priority"] == 100 and prio_clr["priority_customized"] is False, prio_clr
+
+    # CSRF 403 checks on new batch/queue endpoints without X-T3-Token
+    for ep, bad_pl in (
+        ("/api/role-priorities", {"slot": "BUILDER", "models": ["gpt-6.1-sol"]}),
+        ("/api/reviewer-priorities", {"author_family": "openai", "models": ["gemini-4-carbon"]}),
+        ("/api/instance-priorities", {"instance_ids": ["claudex", "antigravity"]}),
+    ):
+        req_unauth = urllib.request.Request(
+            f"{url}{ep}",
+            data=json.dumps(bad_pl).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_unauth, timeout=5)
+            raise AssertionError(f"Expected 403 on unauthenticated {ep}!")
+        except urllib.error.HTTPError as herr:
+            assert herr.code == 403, (ep, herr.code)
+
+    # Validation HTTP 400 checks on new batch/queue endpoints
+    for ep, invalid_pl in (
+        ("/api/role-priorities", {"slot": "INVALID_SLOT", "models": ["gpt-6.1-sol"]}),
+        ("/api/role-priorities", {"slot": "BUILDER", "models": []}),
+        ("/api/role-priorities", {"slot": "BUILDER", "default_effort": "bogus"}),
+        ("/api/reviewer-priorities", {"author_family": "reviewer_effort", "models": ["gemini-4-carbon"]}),
+        ("/api/reviewer-priorities", {"author_family": "openai", "models": []}),
+        ("/api/instance-priorities", {"instance_ids": []}),
+    ):
+        req_bad = urllib.request.Request(
+            f"{url}{ep}",
+            data=json.dumps(invalid_pl).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-T3-Token": token},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_bad, timeout=5)
+            raise AssertionError(f"Expected 400 on invalid {ep}: {invalid_pl}")
+        except urllib.error.HTTPError as herr:
+            assert herr.code == 400, (ep, invalid_pl, herr.code)
+
+    # Authenticated POST /api/instance-priorities (reorder + clear)
+    reord_res = ui_post("/api/instance-priorities", {"instance_ids": ["claudex", "antigravity"]})
+    assert reord_res["ok"] is True and reord_res["priorities"]["claudex"] == 10 and reord_res["priorities"]["antigravity"] == 20, reord_res
+    st_reord = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]
+    inst_ids_sorted = [i["instance_id"] for i in st_reord["instances"]]
+    assert inst_ids_sorted[:2] == ["claudex", "antigravity"], inst_ids_sorted
+    reord_clr = ui_post("/api/instance-priorities", {"clear": True})
+    assert reord_clr["ok"] is True and reord_clr["cleared"] is True and reord_clr["priorities"] == {}, reord_clr
+
+    # Authenticated POST /api/role-priorities (set + verify /api/state + reset)
+    rpq_res = ui_post("/api/role-priorities", {"slot": "BUILDER", "models": ["gpt-6.1-sol", "gpt-6.3-astra"], "default_effort": "low"})
+    assert rpq_res["ok"] is True and rpq_res["models"] == ["gpt-6.1-sol", "gpt-6.3-astra"] and rpq_res["default_effort"] == "low" and rpq_res["customized"] is True, rpq_res
+    st_rpq = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]
+    bld_q = next(q for q in st_rpq["role_queues"] if q["slot"] == "BUILDER")
+    assert bld_q["models"] == ["gpt-6.1-sol", "gpt-6.3-astra"] and bld_q["default_effort"] == "low" and bld_q["customized"] is True and bld_q["priority_customized"] is True, bld_q
+    rpq_rst = ui_post("/api/role-priorities", {"slot": "BUILDER", "reset_default": True})
+    assert rpq_rst["ok"] is True and rpq_rst["customized"] is False, rpq_rst
+
+    # Authenticated POST /api/reviewer-priorities (set + verify /api/state + reset)
+    revq_res = ui_post("/api/reviewer-priorities", {"author_family": "openai", "models": ["gemini-4-carbon", "gemini-4-neon"]})
+    assert revq_res["ok"] is True and revq_res["models"] == ["gemini-4-carbon", "gemini-4-neon"] and revq_res["customized"] is True, revq_res
+    st_revq = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]
+    oai_rq = next(q for q in st_revq["reviewer_queues"] if q["author_family"] == "openai")
+    assert oai_rq["models"] == ["gemini-4-carbon", "gemini-4-neon"] and oai_rq["customized"] is True, oai_rq
+    revq_rst = ui_post("/api/reviewer-priorities", {"author_family": "openai", "reset_default": True})
+    assert revq_rst["ok"] is True and revq_rst["customized"] is False, revq_rst
 
     sn_res = ui_post("/api/quota-snooze", {"scope": "antigravity:gemini-4-carbon", "reset_in": "5h", "reason": "UI test"})
     assert sn_res["ok"] is True and sn_res["snooze"]["scope"] == "antigravity:gemini-4-carbon"
@@ -2038,5 +2117,285 @@ PYEOF
 pass "Two-layer independent routing & explicit provider priority (plan, preferred, user_directive, Stage-2 critics, failover, CLI/MCP) verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
+# ---------------------------------------------------------------------------
+# Suite 14: Ordered Role-Slot & Reviewer Priority Queues, Batch Instance Reorder, Audit Snapshot & MCP
+# ---------------------------------------------------------------------------
+banner "Suite 14: Strict role-slot & reviewer priority queues, failover, batch instance reorder, audit snapshot & MCP"
+python3 - "$H1" "$REPO12" <<'PYEOF'
+import json, os, shutil, subprocess, sys, tempfile
+
+h1, repo = sys.argv[1], sys.argv[2]
+sys.path.insert(0, f"{h1}/.local/share/t3-dispatch/lib")
+import t3_dispatch_core as core
+
+rdir = f"{h1}/.local/share/t3-dispatch"
+mcp_bin = f"{h1}/.local/bin/t3-dispatch-mcp"
+
+with tempfile.TemporaryDirectory() as tmp14:
+    s14 = os.path.join(tmp14, "state14")
+    st14 = os.path.join(tmp14, "settings14.json")
+    shutil.copytree(f"{h1}/.config/t3-dispatch", s14, ignore=shutil.ignore_patterns("tickets", "backups", "telemetry"))
+    os.makedirs(os.path.join(s14, "telemetry"), exist_ok=True)
+    for fn in ("quota-state.json", "role-policy.json"):
+        fp = os.path.join(s14, fn)
+        if os.path.exists(fp):
+            os.unlink(fp)
+
+    json.dump({
+        "providerInstances": {
+            "antigravity": {"driver": "antigravity", "displayName": "Antigravity", "enabled": True},
+            "antigravity_shared": {"driver": "antigravity", "displayName": "Antigravity-Shared", "enabled": True},
+            "codex": {"driver": "codex", "displayName": "Codex", "enabled": True},
+            "codex_alt": {"driver": "codex", "displayName": "Codex-Alt", "enabled": True},
+        }
+    }, open(st14, "w"))
+
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}, {"id": "gemini-helium"}]},
+        {"providerInstanceId": "antigravity_shared", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}]},
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra"}, {"id": "gpt-6.1-sol"}]},
+        {"providerInstanceId": "codex_alt", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra"}, {"id": "gpt-6.1-sol"}]},
+    ]}, state_dir=s14, t3_settings_path=st14)
+
+    # 1. role-policy.json persistence & preservation across set_model_role_policy / set_global_role_policy
+    r_rp = core.set_role_priority(
+        "builder",
+        models=["gpt-6.1-sol", "gpt-6.3-astra", "gpt-6.1-sol"],
+        default_effort="low",
+        state_dir=s14,
+        runtime_dir=rdir,
+    )
+    assert r_rp == {"slot": "BUILDER", "models": ["gpt-6.1-sol", "gpt-6.3-astra"], "default_effort": "low", "customized": True}, r_rp
+    r_rev = core.set_reviewer_priority("OpenAI", models=["gemini-4-carbon", "gemini-4-neon", "gemini-4-carbon"], state_dir=s14)
+    assert r_rev == {"author_family": "openai", "models": ["gemini-4-carbon", "gemini-4-neon"], "customized": True}, r_rev
+
+    core.set_model_role_policy("codex:gpt-6.1-sol", can_orchestrate=True, state_dir=s14, runtime_dir=rdir, t3_settings_path=st14)
+    core.set_global_role_policy({"max_critics": 2}, state_dir=s14, runtime_dir=rdir, t3_settings_path=st14)
+    pol_after = core.load_role_policy(state_dir=s14)
+    assert pol_after["role_priorities"] == {"BUILDER": ["gpt-6.1-sol", "gpt-6.3-astra"]}, pol_after
+    assert pol_after["role_efforts"] == {"BUILDER": "low"}, pol_after
+    assert pol_after["reviewer_priorities"] == {"openai": ["gemini-4-carbon", "gemini-4-neon"]}, pol_after
+
+    # Staged JSON validation for role-policy.json new dicts
+    staged_rp = os.path.join(tmp14, "role-policy.json")
+    shutil.copy2(os.path.join(s14, "role-policy.json"), staged_rp)
+    core._validate_staged_json_file("role-policy.json", staged_rp)
+    for bad_field in (
+        {"role_priorities": {"BUILDER": []}},
+        {"role_efforts": {"BUILDER": "extreme"}},
+        {"reviewer_priorities": {"openai": [123]}},
+    ):
+        json.dump({"global": pol_after["global"], "models": {}, **bad_field}, open(staged_rp, "w"))
+        try:
+            core._validate_staged_json_file("role-policy.json", staged_rp)
+            raise AssertionError(f"Expected staged role-policy validation error for {bad_field}")
+        except ValueError:
+            pass
+
+    # 2. Batch instance priority reorder (preserving untouched instances) & catalog structure
+    core.set_instance_priority("codex", 77, state_dir=s14)
+    ord_res = core.set_instance_priorities_order(["codex_alt", "antigravity_shared", "codex_alt"], state_dir=s14)
+    assert ord_res["updated"] == [
+        {"instance_id": "codex_alt", "instance_priority": 10},
+        {"instance_id": "antigravity_shared", "instance_priority": 20},
+    ], ord_res
+    assert ord_res["priorities"] == {"antigravity_shared": 20, "codex": 77, "codex_alt": 10}, ord_res
+
+    cat14 = core.build_registered_models_catalog(state_dir=s14, runtime_dir=rdir, t3_settings_path=st14)
+    assert [i["instance_id"] for i in cat14["instances"]] == ["codex_alt", "antigravity_shared", "codex", "antigravity", "claude"], cat14["instances"]
+    rq_by_slot = {q["slot"]: q for q in cat14["role_queues"]}
+    assert list(rq_by_slot.keys())[:5] == ["SCANNER", "MAPPER", "BUILDER", "DEEP_RCA", "VISUAL_DATA"], list(rq_by_slot.keys())
+    assert rq_by_slot["BUILDER"]["models"] == ["gpt-6.1-sol", "gpt-6.3-astra"]
+    assert rq_by_slot["BUILDER"]["default_models"] == ["gpt-6.3-astra", "gpt-6.1-sol"]
+    assert rq_by_slot["BUILDER"]["customized"] is True and rq_by_slot["BUILDER"]["priority_customized"] is True
+    assert rq_by_slot["BUILDER"]["default_effort"] == "low" and rq_by_slot["BUILDER"]["routing_default_effort"] == "high"
+    assert rq_by_slot["SCANNER"]["customized"] is False and rq_by_slot["SCANNER"]["priority_customized"] is False
+
+    rev_fams = [q["author_family"] for q in cat14["reviewer_queues"]]
+    assert rev_fams[:3] == ["openai", "gemini", "anthropic"], rev_fams
+    assert not any(f.startswith("deep_arch_reviewer_for_") for f in rev_fams), rev_fams
+    oai_q = next(q for q in cat14["reviewer_queues"] if q["author_family"] == "openai")
+    assert oai_q["default_models"] == ["gemini-4-neon", "gemini-4-carbon"], oai_q
+    assert oai_q["models"] == ["gemini-4-carbon", "gemini-4-neon"] and oai_q["customized"] is True, oai_q
+
+    # 3. Strict slot ordering beats higher win_rate & preferred_domains on #2, plus role_efforts override & failover
+    ledger14 = os.path.join(s14, "telemetry", "outcomes.jsonl")
+    with open(ledger14, "w") as lf:
+        for i in range(6):
+            lf.write(json.dumps({
+                "ts": "2026-12-20T09:00:00Z", "task_id": f"s14-astra-{i}", "root_task_id": f"s14-astra-{i}", "attempt": 1,
+                "repo": "r14", "model": "gpt-6.3-astra", "channel": "t3-subscriptions", "effort": "high",
+                "domain": "backend-strict", "mode": "edit", "files_changed": 1, "lines_added": 5, "lines_deleted": 0,
+                "turns": 3, "ctx_k": 20, "http_429": 0, "cmd_count": 1, "duration_s": 1,
+                "stage1": "PASS", "exit_code": 0, "detail": "ok", "needs_alt_review": False, "risk_reasons": "none",
+            }) + "\n")
+        for i in range(4):
+            lf.write(json.dumps({
+                "ts": "2026-12-20T09:05:00Z", "task_id": f"s14-sol-{i}", "root_task_id": f"s14-sol-{i}", "attempt": 1,
+                "repo": "r14", "model": "gpt-6.1-sol", "channel": "t3-subscriptions", "effort": "high",
+                "domain": "backend-strict", "mode": "edit", "files_changed": 1, "lines_added": 5, "lines_deleted": 0,
+                "turns": 3, "ctx_k": 20, "http_429": 0, "cmd_count": 1, "duration_s": 1,
+                "stage1": "FAIL_CMD", "exit_code": 4, "detail": "fail", "needs_alt_review": False, "risk_reasons": "none",
+            }) + "\n")
+    core.upsert_model_prompt({
+        "target": "*:gpt-6.3-astra",
+        "preferred_domains": ["backend-strict"],
+        "avoid_domains": ["legacy-php"],
+    }, state_dir=s14)
+
+    now14 = core.parse_iso_utc("2026-12-20T10:00:00Z")
+    # Strict #1 gpt-6.1-sol beats #2 gpt-6.3-astra despite astra having 100% win_rate + preferred_domains!
+    # Also role_efforts['BUILDER'] = 'low' overrides routing.toml's 'high'.
+    p_strict = core.plan_and_lock_task(
+        caller_model="antigravity_shared:gemini-4-carbon", goal="Build strict queue worker",
+        mode="edit", role="BUILDER", domain="backend-strict",
+        state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14,
+    )
+    assert p_strict["selected"]["model"] == "gpt-6.1-sol", f"Strict slot priority failed: {p_strict['selected']}"
+    assert p_strict["selected"]["key"] == "codex_alt:gpt-6.1-sol", p_strict["selected"]
+    assert p_strict["selected"]["reasoning_effort"] == "low", p_strict["selected"]
+
+    # Failover (a): #1 snoozed -> automatically picks #2 gpt-6.3-astra (and role_efforts='low' is legal on astra!)
+    core.set_quota_snooze("*:gpt-6.1-sol", reset_in="5h", state_dir=s14, now_dt=now14)
+    p_snz_fo = core.plan_and_lock_task(
+        caller_model="antigravity_shared:gemini-4-carbon", goal="Build strict queue worker",
+        mode="edit", role="BUILDER", domain="backend-strict",
+        state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14,
+    )
+    assert p_snz_fo["selected"]["model"] == "gpt-6.3-astra", p_snz_fo["selected"]
+    assert p_snz_fo["selected"]["reasoning_effort"] == "low", f"role_efforts override did not apply: {p_snz_fo['selected']}"
+    core.clear_quota_snooze("all", state_dir=s14, now_dt=now14)
+
+    # Flip queue to [gpt-6.3-astra, gpt-6.1-sol] to test caller-tier failover & avoid_domains failover
+    core.set_role_priority("BUILDER", models=["gpt-6.3-astra", "gpt-6.1-sol"], default_effort="default", state_dir=s14, runtime_dir=rdir)
+    # Failover (b): T2 caller cannot run T3 #1 -> fails over to T2 #2 gpt-6.1-sol; default_effort restored to 'high'
+    p_tier_fo = core.plan_and_lock_task(
+        caller_model="codex_alt:gpt-6.1-sol", goal="Implement handler",
+        mode="edit", role="BUILDER", domain="backend-strict",
+        state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14,
+    )
+    assert p_tier_fo["selected"]["model"] == "gpt-6.1-sol" and p_tier_fo["selected"]["reasoning_effort"] == "high", p_tier_fo["selected"]
+
+    # Failover (c): T3 caller on avoid_domains='legacy-php' -> #1 astra hits avoid_domains -> fails over to #2 gpt-6.1-sol
+    p_avoid_fo = core.plan_and_lock_task(
+        caller_model="antigravity_shared:gemini-4-carbon", goal="Patch legacy php adapter",
+        mode="edit", role="BUILDER", domain="legacy-php",
+        state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14,
+    )
+    assert p_avoid_fo["selected"]["model"] == "gpt-6.1-sol", f"avoid_domains failover failed: {p_avoid_fo['selected']}"
+
+    # 4. Stage-2 cross-family reviewer priority + Layer 2 instance_priority alignment & snooze failover
+    core.set_instance_subscription("antigravity", "premium", state_dir=s14)
+    core.set_instance_subscription("antigravity_shared", "standard", state_dir=s14)
+    core.set_instance_priorities_order(["antigravity_shared", "antigravity"], state_dir=s14)
+    p_rev14 = core.plan_and_lock_task(
+        caller_model="codex_alt:gpt-6.3-astra", goal="Harden auth login check", mode="edit", role="BUILDER",
+        allow_globs=["src/auth/**"], repo_path=repo, state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14,
+    )
+    with open(os.path.join(repo, "src/auth/login.ts"), "w") as lf:
+        lf.write("export function login(u: string) { return Boolean(u && u.trim()); }\n")
+    try:
+        # Custom reviewer_priorities['openai'] = ['gemini-4-carbon', 'gemini-4-neon']
+        # Priority 1 (2 non-author families: gemini + anthropic, max_critics=2) picks #1 from reviewer_priorities
+        # on its Layer 2 best instance (antigravity_shared P10 standard > antigravity P20 premium) plus anthropic critic!
+        v_rev14 = core.verify_locked_task(
+            task_id=p_rev14["task_id"], repo_path=repo, state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14,
+        )
+        assert v_rev14["passed"] is True and v_rev14["needs_alt_review"] is True, v_rev14
+        assert v_rev14["alt_reviewer"]["key"] == "antigravity_shared:gemini-4-carbon", v_rev14["alt_reviewer"]
+        critic_keys_p1 = [c["reviewer"]["key"] for c in v_rev14.get("alt_review_critics", [])]
+        assert critic_keys_p1 == ["antigravity_shared:gemini-4-carbon", "claude:claude-sonnet-4-5"], critic_keys_p1
+
+        # Priority 2 (disable claude worker so only 1 non-author family exists) picks top 2 distinct models in strict queue order!
+        core.set_model_role_policy("claude:claude-sonnet-4-5", can_delegate=False, state_dir=s14, runtime_dir=rdir, t3_settings_path=st14)
+        p_rev14_p2 = core.plan_and_lock_task(
+            caller_model="codex_alt:gpt-6.3-astra", goal="Harden auth login check p2", mode="edit", role="BUILDER",
+            allow_globs=["src/auth/**"], repo_path=repo, state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14,
+        )
+        with open(os.path.join(repo, "src/auth/login.ts"), "w") as lf:
+            lf.write("export function login(u: string) { return Boolean(u && u.trim().length > 1); }\n")
+        v_rev14_p2 = core.verify_locked_task(
+            task_id=p_rev14_p2["task_id"], repo_path=repo, state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14,
+        )
+        critic_keys_p2 = [c["reviewer"]["key"] for c in v_rev14_p2.get("alt_review_critics", [])]
+        assert critic_keys_p2 == ["antigravity_shared:gemini-4-carbon", "antigravity_shared:gemini-4-neon"], critic_keys_p2
+        core.set_model_role_policy("claude:claude-sonnet-4-5", reset_default=True, state_dir=s14, runtime_dir=rdir, t3_settings_path=st14)
+
+        # Snooze *:gemini-4-carbon -> Stage-2 automatically fails over to #2 gemini-4-neon on antigravity_shared!
+        core.set_quota_snooze("*:gemini-4-carbon", reset_in="5h", state_dir=s14, now_dt=now14)
+        p_rev14b = core.plan_and_lock_task(
+            caller_model="codex_alt:gpt-6.3-astra", goal="Harden auth login check again", mode="edit", role="BUILDER",
+            allow_globs=["src/auth/**"], repo_path=repo, state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14,
+        )
+        with open(os.path.join(repo, "src/auth/login.ts"), "w") as lf:
+            lf.write("export function login(u: string) { return Boolean(u && u.trim().length > 0); }\n")
+        v_rev14b = core.verify_locked_task(
+            task_id=p_rev14b["task_id"], repo_path=repo, state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14,
+        )
+        assert v_rev14b["passed"] is True and v_rev14b["alt_reviewer"]["key"] == "antigravity_shared:gemini-4-neon", v_rev14b
+        core.clear_quota_snooze("all", state_dir=s14, now_dt=now14)
+    finally:
+        subprocess.check_call(["git", "-C", repo, "checkout", "--", "src/auth/login.ts"], stdout=subprocess.DEVNULL)
+
+    # 5. Audit snapshot surfaces role_priorities & reviewer_priorities overrides
+    snap14 = core.build_audit_snapshot(state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14)
+    assert snap14["role_priorities"].get("BUILDER") == ["gpt-6.3-astra", "gpt-6.1-sol"], snap14
+    assert snap14["reviewer_priorities"].get("openai") == ["gemini-4-carbon", "gemini-4-neon"], snap14
+    snap14_txt = core.format_audit_snapshot(snap14)
+    assert "## role_priorities (role-policy.json overrides)" in snap14_txt and "BUILDER: gpt-6.3-astra -> gpt-6.1-sol" in snap14_txt, snap14_txt
+    assert "## reviewer_priorities (role-policy.json overrides)" in snap14_txt and "openai: gemini-4-carbon -> gemini-4-neon" in snap14_txt, snap14_txt
+
+    # 6. MCP dispatch_customize actions: set_role_priority, set_reviewer_priority, reorder_instances + help + list_models
+    env14 = dict(os.environ)
+    env14["HOME"] = h1
+    env14["T3_DISPATCH_HOME"] = rdir
+    env14["T3_DISPATCH_STATE_DIR"] = s14
+    env14["T3_SETTINGS_PATH"] = st14
+    env14.pop("BASH_ENV", None)
+
+    def mcp14(calls):
+        p = subprocess.Popen([mcp_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env14)
+        outs = []
+        for idx, (tool_name, args) in enumerate(calls, start=1):
+            req = {"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}
+            p.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+            p.stdin.flush()
+            resp = json.loads(p.stdout.readline().decode("utf-8"))
+            outs.append(json.loads(resp["result"]["content"][0]["text"]))
+        p.stdin.close()
+        p.wait(timeout=5)
+        return outs
+
+    h1_r, h2_r, h3_r, srp_r, srev_r, reo_r, lm14, rst1, rst2, clr_i = mcp14([
+        ("dispatch_customize", {"action": "help", "target": "set_role_priority"}),
+        ("dispatch_customize", {"action": "help", "target": "set_reviewer_priority"}),
+        ("dispatch_customize", {"action": "help", "target": "reorder_instances"}),
+        ("dispatch_customize", {"action": "set_role_priority", "target": "MAPPER", "params": {"models": ["gemini-4-carbon", "gemini-4-neon"], "default_effort": "high"}}),
+        ("dispatch_customize", {"action": "set_reviewer_priority", "target": "gemini", "params": {"models": ["gpt-6.3-astra", "gpt-6.1-sol"]}}),
+        ("dispatch_customize", {"action": "reorder_instances", "params": {"instance_ids": ["codex", "antigravity"]}}),
+        ("dispatch_customize", {"action": "list_models"}),
+        ("dispatch_customize", {"action": "set_role_priority", "target": "ALL", "params": {"reset_default": True}}),
+        ("dispatch_customize", {"action": "set_reviewer_priority", "target": "all", "params": {"reset_default": True}}),
+        ("dispatch_customize", {"action": "reorder_instances", "params": {"clear": True}}),
+    ])
+    assert h1_r["action"] == "set_role_priority" and h2_r["action"] == "set_reviewer_priority" and h3_r["action"] == "reorder_instances"
+    assert srp_r["slot"] == "MAPPER" and srp_r["models"] == ["gemini-4-carbon", "gemini-4-neon"] and srp_r["default_effort"] == "high", srp_r
+    assert srev_r["author_family"] == "gemini" and srev_r["models"] == ["gpt-6.3-astra", "gpt-6.1-sol"], srev_r
+    assert reo_r["updated"] == [{"instance_id": "codex", "instance_priority": 10}, {"instance_id": "antigravity", "instance_priority": 20}], reo_r
+    map_q = next(q for q in lm14["role_queues"] if q["slot"] == "MAPPER")
+    gem_q = next(q for q in lm14["reviewer_queues"] if q["author_family"] == "gemini")
+    assert map_q["models"] == ["gemini-4-carbon", "gemini-4-neon"] and map_q["priority_customized"] is True, map_q
+    assert gem_q["models"] == ["gpt-6.3-astra", "gpt-6.1-sol"] and gem_q["customized"] is True, gem_q
+    assert rst1["slot"] == "ALL" and rst1["customized"] is False, rst1
+    assert rst2["author_family"] == "all" and rst2["customized"] is False, rst2
+    assert clr_i["cleared"] is True and clr_i["priorities"] == {}, clr_i
+PYEOF
+pass "Strict role-slot & reviewer priority queues, failover, batch instance reorder, audit snapshot & MCP verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
 echo ""
-echo "ALL $PASS_SUITES/13 COMPREHENSIVE V3.2 E2E SUITES PASSED."
+echo "ALL $PASS_SUITES/14 COMPREHENSIVE V3.2 E2E SUITES PASSED."

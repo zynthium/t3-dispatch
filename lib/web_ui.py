@@ -186,6 +186,34 @@ def create_handler(csrf_token, html_template_path):
                     self._send_json(200, {"ok": True, **res})
                     return
 
+                if parsed.path == "/api/instance-priorities":
+                    res = core.set_instance_priorities_order(
+                        instance_ids=body.get("instance_ids") if "instance_ids" in body else None,
+                        clear=bool(body.get("clear", False)),
+                        step=body.get("step", 10),
+                    )
+                    self._send_json(200, {"ok": True, **res})
+                    return
+
+                if parsed.path == "/api/role-priorities":
+                    res = core.set_role_priority(
+                        slot=str(body.get("slot") or "").strip(),
+                        models=body.get("models") if "models" in body else None,
+                        default_effort=body.get("default_effort") if "default_effort" in body else None,
+                        reset_default=bool(body.get("reset_default", False)),
+                    )
+                    self._send_json(200, {"ok": True, **res})
+                    return
+
+                if parsed.path == "/api/reviewer-priorities":
+                    res = core.set_reviewer_priority(
+                        author_family=str(body.get("author_family") or "").strip(),
+                        models=body.get("models") if "models" in body else None,
+                        reset_default=bool(body.get("reset_default", False)),
+                    )
+                    self._send_json(200, {"ok": True, **res})
+                    return
+
                 if parsed.path == "/api/inbox":
                     note = core.add_inbox_note(
                         text=str(body.get("text") or "").strip(),

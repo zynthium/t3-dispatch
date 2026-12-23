@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>t3-dispatch · T3 Code 主控/子模型准入、配额挂起与提示词控制台</title>
+  <title>t3-dispatch · 模型维度与供应商维度调度控制台</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -23,6 +23,10 @@
       --err-soft: #fee2e2;
       --mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --drop-marker-color: var(--accent);
+      --drop-line-size: 2px;
+      --drop-ring-size: 9px;
+      --drop-lift-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
     }
     @media (prefers-color-scheme: dark) {
       :root {
@@ -40,12 +44,23 @@
         --warn-soft: #451a03;
         --err: #f87171;
         --err-soft: #450a0a;
+        --drop-lift-shadow: 0 14px 32px rgba(0, 0, 0, 0.52);
+      }
+    }
+    @media (forced-colors: active) {
+      :root {
+        --drop-marker-color: Highlight;
       }
     }
     * { box-sizing: border-box; }
+    html.is-dragging, html.is-dragging * { cursor: grabbing !important; }
     body { margin: 0; font-family: var(--sans); background: var(--bg); color: var(--ink); line-height: 1.45; }
-    .wrap { max-width: 1260px; margin: 0 auto; padding: 24px 20px 56px; }
-    header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+    }
+    .wrap { max-width: 1320px; margin: 0 auto; padding: 24px 20px 64px; }
+    header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
     h1 { font-size: 21px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
     .sub { font-size: 13px; color: var(--muted); margin-top: 4px; }
     .toolbar { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -54,44 +69,265 @@
       border: 1px solid var(--line); background: var(--card); color: var(--ink);
       padding: 7px 12px; border-radius: 8px; cursor: pointer;
     }
-    button:hover { background: var(--surface); }
-    button.sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+    button:hover:not(:disabled) { background: var(--surface); }
+    button:disabled { opacity: 0.42; cursor: not-allowed; }
+    button.sm { padding: 4px 8px; font-size: 12px; border-radius: 6px; }
+    button.icon-btn { padding: 3px 7px; font-size: 12px; min-width: 26px; line-height: 1.2; }
     button.primary { background: var(--accent); color: #ffffff; border-color: transparent; }
+    button.primary:hover:not(:disabled) { opacity: 0.92; background: var(--accent); }
     @media (prefers-color-scheme: dark) { button.primary { color: #0b1120; } }
     button.warn-btn { color: var(--warn); border-color: var(--warn-soft); }
     button.ok-btn { color: var(--ok); border-color: var(--ok-soft); }
     button.danger { color: var(--err); border-color: var(--err-soft); }
-    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 20px; }
-    .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 13px 16px; }
     .kpi-lbl { font-size: 12px; color: var(--muted); }
-    .kpi-val { font-size: 21px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .kpi-val { font-size: 20px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
     .kpi-note { font-size: 12px; color: var(--muted); margin-top: 3px; }
-    .tabs { display: flex; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--line); padding-bottom: 10px; flex-wrap: wrap; }
-    .tab.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+    .tabs { display: flex; gap: 6px; margin-bottom: 16px; border-bottom: 1px solid var(--line); padding-bottom: 10px; flex-wrap: wrap; }
+    .tab.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; font-weight: 600; }
     .panel { display: none; }
     .panel.active { display: block; }
+
     .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin-bottom: 18px; }
     .card-hd { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); gap: 12px; flex-wrap: wrap; }
-    .card-hd-title { font-size: 13.5px; font-weight: 600; }
-    .card-hd-sub { font-size: 12px; color: var(--muted); }
-    .policy-bar { display: flex; gap: 16px; padding: 11px 16px; border-bottom: 1px solid var(--line); background: var(--surface); flex-wrap: wrap; align-items: center; justify-content: space-between; }
-    .policy-checks { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; font-size: 12.5px; }
+    .card-hd-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .card-hd-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+    .scope-banner {
+      padding: 9px 16px; font-size: 12.5px; color: var(--muted);
+      background: var(--surface); border-bottom: 1px solid var(--line);
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .policy-bar {
+      display: flex; gap: 14px; padding: 11px 16px; border-bottom: 1px solid var(--line);
+      background: var(--surface); flex-wrap: wrap; align-items: center; justify-content: space-between;
+    }
+    .policy-checks { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; font-size: 12.5px; }
     .policy-checks label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-    .inst-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(265px, 1fr)); gap: 12px; padding: 14px 16px; }
-    .inst-box { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--bg); display: flex; flex-direction: column; gap: 9px; }
-    .inst-box.snoozed { border-color: var(--warn); background: var(--warn-soft); }
-    .inst-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-    .inst-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+    /* Section A: Orchestrator Grid */
+    .orch-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+      gap: 10px; padding: 14px 16px;
+    }
+    .orch-card {
+      border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
+      background: var(--bg); display: flex; flex-direction: column; gap: 8px;
+    }
+    .orch-card.is-orch { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 24%, var(--bg)); }
+    .orch-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .orch-controls { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .symlink-badges { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+    /* Section B: Role Queues & Reviewer Queues */
+    .queues-section-hd {
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+      margin: 4px 0 12px; flex-wrap: wrap;
+    }
+    .queues-section-hd h2 { font-size: 15px; margin: 0; font-weight: 600; }
+    .role-queues-grid {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px; margin-bottom: 18px;
+    }
+    @media (max-width: 920px) {
+      .role-queues-grid { grid-template-columns: 1fr; }
+    }
+    .queue-card {
+      background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+      display: flex; flex-direction: column;
+    }
+    .queue-hd {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 11px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap;
+    }
+    .queue-title { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .queue-slot { font-family: var(--mono); font-size: 13px; font-weight: 700; }
+    .queue-label { font-size: 12.5px; color: var(--muted); }
+    .queue-hd-ctrl { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .queue-body { padding: 10px 12px; flex: 1; }
+    .queue-footer {
+      display: flex; gap: 6px; align-items: center; padding: 9px 12px;
+      border-top: 1px solid var(--line); background: var(--surface); border-radius: 0 0 12px 12px;
+    }
+    .queue-footer select { flex: 1; min-width: 0; font-size: 12px; padding: 5px 8px; }
+
+    .reviewer-queues-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px; padding: 14px;
+    }
+    @media (max-width: 1080px) { .reviewer-queues-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 720px) { .reviewer-queues-grid { grid-template-columns: 1fr; } }
+    .rev-subcard {
+      border: 1px solid var(--line); border-radius: 10px; background: var(--bg);
+      display: flex; flex-direction: column;
+    }
+    .rev-subhd {
+      display: flex; justify-content: space-between; align-items: center; gap: 6px;
+      padding: 9px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap;
+    }
+    .rev-subbody { padding: 8px 10px; flex: 1; }
+    .rev-subfooter {
+      display: flex; gap: 6px; align-items: center; padding: 8px 10px;
+      border-top: 1px solid var(--line); background: var(--surface); border-radius: 0 0 10px 10px;
+    }
+    .rev-subfooter select { flex: 1; min-width: 0; font-size: 12px; padding: 4px 7px; }
+
+    /* Pointer-Capture Drag-and-Drop */
+    .dnd-list {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 4px;
+    }
+    .dnd-list[data-drop]::before,
+    .dnd-list[data-drop]::after {
+      content: "";
+      position: fixed;
+      pointer-events: none;
+      z-index: 60;
+    }
+    .dnd-list[data-drop]::after {
+      left: var(--drop-x, 0px);
+      top: calc(var(--drop-y, 0px) - var(--drop-line-size) / 2);
+      width: var(--drop-w, 0px);
+      height: var(--drop-line-size);
+      background: var(--drop-marker-color);
+      border-radius: 99px;
+    }
+    .dnd-list[data-drop]::before {
+      left: calc(var(--drop-x, 0px) - var(--drop-ring-size) / 2);
+      top: calc(var(--drop-y, 0px) - var(--drop-ring-size) / 2);
+      width: var(--drop-ring-size);
+      height: var(--drop-ring-size);
+      border: 2px solid var(--drop-marker-color);
+      background: var(--card);
+      border-radius: 50%;
+    }
+    .dnd-item {
+      position: relative;
+      display: grid;
+      grid-template-columns: auto auto minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      background: var(--card);
+      scroll-margin: 12px;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .dnd-item:has(.drag-handle:focus-visible) {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .dnd-item.is-lifted {
+      z-index: 45;
+      pointer-events: none;
+      scale: 1.01;
+      box-shadow: var(--drop-lift-shadow);
+      opacity: 0.96;
+      border-color: var(--accent);
+    }
+    .drag-handle {
+      cursor: grab;
+      -webkit-user-select: none;
+      user-select: none;
+      touch-action: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      padding: 4px 5px;
+      border-radius: 6px;
+      font-size: 14px;
+      line-height: 1;
+      letter-spacing: -1px;
+      flex-shrink: 0;
+    }
+    .drag-handle:is(:hover, :focus-visible) {
+      background: var(--surface);
+      color: var(--ink);
+      outline: none;
+    }
+    .rank-pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .rank-1 { background: var(--accent-soft); color: var(--accent); }
+    .rank-other { background: var(--surface); color: var(--muted); }
+    .dnd-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+    .dnd-row-top { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+    .dnd-mid { font-weight: 600; word-break: break-all; }
+    .dnd-chips { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; }
+    .dnd-actions { display: flex; gap: 4px; align-items: center; flex-shrink: 0; }
+
+    /* Tab 2: Provider Instance Reorderable Rows */
+    .inst-list { padding: 12px 14px; gap: 8px; }
+    .dnd-item.inst-row {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 0;
+      padding: 0;
+      background: var(--bg);
+    }
+    .dnd-item.inst-row.snoozed { border-color: var(--warn); background: color-mix(in srgb, var(--warn-soft) 55%, var(--card)); }
+    .dnd-item.inst-row.disabled-inst { opacity: 0.65; }
+    .inst-row-main {
+      display: grid;
+      grid-template-columns: auto auto minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 10px;
+      padding: 11px 13px;
+    }
+    @media (max-width: 960px) {
+      .inst-row-main { grid-template-columns: auto auto minmax(0, 1fr); }
+      .inst-row-right { grid-column: 1 / -1; justify-content: flex-start; }
+    }
+    .inst-rank-col { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+    .inst-row-right { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; justify-content: flex-end; }
+    .inst-models-drawer {
+      border-top: 1px dashed var(--line);
+      padding: 10px 14px 12px 44px;
+      background: var(--card);
+      border-radius: 0 0 8px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .inst-model-item {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      flex-wrap: wrap; padding: 6px 9px; border-radius: 7px; background: var(--bg);
+      border: 1px solid var(--line); font-size: 12.5px;
+    }
+
+    /* Section C: Expandable All Models Table */
+    details.card > summary.details-summary {
+      list-style: none;
+      cursor: pointer;
+    }
+    details.card > summary.details-summary::-webkit-details-marker { display: none; }
+    details.card:not([open]) > summary.details-summary { border-bottom: none; }
     .filter-bar { display: flex; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; align-items: center; }
     .role-cell { display: flex; flex-direction: column; gap: 5px; min-width: 158px; }
     .role-chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; user-select: none; }
+
     input[type="text"], input[type="number"], select, textarea {
       font-family: var(--sans); font-size: 13px; color: var(--ink);
       background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 6px 10px;
     }
     textarea { width: 100%; min-height: 68px; resize: vertical; font-family: var(--mono); font-size: 12.5px; }
+    .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 11px 13px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th, td { text-align: left; padding: 10px 13px; border-bottom: 1px solid var(--line); vertical-align: top; }
     th { font-size: 12px; font-weight: 600; color: var(--muted); background: var(--surface); }
     tr:last-child td { border-bottom: none; }
     tr.row-snoozed td { opacity: 0.78; }
@@ -99,13 +335,14 @@
     tr.sub-row td:first-child { padding-left: 26px; }
     .inst-chips { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
     .mono { font-family: var(--mono); font-size: 12.5px; }
-    .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 500; margin: 1px 3px 1px 0; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 500; margin: 1px 2px 1px 0; }
     .b-ok { background: var(--ok-soft); color: var(--ok); }
     .b-warn { background: var(--warn-soft); color: var(--warn); }
     .b-err { background: var(--err-soft); color: var(--err); }
     .b-info { background: var(--accent-soft); color: var(--accent); }
     .b-neutral { background: var(--surface); color: var(--muted); }
-    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.48); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
+
+    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.48); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 70; }
     .modal-bg.open { display: flex; }
     .modal { background: var(--card); border: 1px solid var(--line); border-radius: 14px; width: 100%; max-width: 640px; padding: 20px 22px; max-height: 90vh; overflow-y: auto; }
     .modal h2 { margin: 0 0 14px; font-size: 17px; }
@@ -116,15 +353,15 @@
     .meter { height: 6px; border-radius: 99px; background: var(--surface); overflow: hidden; margin-top: 5px; }
     .meter-fill { height: 100%; background: var(--ok); transition: width 0.15s ease; }
     pre.report { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overflow-x: auto; }
-    .toast { position: fixed; bottom: 20px; right: 20px; background: var(--ink); color: var(--bg); padding: 10px 15px; border-radius: 8px; font-size: 13px; display: none; z-index: 90; }
+    .toast { position: fixed; bottom: 20px; right: 20px; background: var(--ink); color: var(--bg); padding: 10px 15px; border-radius: 8px; font-size: 13px; display: none; z-index: 95; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
       <div>
-        <h1>t3-dispatch · T3 Code 主控/子模型准入、配额挂起与提示词控制台</h1>
-        <div class="sub" id="hdr-meta">正在读取 ~/.t3/userdata/settings.json（只读）、主控/子模型双勾选策略与 outcomes.jsonl 胜率...</div>
+        <h1>t3-dispatch · T3 Code 双维调度控制台（模型维度 × 供应商维度）</h1>
+        <div class="sub" id="hdr-meta">正在读取 ~/.t3/userdata/settings.json（只读）、主控/子模型队列与 outcomes.jsonl 胜率...</div>
       </div>
       <div class="toolbar">
         <button type="button" onclick="openSnoozeModal('', '5h')">+ 配额挂起 (Quota Snooze)</button>
@@ -164,32 +401,25 @@
       </div>
     </div>
 
-    <div class="tabs">
-      <button type="button" class="tab active" data-tab="models" onclick="switchTab('models')">T3 实例水位、配额挂起与模型提示</button>
-      <button type="button" class="tab" data-tab="tickets" onclick="switchTab('tickets'); loadTickets()">近期派单与门禁流水</button>
-      <button type="button" class="tab" data-tab="rules" onclick="switchTab('rules')">全部提示词条目 (model-prompts.toml)</button>
-      <button type="button" class="tab" data-tab="channels" onclick="switchTab('channels')">来源渠道折扣与熔断 (channels.toml)</button>
-      <button type="button" class="tab" data-tab="digest" onclick="switchTab('digest')">脉冲与周审输出</button>
+    <div class="tabs" role="tablist" aria-label="控制台维度视图">
+      <button type="button" role="tab" aria-selected="true" aria-controls="panel-models" class="tab active" data-tab="models" onclick="switchTab('models')">模型维度（主控与工作顺位）</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="panel-providers" class="tab" data-tab="providers" onclick="switchTab('providers')">供应商维度（实例排序与配额）</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="panel-tickets" class="tab" data-tab="tickets" onclick="switchTab('tickets'); loadTickets()">近期派单与门禁流水</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="panel-rules" class="tab" data-tab="rules" onclick="switchTab('rules')">提示词条目 (model-prompts.toml)</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="panel-digest" class="tab" data-tab="digest" onclick="switchTab('digest')">脉冲与周审输出</button>
     </div>
 
-    <div id="panel-models" class="panel active">
-      <div class="card">
+    <!-- Tab 1: 模型维度 (Layer 1: 选什么模型) -->
+    <div id="panel-models" class="panel active" role="tabpanel">
+      <!-- Section A: Orchestrators & Global Guardrails -->
+      <div class="card" id="orch-section">
         <div class="card-hd">
           <div>
-            <div class="card-hd-title">T3 实例订阅水位与一键配额挂起 (Quota Snooze)</div>
-            <div class="card-hd-sub">额度耗尽 ≠ 模型能力失败：挂起期间自动顺延健康实例，到点无感恢复，且零污染 outcomes.jsonl 质量胜率；minimal 档自动在常规杂活中惜售保额</div>
+            <div class="card-hd-title">主控模型准入与防越级护栏 (Orchestrators)</div>
+            <div class="card-hd-sub">主控由你在 T3 顶层手动选择；关闭某 Provider 下全部主控将自动卸载 Skill 软链；写任务强制子模型水位 ≤ 主控水位。</div>
           </div>
-          <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
-            <label style="font-size:12.5px; color:var(--muted); display:flex; align-items:center; gap:5px;">
-              <input type="checkbox" id="q-show-disabled" onchange="toggleShowDisabled()"> 显示已禁用实例
-            </label>
-            <div id="clear-all-snooze-wrap"></div>
-          </div>
+          <div class="symlink-badges" id="orch-symlink-badges"></div>
         </div>
-        <div class="inst-grid" id="inst-grid"></div>
-      </div>
-
-      <div class="card">
         <div class="policy-bar">
           <div class="policy-checks">
             <strong>防倒挂全局护栏：</strong>
@@ -212,6 +442,38 @@
             <button type="button" class="sm" onclick="resetAllRoles()" title="恢复为按 T3/T2/T1 自动推断的主控与子模型勾选矩阵">重置角色默认推荐</button>
           </div>
         </div>
+        <div class="orch-grid" id="orch-grid"></div>
+      </div>
+
+      <!-- Section B: Workers & Cross-Family Reviewers Priority Queues -->
+      <div class="queues-section-hd">
+        <div>
+          <h2>工作模型与跨家族终验优先级队列 (Workers &amp; Reviewers · 严格顺位优先)</h2>
+          <div class="card-hd-sub">拖动左侧手柄 <span class="mono">⋮⋮</span> 或点 <span class="mono">↑/↓</span> 调整顺位；自定义后该槽位启用「严格顺位优先」（仅挂起/超主控水位/avoid_domains/熔断时自动顺延）；未自定义时跟随 routing.toml 自适应选型。</div>
+        </div>
+      </div>
+
+      <div class="role-queues-grid" id="role-queues"></div>
+
+      <div class="card" id="reviewer-queues-card">
+        <div class="card-hd">
+          <div>
+            <div class="card-hd-title">跨家族终验顺位 · Stage-2 Multi-Critic</div>
+            <div class="card-hd-sub">按被审作者家族隔离；禁止同家族互审与被取消终验资格的模型；自定义后按严格顺位挑选跨家族终验官。</div>
+          </div>
+        </div>
+        <div class="reviewer-queues-grid" id="reviewer-queues"></div>
+      </div>
+
+      <!-- Section C: Expandable Full Model Matrix -->
+      <details class="card" id="all-models-details">
+        <summary class="card-hd details-summary">
+          <div>
+            <div class="card-hd-title">全部模型准入与个性化提示明细表</div>
+            <div class="card-hd-sub" id="all-models-sub">展开查看全部已注册/发现模型、主控与子模型双勾选、单实例覆盖与个性化提示</div>
+          </div>
+          <span class="badge b-neutral">展开 / 收起明细表</span>
+        </summary>
         <div class="filter-bar">
           <input type="text" id="q-search" placeholder="筛选实例、模型名或领域标签..." oninput="renderModels()" style="min-width: 220px;">
           <select id="q-prov" onchange="renderModels()">
@@ -230,58 +492,73 @@
             <input type="checkbox" id="q-show-hidden" onchange="renderModels()"> 显示 T3 中已隐藏模型 (hiddenModels)
           </label>
         </div>
-        <table>
-          <thead>
-            <tr>
-              <th>模型 · 可用实例</th>
-              <th>主控 / 子模型勾选与能力水位</th>
-              <th>订阅水位 / 配额状态</th>
-              <th>7 天一次胜率（已剔除限额）</th>
-              <th>领域偏好与个性化提示</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody id="tbody-models"></tbody>
-        </table>
-      </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>模型 · 可用实例</th>
+                <th>主控 / 子模型勾选与能力水位</th>
+                <th>订阅水位 / 配额状态</th>
+                <th>7 天一次胜率（已剔除限额）</th>
+                <th>领域偏好与个性化提示</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-models"></tbody>
+          </table>
+        </div>
+      </details>
     </div>
 
-    <div id="panel-rules" class="panel">
+    <!-- Tab 2: 供应商维度 (Layer 2: 同模型多实例顺位 + channels.toml) -->
+    <div id="panel-providers" class="panel" role="tabpanel">
       <div class="card">
-        <table>
-          <thead>
-            <tr>
-              <th>规则 ID / 匹配目标</th>
-              <th>状态与期效</th>
-              <th>写代码提示 (edit_prompt)</th>
-              <th>终验提示 (review_prompt)</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody id="tbody-rules"></tbody>
-        </table>
+        <div class="card-hd">
+          <div>
+            <div class="card-hd-title">供应商实例优先级排序与配额水位</div>
+            <div class="card-hd-sub">拖动左侧手柄 <span class="mono">⋮⋮</span> 或使用 <span class="mono">↑/↓</span> 与微调序号控制实例顺位，一键配额挂起零污染胜率</div>
+          </div>
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <label style="font-size:12.5px; color:var(--muted); display:flex; align-items:center; gap:5px;">
+              <input type="checkbox" id="q-show-disabled" onchange="toggleShowDisabled()"> 显示已禁用实例
+            </label>
+            <div id="clear-all-snooze-wrap"></div>
+            <button type="button" class="sm" onclick="resetInstancePriorities()">重置默认同权</button>
+          </div>
+        </div>
+        <div class="scope-banner">
+          <span>仅当同一个模型 ID 在多个 T3 实例下同时可用时，按从上到下顺位选择实例（不会跨模型抢单）；处于 <span class="mono">SNOOZED</span> 或 <span class="mono">minimal</span> 惜售的实例在常规任务中会自动后置。</span>
+        </div>
+        <div id="inst-list" class="dnd-list inst-list" data-reorder-list data-kind="instance"></div>
       </div>
-    </div>
 
-    <div id="panel-channels" class="panel">
       <div class="card">
-        <table>
-          <thead>
-            <tr>
-              <th>渠道 ID</th>
-              <th>状态</th>
-              <th>成本倍率 / 折扣期效</th>
-              <th>7 天质量运行 / 429 次数</th>
-              <th>备注</th>
-              <th>快速操作</th>
-            </tr>
-          </thead>
-          <tbody id="tbody-channels"></tbody>
-        </table>
+        <div class="card-hd">
+          <div>
+            <div class="card-hd-title">来源渠道折扣与熔断 (channels.toml)</div>
+            <div class="card-hd-sub">按成本倍率与折扣有效期自动折算，遇到限流或故障可一键熔断冷却 72 小时</div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>渠道 ID</th>
+                <th>状态</th>
+                <th>成本倍率 / 折扣期效</th>
+                <th>7 天质量运行 / 429 次数</th>
+                <th>备注</th>
+                <th>快速操作</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-channels"></tbody>
+          </table>
+        </div>
       </div>
     </div>
 
-    <div id="panel-tickets" class="panel">
+    <!-- Tab 3: 近期派单与门禁流水 -->
+    <div id="panel-tickets" class="panel" role="tabpanel">
       <div class="card">
         <div class="card-hd">
           <div>
@@ -300,26 +577,50 @@
             <button type="button" class="sm" onclick="loadTickets()">刷新流水</button>
           </div>
         </div>
-        <table>
-          <thead>
-            <tr>
-              <th>Ticket / 时间</th>
-              <th>角色 · 领域</th>
-              <th>主控 → 执行模型</th>
-              <th>门禁与终验状态</th>
-              <th>改动统计 / 诊断摘要</th>
-            </tr>
-          </thead>
-          <tbody id="tbody-tickets"></tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Ticket / 时间</th>
+                <th>角色 · 领域</th>
+                <th>主控 → 执行模型</th>
+                <th>门禁与终验状态</th>
+                <th>改动统计 / 诊断摘要</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-tickets"></tbody>
+          </table>
+        </div>
       </div>
     </div>
 
-    <div id="panel-digest" class="panel">
+    <!-- Tab 4: 提示词条目 -->
+    <div id="panel-rules" class="panel" role="tabpanel">
+      <div class="card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>规则 ID / 匹配目标</th>
+                <th>状态与期效</th>
+                <th>写代码提示 (edit_prompt)</th>
+                <th>终验提示 (review_prompt)</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-rules"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 5: 脉冲与周审输出 -->
+    <div id="panel-digest" class="panel" role="tabpanel">
       <pre class="report" id="digest-box">点击右上角“运行日度脉冲”或“生成周度胜率报告”即可在此查看实时对账结果。</pre>
     </div>
   </div>
 
+  <!-- Modals -->
   <div class="modal-bg" id="snooze-modal">
     <div class="modal">
       <h2>设置 T3 实例/模型配额挂起 (Quota Snooze)</h2>
@@ -489,15 +790,33 @@
     </div>
   </div>
 
+  <div id="dnd-live" class="sr-only" aria-live="polite"></div>
   <div class="toast" id="toast"></div>
 
   <script>
     const CSRF = "__T3_CSRF_TOKEN__";
     let STATE = null;
     const EXPANDED_MODELS = new Set();
+    const EXPANDED_INSTANCES = new Set();
+    const SLOT_LABELS = {
+      SCANNER: "快扫/扇出",
+      MAPPER: "大上下文测绘",
+      BUILDER: "主力写码/TDD",
+      DEEP_RCA: "深度排障/安全架构",
+      VISUAL_DATA: "视觉/桌面/数据"
+    };
+    const EFFORT_OPTIONS = ["low", "medium", "high", "xhigh"];
 
     function esc(s) {
       return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    function escJsAttr(s) {
+      return esc(
+        JSON.stringify(String(s ?? ""))
+          .replace(/\u2028/g, "\\u2028")
+          .replace(/\u2029/g, "\\u2029")
+      );
     }
 
     function instDisplayName(instId) {
@@ -561,6 +880,18 @@
       return `<span class="badge ${pair[0]}">${esc(pair[1])}</span>`;
     }
 
+    function capTierBadge(tier) {
+      const n = Number(tier || 2);
+      const cls = n === 3 ? "b-info" : (n === 2 ? "b-ok" : "b-neutral");
+      return `<span class="badge ${cls}">T${n}</span>`;
+    }
+
+    function rankPillHtml(idx) {
+      const num = idx + 1;
+      const text = num === 1 ? "#1 首选" : (num === 2 ? "#2 备选" : `#${num}`);
+      return `<span class="rank-pill ${num === 1 ? 'rank-1' : 'rank-other'}">${text}</span>`;
+    }
+
     function toast(msg) {
       const el = document.getElementById("toast");
       el.textContent = msg;
@@ -569,8 +900,21 @@
       window._tTimer = setTimeout(() => { el.style.display = "none"; }, 2800);
     }
 
+    let _liveTimer = null;
+    function announceLive(msg) {
+      const live = document.getElementById("dnd-live");
+      if (!live) return;
+      clearTimeout(_liveTimer);
+      live.textContent = "";
+      _liveTimer = setTimeout(() => { live.textContent = msg; }, 500);
+    }
+
     function switchTab(name) {
-      document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+      document.querySelectorAll(".tab").forEach(b => {
+        const active = b.dataset.tab === name;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
       document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + name));
     }
 
@@ -585,14 +929,18 @@
       return j;
     }
 
+    let STATE_LOAD_SEQ = 0;
+
     async function loadState() {
+      const reqSeq = ++STATE_LOAD_SEQ;
       const r = await fetch("/api/state");
       const j = await r.json();
+      if (reqSeq !== STATE_LOAD_SEQ) return;
       if (!j.ok) { toast("加载失败: " + j.error); return; }
       STATE = j.data;
-      const t3s = STATE.t3_settings;
+      const t3s = STATE.t3_settings || {};
       document.getElementById("hdr-meta").textContent =
-        (t3s.exists ? `已只读关联 ${t3s.path}（${t3s.instance_count} 个 T3 自定义实例）` : `未检测到 ${t3s.path}（使用基线配置）`) +
+        (t3s.exists ? `已只读关联 ${t3s.path}（${t3s.instance_count} 个 T3 自定义实例）` : `未检测到 ${t3s.path || '~/.t3/userdata/settings.json'}（使用基线配置）`) +
         (STATE.capabilities_synced_at ? ` · 最近能力同步 ${STATE.capabilities_synced_at}` : " · 首次调用 dispatch_plan 后自动同步实时内置目录");
 
       const activeSnoozes = STATE.active_snoozes || [];
@@ -610,9 +958,9 @@
       document.getElementById("kpi-snoozes-note").textContent = activeSnoozes.length
         ? activeSnoozes.map(s => `${formatScopeDisplay(s.scope)} (${fmtRem(s.remaining_minutes)})`).slice(0, 2).join(" · ")
         : "额度耗尽可一键挂起 5h / 定时恢复";
-      document.getElementById("kpi-prompts").textContent = `${STATE.raw_prompts.length} 条`;
-      const healthyCh = STATE.channels.filter(c => c.effective_status === "healthy").length;
-      document.getElementById("kpi-channels").textContent = `${healthyCh} / ${STATE.channels.length}`;
+      document.getElementById("kpi-prompts").textContent = `${(STATE.raw_prompts || []).length} 条`;
+      const healthyCh = (STATE.channels || []).filter(c => c.effective_status === "healthy").length;
+      document.getElementById("kpi-channels").textContent = `${healthyCh} / ${(STATE.channels || []).length}`;
       document.getElementById("kpi-channels-note").textContent = "支持限时折扣自动回退与一键熔断";
       document.getElementById("kpi-runs").textContent = `${STATE.telemetry_total_runs_7d} 单`;
       document.getElementById("kpi-runs-note").textContent = quotaEvents > 0
@@ -620,6 +968,9 @@
         : "来自 telemetry/outcomes.jsonl";
 
       renderInstanceFilter();
+      renderOrchestrators();
+      renderRoleQueues();
+      renderReviewerQueues();
       renderInstances();
       renderModels();
       renderRules();
@@ -685,6 +1036,427 @@
       }
     }
 
+    function buildModelGroupsById(modelsList) {
+      const map = new Map();
+      for (const m of (modelsList || [])) {
+        if (!map.has(m.model_id)) map.set(m.model_id, []);
+        map.get(m.model_id).push(m);
+      }
+      for (const members of map.values()) {
+        members.sort((a, b) =>
+          (Number(a.instance_priority ?? 100) - Number(b.instance_priority ?? 100)) ||
+          (a.instance_display_name || a.instance_id).localeCompare(b.instance_display_name || b.instance_id)
+        );
+      }
+      return map;
+    }
+
+    function getModelSummary(mid, modelGroups) {
+      const members = modelGroups.get(mid) || [];
+      const enabledMembers = members.filter(m => m.enabled);
+      const rep = enabledMembers[0] || members[0] || null;
+      const usableWorkers = enabledMembers.filter(m => m.can_delegate && !(m.quota_snoozed && m.quota_snooze_info));
+      return {
+        members,
+        enabledMembers,
+        rep,
+        tier: rep ? Number(rep.capability_tier || 2) : 2,
+        family: rep ? (rep.family || "") : "",
+        telemetry: rep ? (rep.telemetry_7d || { runs: 0, passes: 0, win_rate_pct: null }) : { runs: 0, passes: 0, win_rate_pct: null },
+        availableForWork: usableWorkers.length > 0,
+        anyDelegatable: enabledMembers.some(m => m.can_delegate)
+      };
+    }
+
+    function renderCompactAvailabilityChips(info) {
+      if (!info.members.length) {
+        return `<span class="badge b-warn" title="当前未在已启用实例中发现该模型，派单时将自动顺延至下一顺位">不可用·将顺延</span>`;
+      }
+      const chips = info.members.map(m => {
+        const nm = m.instance_display_name || instDisplayName(m.instance_id);
+        const isSn = Boolean(m.quota_snoozed && m.quota_snooze_info);
+        const cls = !m.enabled ? "b-err" : (isSn ? "b-warn" : (!m.can_delegate ? "b-neutral" : "b-ok"));
+        const suf = !m.enabled ? "(禁用)" : (isSn ? "(挂起)" : (!m.can_delegate ? "(禁子)" : ""));
+        return `<span class="badge ${cls}" title="${esc(m.key)} · P${Number(m.instance_priority ?? 100)}">${esc(nm)}${suf}</span>`;
+      }).join("");
+      const warn = !info.availableForWork
+        ? `<span class="badge b-warn" title="全部实例均处于挂起、禁用或禁止作为子模型状态，派单将自动顺延">不可用·将顺延</span>`
+        : "";
+      return warn + chips;
+    }
+
+    function renderWinRateChip(t) {
+      if (!t || !t.runs) return `<span class="badge b-neutral">7d 暂无</span>`;
+      const cls = t.win_rate_pct >= 80 ? "b-ok" : (t.win_rate_pct >= 55 ? "b-warn" : "b-err");
+      return `<span class="badge ${cls}" title="近 7 天一次通过率（已剔除配额限流）">${t.win_rate_pct}% (${t.passes}/${t.runs})</span>`;
+    }
+
+    // ---- Tab 1 Section A: Orchestrators ----
+    function renderOrchestrators() {
+      if (!STATE) return;
+      const allModels = STATE.models || [];
+      const enabledModels = allModels.filter(m => m.enabled);
+
+      // Provider symlink summary badges
+      const provSet = new Set();
+      for (const inst of (STATE.instances || [])) {
+        if (inst.enabled && inst.t3_provider) provSet.add(inst.t3_provider);
+      }
+      for (const m of enabledModels) {
+        if (m.t3_provider) provSet.add(m.t3_provider);
+      }
+      const activeOrchProvs = new Set(enabledModels.filter(m => m.can_orchestrate).map(m => m.t3_provider));
+      const provBadges = Array.from(provSet).sort().map(p => {
+        const mounted = activeOrchProvs.has(p);
+        return `<span class="badge ${mounted ? 'b-ok' : 'b-neutral'}" title="${mounted ? '该 Provider 存在已启用主控候选，t3-dispatch Skill 软链已自动挂载' : '该 Provider 下无主控候选，Skill 软链已卸载（纯执行器，零开销）'}">${esc(p)}: ${mounted ? '主控已挂载' : '纯执行器'}</span>`;
+      }).join("");
+      document.getElementById("orch-symlink-badges").innerHTML = provBadges || `<span class="badge b-neutral">暂无已启用 Provider</span>`;
+
+      // Compact Orchestrator candidate grid (enabled routed/customized models grouped by model_id)
+      const scoped = enabledModels.filter(m => ((m.sources || []).includes("routing.toml") || m.role_customized) && (!m.hidden_in_t3 || m.role_customized));
+      const groups = buildModelGroupsById(scoped);
+      const entries = Array.from(groups.entries()).sort((a, b) => {
+        const aRep = a[1][0], bRep = b[1][0];
+        const aOrch = a[1].some(x => x.can_orchestrate) ? 1 : 0;
+        const bOrch = b[1].some(x => x.can_orchestrate) ? 1 : 0;
+        if (bOrch !== aOrch) return bOrch - aOrch;
+        const tDiff = Number(bRep.capability_tier || 2) - Number(aRep.capability_tier || 2);
+        if (tDiff !== 0) return tDiff;
+        return a[0].localeCompare(b[0]);
+      });
+
+      const cards = entries.map(([mid, members]) => {
+        const rep = members[0];
+        const isOrch = members.some(m => m.can_orchestrate);
+        const capTier = Number(rep.capability_tier || 2);
+        const targetKey = members.length === 1 ? rep.key : `*:${mid}`;
+        const chips = members.map(m => {
+          const nm = m.instance_display_name || instDisplayName(m.instance_id);
+          const isSn = Boolean(m.quota_snoozed && m.quota_snooze_info);
+          const cls = isSn ? "b-warn" : "b-ok";
+          return `<span class="badge ${cls}" title="${esc(m.key)}">${esc(nm)}${isSn ? ' (挂起)' : ''}</span>`;
+        }).join("");
+
+        return `<div class="orch-card ${isOrch ? 'is-orch' : ''}">
+          <div class="orch-top">
+            <div>
+              <div class="mono" style="font-weight:600;">${esc(mid)}</div>
+              <div style="font-size:11.5px; color:var(--muted);">${esc(rep.family)} · ≤${Math.max(...members.map(x => Number(x.max_input_k || 0)))}K</div>
+            </div>
+            <select aria-label="${esc(mid)} 能力水位" onchange="changeModelTier(${escJsAttr(targetKey)}, Number(this.value))" style="font-size:11.5px; padding:3px 6px;">
+              <option value="3" ${capTier === 3 ? 'selected' : ''}>T3 旗舰</option>
+              <option value="2" ${capTier === 2 ? 'selected' : ''}>T2 主力</option>
+              <option value="1" ${capTier === 1 ? 'selected' : ''}>T1 轻量</option>
+            </select>
+          </div>
+          <div class="orch-controls">
+            <label class="role-chk">
+              <input type="checkbox" ${isOrch ? 'checked' : ''} onchange="toggleModelRole(${escJsAttr(targetKey)}, 'can_orchestrate', this.checked)">
+              <span>允许做主控</span>
+            </label>
+            <div class="dnd-chips">${chips}</div>
+          </div>
+        </div>`;
+      });
+
+      document.getElementById("orch-grid").innerHTML = cards.join("") || `<div style="padding:14px 16px; color:var(--muted); font-size:13px;">暂无已启用的路由模型，可在下方明细表中勾选“显示未纳入 routing.toml 的发现模型”进行准入配置。</div>`;
+    }
+
+    // ---- Tab 1 Section B: Role Queues & Cross-Family Reviewer Queues ----
+    function getEligibleDelegateModels(modelGroups) {
+      const list = [];
+      for (const [mid, members] of modelGroups.entries()) {
+        const delegatable = members.filter(m => m.enabled && m.can_delegate);
+        if (!delegatable.length) continue;
+        const rep = delegatable[0];
+        list.push({
+          model_id: mid,
+          tier: Number(rep.capability_tier || 2),
+          family: String(rep.family || "").toLowerCase(),
+          disqualified_from_review: delegatable.some(m => Boolean(m.disqualified_from_review))
+        });
+      }
+      list.sort((a, b) => (b.tier - a.tier) || a.model_id.localeCompare(b.model_id));
+      return list;
+    }
+
+    function renderRoleQueues() {
+      if (!STATE) return;
+      const modelGroups = buildModelGroupsById(STATE.models || []);
+      const eligible = getEligibleDelegateModels(modelGroups);
+      const queues = STATE.role_queues || [];
+
+      const html = queues.map(rq => {
+        const slot = rq.slot;
+        const cnLabel = SLOT_LABELS[slot] || rq.purpose || "";
+        const models = rq.models || [];
+        const customBadge = rq.priority_customized
+          ? `<span class="badge b-info">严格顺位 · 已自定义</span>`
+          : `<span class="badge b-neutral">跟随 routing.toml</span>`;
+        const effOpts = EFFORT_OPTIONS.map(e =>
+          `<option value="${e}" ${rq.default_effort === e ? 'selected' : ''}>档位: ${e}</option>`
+        ).join("");
+        const resetBtn = rq.customized
+          ? `<button type="button" class="sm" onclick="resetRoleQueue(${escJsAttr(slot)})" title="恢复为 routing.toml 默认顺位与档位">重置默认</button>`
+          : "";
+
+        const itemsHtml = models.map((mid, idx) => {
+          const info = getModelSummary(mid, modelGroups);
+          const upDis = idx === 0 ? "disabled" : "";
+          const dnDis = idx === models.length - 1 ? "disabled" : "";
+          const rmDis = models.length <= 1 ? "disabled" : "";
+          return `<div class="dnd-item" data-id="${esc(mid)}" data-label="${esc(mid)}">
+            <button type="button" class="drag-handle" aria-label="拖动调整 ${esc(mid)} 在 ${esc(slot)} 中的顺位">⋮⋮</button>
+            ${rankPillHtml(idx)}
+            <div class="dnd-main">
+              <div class="dnd-row-top">
+                <span class="mono dnd-mid">${esc(mid)}</span>
+                ${capTierBadge(info.tier)}
+                ${renderWinRateChip(info.telemetry)}
+              </div>
+              <div class="dnd-chips">${renderCompactAvailabilityChips(info)}</div>
+            </div>
+            <div class="dnd-actions">
+              <button type="button" class="sm icon-btn" data-move="-1" onclick="moveListItemBtn(this, -1)" aria-label="上移 ${esc(mid)}" ${upDis}>↑</button>
+              <button type="button" class="sm icon-btn" data-move="1" onclick="moveListItemBtn(this, 1)" aria-label="下移 ${esc(mid)}" ${dnDis}>↓</button>
+              <button type="button" class="sm" onclick="openPromptModal(${escJsAttr('*:' + mid)})">提示</button>
+              <button type="button" class="sm danger icon-btn" onclick="removeRoleQueueModel(${escJsAttr(slot)}, ${escJsAttr(mid)})" aria-label="从 ${esc(slot)} 移除 ${esc(mid)}" ${rmDis}>×</button>
+            </div>
+          </div>`;
+        }).join("");
+
+        const addCandidates = eligible.filter(c => !models.includes(c.model_id));
+        const addOpts = addCandidates.map(c =>
+          `<option value="${esc(c.model_id)}">${esc(c.model_id)} · T${c.tier} · ${esc(c.family)}</option>`
+        ).join("");
+
+        return `<div class="queue-card">
+          <div class="queue-hd">
+            <div class="queue-title">
+              <span class="queue-slot">${esc(slot)}</span>
+              ${cnLabel ? `<span class="queue-label">${esc(cnLabel)}</span>` : ""}
+              ${customBadge}
+            </div>
+            <div class="queue-hd-ctrl">
+              <select aria-label="${esc(slot)} 默认推理档位" onchange="changeRoleEffort(${escJsAttr(slot)}, this.value)" style="font-size:12px; padding:3px 7px;">
+                ${effOpts}
+              </select>
+              ${resetBtn}
+            </div>
+          </div>
+          <div class="queue-body">
+            <div class="dnd-list" data-reorder-list data-kind="role" data-key="${esc(slot)}">
+              ${itemsHtml || `<div style="color:var(--muted); font-size:12.5px; padding:8px;">暂无候选模型</div>`}
+            </div>
+          </div>
+          <div class="queue-footer">
+            <select id="add-role-${esc(slot)}" aria-label="添加模型到 ${esc(slot)}" onchange="if(this.value) addRoleQueueModel(${escJsAttr(slot)})">
+              <option value="">+ 添加模型到此槽位${addCandidates.length ? '' : '（已全部加入）'}</option>
+              ${addOpts}
+            </select>
+            <button type="button" class="sm" onclick="addRoleQueueModel(${escJsAttr(slot)})" ${addCandidates.length ? '' : 'disabled'}>添加</button>
+          </div>
+        </div>`;
+      }).join("");
+
+      document.getElementById("role-queues").innerHTML = html;
+    }
+
+    function renderReviewerQueues() {
+      if (!STATE) return;
+      const modelGroups = buildModelGroupsById(STATE.models || []);
+      const eligible = getEligibleDelegateModels(modelGroups);
+      const rqs = STATE.reviewer_queues || [];
+
+      const html = rqs.map(rq => {
+        const fam = rq.author_family;
+        const models = rq.models || [];
+        const customBadge = rq.customized
+          ? `<span class="badge b-info">严格顺位 · 已自定义</span>`
+          : `<span class="badge b-neutral">跟随 routing.toml</span>`;
+        const resetBtn = rq.customized
+          ? `<button type="button" class="sm" onclick="resetReviewerQueue(${escJsAttr(fam)})">重置默认</button>`
+          : "";
+
+        const itemsHtml = models.map((mid, idx) => {
+          const info = getModelSummary(mid, modelGroups);
+          const upDis = idx === 0 ? "disabled" : "";
+          const dnDis = idx === models.length - 1 ? "disabled" : "";
+          const rmDis = models.length <= 1 ? "disabled" : "";
+          return `<div class="dnd-item" data-id="${esc(mid)}" data-label="${esc(mid)}">
+            <button type="button" class="drag-handle" aria-label="拖动调整 ${esc(mid)} 在 ${esc(fam)} 终验队列中的顺位">⋮⋮</button>
+            ${rankPillHtml(idx)}
+            <div class="dnd-main">
+              <div class="dnd-row-top">
+                <span class="mono dnd-mid">${esc(mid)}</span>
+                ${capTierBadge(info.tier)}
+                ${renderWinRateChip(info.telemetry)}
+              </div>
+              <div class="dnd-chips">${renderCompactAvailabilityChips(info)}</div>
+            </div>
+            <div class="dnd-actions">
+              <button type="button" class="sm icon-btn" data-move="-1" onclick="moveListItemBtn(this, -1)" aria-label="上移 ${esc(mid)}" ${upDis}>↑</button>
+              <button type="button" class="sm icon-btn" data-move="1" onclick="moveListItemBtn(this, 1)" aria-label="下移 ${esc(mid)}" ${dnDis}>↓</button>
+              <button type="button" class="sm danger icon-btn" onclick="removeReviewerQueueModel(${escJsAttr(fam)}, ${escJsAttr(mid)})" aria-label="从 ${esc(fam)} 终验队列移除 ${esc(mid)}" ${rmDis}>×</button>
+            </div>
+          </div>`;
+        }).join("");
+
+        const addCandidates = eligible.filter(c =>
+          c.family !== String(fam || "").toLowerCase() &&
+          !c.disqualified_from_review &&
+          !models.includes(c.model_id)
+        );
+        const addOpts = addCandidates.map(c =>
+          `<option value="${esc(c.model_id)}">${esc(c.model_id)} · T${c.tier} · ${esc(c.family)}</option>`
+        ).join("");
+
+        return `<div class="rev-subcard">
+          <div class="rev-subhd">
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <span style="font-size:12.5px; font-weight:600;">被审作者: <span class="mono">${esc(fam.toUpperCase())}</span></span>
+              ${customBadge}
+            </div>
+            ${resetBtn}
+          </div>
+          <div class="rev-subbody">
+            <div class="dnd-list" data-reorder-list data-kind="reviewer" data-key="${esc(fam)}">
+              ${itemsHtml || `<div style="color:var(--muted); font-size:12.5px; padding:8px;">暂无终验模型</div>`}
+            </div>
+          </div>
+          <div class="rev-subfooter">
+            <select id="add-rev-${esc(fam)}" aria-label="为 ${esc(fam)} 添加跨家族终验模型" onchange="if(this.value) addReviewerQueueModel(${escJsAttr(fam)})">
+              <option value="">+ 添加跨家族终验模型${addCandidates.length ? '' : '（无更多可选）'}</option>
+              ${addOpts}
+            </select>
+            <button type="button" class="sm" onclick="addReviewerQueueModel(${escJsAttr(fam)})" ${addCandidates.length ? '' : 'disabled'}>添加</button>
+          </div>
+        </div>`;
+      }).join("");
+
+      document.getElementById("reviewer-queues").innerHTML = html;
+    }
+
+    async function saveRoleQueueModels(slot, models) {
+      await apiPost("/api/role-priorities", { slot, models });
+      toast(`已更新 ${slot} 严格顺位：${models[0]} 为首选`);
+    }
+
+    async function changeRoleEffort(slot, eff) {
+      try {
+        await apiPost("/api/role-priorities", { slot, default_effort: eff });
+        toast(`${slot} 默认推理档位已设为 ${eff}`);
+        await loadState();
+      } catch (e) {
+        toast("更新档位失败: " + e.message);
+        await loadState();
+      }
+    }
+
+    async function resetRoleQueue(slot) {
+      try {
+        await apiPost("/api/role-priorities", { slot, reset_default: true });
+        toast(`${slot} 已恢复跟随 routing.toml 默认配置`);
+        await loadState();
+      } catch (e) {
+        toast("重置失败: " + e.message);
+      }
+    }
+
+    async function addRoleQueueModel(slot) {
+      const sel = document.getElementById("add-role-" + slot);
+      if (!sel || !sel.value) {
+        if (sel) sel.focus();
+        return;
+      }
+      const mid = sel.value;
+      const rq = (STATE.role_queues || []).find(q => q.slot === slot);
+      const next = Array.from(new Set([...(rq ? rq.models : []), mid]));
+      sel.value = "";
+      try {
+        await saveRoleQueueModels(slot, next);
+        await loadState();
+      } catch (e) {
+        toast("添加模型失败: " + e.message);
+      }
+    }
+
+    async function removeRoleQueueModel(slot, mid) {
+      const rq = (STATE.role_queues || []).find(q => q.slot === slot);
+      if (!rq || (rq.models || []).length <= 1) return;
+      const next = rq.models.filter(x => x !== mid);
+      if (!next.length) return;
+      try {
+        await saveRoleQueueModels(slot, next);
+        await loadState();
+      } catch (e) {
+        toast("移除模型失败: " + e.message);
+      }
+    }
+
+    async function saveReviewerQueueModels(fam, models) {
+      await apiPost("/api/reviewer-priorities", { author_family: fam, models });
+      toast(`已更新 ${fam.toUpperCase()} 跨家族终验顺位：${models[0]} 为首选`);
+    }
+
+    async function resetReviewerQueue(fam) {
+      try {
+        await apiPost("/api/reviewer-priorities", { author_family: fam, reset_default: true });
+        toast(`${fam.toUpperCase()} 终验顺位已恢复跟随 routing.toml`);
+        await loadState();
+      } catch (e) {
+        toast("重置失败: " + e.message);
+      }
+    }
+
+    async function addReviewerQueueModel(fam) {
+      const sel = document.getElementById("add-rev-" + fam);
+      if (!sel || !sel.value) {
+        if (sel) sel.focus();
+        return;
+      }
+      const mid = sel.value;
+      const rq = (STATE.reviewer_queues || []).find(q => q.author_family === fam);
+      const next = Array.from(new Set([...(rq ? rq.models : []), mid]));
+      sel.value = "";
+      try {
+        await saveReviewerQueueModels(fam, next);
+        await loadState();
+      } catch (e) {
+        toast("添加终验模型失败: " + e.message);
+      }
+    }
+
+    async function removeReviewerQueueModel(fam, mid) {
+      const rq = (STATE.reviewer_queues || []).find(q => q.author_family === fam);
+      if (!rq || (rq.models || []).length <= 1) return;
+      const next = rq.models.filter(x => x !== mid);
+      if (!next.length) return;
+      try {
+        await saveReviewerQueueModels(fam, next);
+        await loadState();
+      } catch (e) {
+        toast("移除终验模型失败: " + e.message);
+      }
+    }
+
+    // ---- Tab 2 Section A: Provider Instances Reorderable List ----
+    function toggleExpandInstance(instId) {
+      if (EXPANDED_INSTANCES.has(instId)) EXPANDED_INSTANCES.delete(instId);
+      else EXPANDED_INSTANCES.add(instId);
+      renderInstances();
+    }
+
+    async function resetInstancePriorities() {
+      try {
+        await apiPost("/api/instance-priorities", { clear: true });
+        toast("全部供应商实例已恢复默认同权 (P100)");
+        await loadState();
+      } catch (e) {
+        toast("重置实例顺位失败: " + e.message);
+      }
+    }
+
     function renderInstances() {
       if (!STATE) return;
       const allInstances = STATE.instances || [];
@@ -695,56 +1467,106 @@
         ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('all')">全部立即恢复 (${activeSnoozes.length})</button>`
         : "";
 
-      const cards = instances.map(inst => {
+      const rows = instances.map((inst, idx) => {
         const sn = inst.quota_snooze_info;
         const isSn = Boolean(inst.quota_snoozed && sn);
         const tier = inst.subscription_tier || "standard";
         const prio = Number(inst.instance_priority ?? 100);
         const prioCustom = Boolean(inst.priority_customized);
-        const statusLine = isSn
-          ? `<div style="font-size:12px;color:var(--warn);"><strong>配额挂起中</strong> · 剩余 ${fmtRem(sn.remaining_minutes)}（至 <span class="mono">${esc(sn.reset_at)}</span>）</div>`
-          : `<div style="font-size:12px;color:var(--muted);">${inst.model_count} 个模型${inst.base_url ? ' · 自定义网关' : ''}</div>`;
-
-        const btns = isSn
-          ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('${esc(inst.instance_id)}')">立即恢复</button>
-             <button type="button" class="sm" onclick="openSnoozeModal('${esc(inst.instance_id)}', '5h')">改期</button>`
-          : `<button type="button" class="sm warn-btn" onclick="quickSnooze('${esc(inst.instance_id)}', '5h')">挂起 5h</button>
-             <button type="button" class="sm" onclick="openSnoozeModal('${esc(inst.instance_id)}', '24h')">定时挂起</button>`;
+        const disp = inst.display_name || inst.instance_id;
+        const isExp = EXPANDED_INSTANCES.has(inst.instance_id);
 
         const stateBadge = !inst.enabled
           ? '<span class="badge b-err">DISABLED</span>'
           : (isSn ? '<span class="badge b-warn">SNOOZED</span>' : '<span class="badge b-ok">ACTIVE</span>');
-        const prioBadge = `<span class="badge ${prioCustom ? 'b-info' : 'b-neutral'}" title="同模型多实例优先级（1..999，越小越优先，默认 100；不影响跨模型选型）">P${prio}${prioCustom ? '' : ' 默认'}</span>`;
+        const prioBadge = `<span class="badge ${prioCustom ? 'b-info' : 'b-neutral'}" title="同模型多实例优先级（1..999，越小越优先，默认 100）">P${prio}${prioCustom ? '' : ' 默认'}</span>`;
+        const provBadge = `<span class="badge b-neutral mono">${esc(inst.t3_provider || "")}</span>`;
+        const minWarn = tier === "minimal" ? `<span class="badge b-warn">常规杂活自动后置</span>` : "";
 
-        return `<div class="inst-box ${isSn ? 'snoozed' : ''}" ${!inst.enabled ? 'style="opacity:0.65;"' : ''}>
-          <div class="inst-top">
-            <span style="font-size:14px;"><strong>${esc(inst.display_name || inst.instance_id)}</strong></span>
-            <span>${prioBadge}${stateBadge}</span>
+        const subLine = isSn
+          ? `<div style="font-size:12px; color:var(--warn);"><strong>配额挂起中</strong> · 剩余 ${fmtRem(sn.remaining_minutes)}（至 <span class="mono">${esc(sn.reset_at)}</span>）</div>`
+          : `<div style="font-size:12px; color:var(--muted);"><span class="mono">${esc(inst.instance_id)}</span>${inst.base_url ? ' · 自定义网关' : ''}</div>`;
+
+        const snoozeBtns = isSn
+          ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope(${escJsAttr(inst.instance_id)})">立即恢复</button>
+             <button type="button" class="sm" onclick="openSnoozeModal(${escJsAttr(inst.instance_id)}, '5h')">改期</button>`
+          : `<button type="button" class="sm warn-btn" onclick="quickSnooze(${escJsAttr(inst.instance_id)}, '5h')">挂起 5h</button>
+             <button type="button" class="sm" onclick="openSnoozeModal(${escJsAttr(inst.instance_id)}, '24h')">定时挂起</button>`;
+
+        const upDis = idx === 0 ? "disabled" : "";
+        const dnDis = idx === instances.length - 1 ? "disabled" : "";
+
+        let drawerHtml = "";
+        if (isExp) {
+          const hosted = (STATE.models || []).filter(m => m.instance_id === inst.instance_id);
+          const mItems = hosted.map(m => {
+            const mSn = m.quota_snooze_info;
+            const mIsSn = Boolean(m.quota_snoozed && mSn);
+            const mBtn = mIsSn
+              ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope(${escJsAttr(mSn.scope)})">恢复</button>`
+              : `<button type="button" class="sm warn-btn" onclick="quickSnooze(${escJsAttr(m.key)}, '5h')">挂起 5h</button>`;
+            return `<div class="inst-model-item">
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <span class="mono" style="font-weight:600;">${esc(m.model_id)}</span>
+                ${capTierBadge(m.capability_tier)}
+                ${m.can_orchestrate ? '<span class="badge b-info">主控</span>' : ''}
+                ${m.can_delegate ? '<span class="badge b-ok">子模型</span>' : '<span class="badge b-neutral">禁子</span>'}
+                ${m.hidden_in_t3 ? '<span class="badge b-neutral">T3 隐藏</span>' : ''}
+                ${mIsSn ? `<span class="badge b-warn">挂起至 ${esc(mSn.reset_at)} (${fmtRem(mSn.remaining_minutes)})</span>` : ''}
+              </div>
+              <div style="display:flex; gap:5px; align-items:center;">
+                <button type="button" class="sm" onclick="openPromptModal(${escJsAttr(m.key)})">实例提示</button>
+                ${mBtn}
+              </div>
+            </div>`;
+          }).join("");
+          drawerHtml = `<div class="inst-models-drawer">${mItems || '<div style="color:var(--muted); font-size:12px;">该实例下暂无模型</div>'}</div>`;
+        }
+
+        return `<div class="dnd-item inst-row ${isSn ? 'snoozed' : ''} ${!inst.enabled ? 'disabled-inst' : ''}" data-id="${esc(inst.instance_id)}" data-label="${esc(disp)}">
+          <div class="inst-row-main">
+            <button type="button" class="drag-handle" aria-label="拖动调整 ${esc(disp)} 顺位">⋮⋮</button>
+            <div class="inst-rank-col">
+              <span class="rank-pill ${idx === 0 ? 'rank-1' : 'rank-other'}">#${idx + 1}</span>
+              ${prioBadge}
+            </div>
+            <div class="dnd-main">
+              <div class="dnd-row-top">
+                <strong style="font-size:14px;">${esc(disp)}</strong>
+                ${provBadge}
+                ${stateBadge}
+                <button type="button" class="sm" onclick="toggleExpandInstance(${escJsAttr(inst.instance_id)})" aria-expanded="${isExp ? 'true' : 'false'}">${inst.model_count} 个模型 ${isExp ? '▴' : '▾'}</button>
+                ${minWarn}
+              </div>
+              ${subLine}
+            </div>
+            <div class="inst-row-right">
+              <select aria-label="${esc(disp)} 订阅水位" onchange="changeSubscription(${escJsAttr(inst.instance_id)}, this.value)" style="font-size:12px; padding:4px 8px;">
+                <option value="premium" ${tier === 'premium' ? 'selected' : ''}>水位: premium (主力高额)</option>
+                <option value="standard" ${tier === 'standard' ? 'selected' : ''}>水位: standard (标准)</option>
+                <option value="minimal" ${tier === 'minimal' ? 'selected' : ''}>水位: minimal (惜售保额)</option>
+                <option value="metered" ${tier === 'metered' ? 'selected' : ''}>水位: metered (按量 API)</option>
+              </select>
+              <button type="button" class="sm icon-btn" data-move="-1" onclick="moveListItemBtn(this, -1)" aria-label="上移 ${esc(disp)}" ${upDis}>↑</button>
+              <button type="button" class="sm icon-btn" data-move="1" onclick="moveListItemBtn(this, 1)" aria-label="下移 ${esc(disp)}" ${dnDis}>↓</button>
+              <label style="display:inline-flex; align-items:center; gap:4px; font-size:12px; color:var(--muted);" title="同模型多实例优先级微调（1..999，越小越优先，留空恢复默认 100）">
+                <span>P</span>
+                <input type="number" min="1" max="999" step="1" aria-label="实例优先级" value="${prio}" onchange="changeInstancePriority(${escJsAttr(inst.instance_id)}, this.value)" style="width:62px; font-size:12px; padding:4px 6px;">
+              </label>
+              ${snoozeBtns}
+            </div>
           </div>
-          ${statusLine}
-          <div class="inst-actions">
-            <select aria-label="订阅水位" onchange="changeSubscription('${esc(inst.instance_id)}', this.value)" style="flex:1; min-width:130px; font-size:12px; padding:4px 8px;">
-              <option value="premium" ${tier === 'premium' ? 'selected' : ''}>水位: premium (主力高额)</option>
-              <option value="standard" ${tier === 'standard' ? 'selected' : ''}>水位: standard (标准)</option>
-              <option value="minimal" ${tier === 'minimal' ? 'selected' : ''}>水位: minimal (惜售保额)</option>
-              <option value="metered" ${tier === 'metered' ? 'selected' : ''}>水位: metered (按量 API)</option>
-            </select>
-            <label style="display:inline-flex; align-items:center; gap:4px; font-size:12px; color:var(--muted);" title="同模型多实例优先级（1..999，越小越优先，留空恢复默认 100）">
-              <span>优先级</span>
-              <input type="number" min="1" max="999" step="1" aria-label="实例优先级" value="${prio}" onchange="changeInstancePriority('${esc(inst.instance_id)}', this.value)" style="width:68px; font-size:12px; padding:4px 6px;">
-            </label>
-            ${prioCustom ? `<button type="button" class="sm" onclick="changeInstancePriority('${esc(inst.instance_id)}', 'clear')" title="恢复默认优先级 100">重置</button>` : ''}
-            ${btns}
-          </div>
+          ${drawerHtml}
         </div>`;
       });
 
       const emptyMsg = hiddenDisCount > 0
         ? `当前无已启用 T3 实例（已隐藏 ${hiddenDisCount} 个已禁用实例，可勾选右上角“显示已禁用实例”）`
         : "暂无已注册 T3 实例";
-      document.getElementById("inst-grid").innerHTML = cards.join("") || `<div style="color:var(--muted);font-size:13px;">${emptyMsg}</div>`;
+      document.getElementById("inst-list").innerHTML = rows.join("") || `<div style="color:var(--muted); font-size:13px; padding:8px;">${emptyMsg}</div>`;
     }
 
+    // ---- Tab 1 Section C: Full Model Matrix ----
     function toggleExpandModel(mid) {
       if (EXPANDED_MODELS.has(mid)) EXPANDED_MODELS.delete(mid);
       else EXPANDED_MODELS.add(mid);
@@ -753,17 +1575,17 @@
 
     function renderRoleControlsHtml(targetKey, stateObj, disabledFlag, mixedFlag) {
       const capTier = Number(stateObj.capability_tier || 2);
-      const mixedHint = mixedFlag ? " title=\"各实例设置不同，操作将统一写入该模型通配规则\"" : "";
+      const mixedHint = mixedFlag ? ' title="各实例设置不同，操作将统一写入该模型通配规则"' : "";
       return `<div class="role-cell"${mixedHint}>
         <label class="role-chk" title="勾选后，当你在 T3 顶层选中该模型时允许调用 dispatch_plan 调度同级或下级子模型">
-          <input type="checkbox" ${stateObj.can_orchestrate ? 'checked' : ''} ${disabledFlag ? 'disabled' : ''} onchange="toggleModelRole('${esc(targetKey)}', 'can_orchestrate', this.checked)">
+          <input type="checkbox" ${stateObj.can_orchestrate ? 'checked' : ''} ${disabledFlag ? 'disabled' : ''} onchange="toggleModelRole(${escJsAttr(targetKey)}, 'can_orchestrate', this.checked)">
           <span>允许做主控</span>
         </label>
         <label class="role-chk" title="勾选后，允许 dispatch_plan 与跨家族终验把该模型选为执行子代理">
-          <input type="checkbox" ${stateObj.can_delegate ? 'checked' : ''} ${disabledFlag ? 'disabled' : ''} onchange="toggleModelRole('${esc(targetKey)}', 'can_delegate', this.checked)">
+          <input type="checkbox" ${stateObj.can_delegate ? 'checked' : ''} ${disabledFlag ? 'disabled' : ''} onchange="toggleModelRole(${escJsAttr(targetKey)}, 'can_delegate', this.checked)">
           <span>允许做子模型</span>
         </label>
-        <select aria-label="能力水位" onchange="changeModelTier('${esc(targetKey)}', Number(this.value))" style="font-size:11.5px; padding:3px 6px;">
+        <select aria-label="能力水位" onchange="changeModelTier(${escJsAttr(targetKey)}, Number(this.value))" style="font-size:11.5px; padding:3px 6px;">
           <option value="3" ${capTier === 3 ? 'selected' : ''}>能力: T3 旗舰架构</option>
           <option value="2" ${capTier === 2 ? 'selected' : ''}>能力: T2 主力工程</option>
           <option value="1" ${capTier === 1 ? 'selected' : ''}>能力: T1 轻量快扫</option>
@@ -804,8 +1626,12 @@
       }
 
       const sortedGroups = Array.from(groupsMap.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-      const rows = [];
+      const subEl = document.getElementById("all-models-sub");
+      if (subEl) {
+        subEl.textContent = `当前筛选命中 ${sortedGroups.length} 个模型（${filtered.length} 个实例条目）· 支持单实例覆盖与个性化提示`;
+      }
 
+      const rows = [];
       for (const [mid, members] of sortedGroups) {
         members.sort((a, b) => (Number(a.instance_priority ?? 100) - Number(b.instance_priority ?? 100)) || (a.instance_display_name || a.instance_id).localeCompare(b.instance_display_name || b.instance_id));
         const rep = members.find(m => m.enabled) || members[0];
@@ -869,11 +1695,11 @@
         const isExpanded = !isSingle && EXPANDED_MODELS.has(mid);
         const expandBtn = isSingle
           ? ""
-          : `<button type="button" class="sm" onclick="toggleExpandModel('${esc(mid)}')">${isExpanded ? "收起实例" : `展开实例 (${members.length})`}</button>`;
+          : `<button type="button" class="sm" onclick="toggleExpandModel(${escJsAttr(mid)})">${isExpanded ? "收起实例" : `展开实例 (${members.length})`}</button>`;
         const singleSnoozeBtn = isSingle
           ? (allSnoozed && rep.quota_snooze_info
-              ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('${esc(rep.quota_snooze_info.scope)}')">恢复</button>`
-              : `<button type="button" class="sm warn-btn" onclick="quickSnooze('${esc(rep.key)}', '5h')" title="仅挂起此模型 5 小时，不影响同实例其他模型">挂起 5h</button>`)
+              ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope(${escJsAttr(rep.quota_snooze_info.scope)})">恢复</button>`
+              : `<button type="button" class="sm warn-btn" onclick="quickSnooze(${escJsAttr(rep.key)}, '5h')" title="仅挂起此模型 5 小时，不影响同实例其他模型">挂起 5h</button>`)
           : "";
 
         rows.push(`<tr class="${allSnoozed ? 'row-snoozed' : ''}">
@@ -888,7 +1714,7 @@
           <td style="max-width:290px;">${domHtml ? `<div style="margin-bottom:4px;">${domHtml}</div>` : ''}${rulesHtml}${revHtml}</td>
           <td>
             <div style="display:flex; gap:5px; flex-wrap:wrap;">
-              <button type="button" class="sm" onclick="openPromptModal('${esc(groupTarget)}')">定制提示</button>
+              <button type="button" class="sm" onclick="openPromptModal(${escJsAttr(groupTarget)})">定制提示</button>
               ${singleSnoozeBtn}
               ${expandBtn}
             </div>
@@ -905,8 +1731,8 @@
               ? `${mPrio}<span class="badge b-warn">挂起至 ${esc(sn.reset_at)} (${fmtRem(sn.remaining_minutes)})</span>`
               : `${mPrio}${tierBadgeHtml(m.subscription_tier)}`;
             const mSnBtn = isSn
-              ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope('${esc(sn.scope)}')">恢复</button>`
-              : `<button type="button" class="sm warn-btn" onclick="quickSnooze('${esc(m.key)}', '5h')">挂起 5h</button>`;
+              ? `<button type="button" class="sm ok-btn" onclick="unsnoozeScope(${escJsAttr(sn.scope)})">恢复</button>`
+              : `<button type="button" class="sm warn-btn" onclick="quickSnooze(${escJsAttr(m.key)}, '5h')">挂起 5h</button>`;
             const mStatus = (!m.enabled ? `<span class="badge b-err">实例已禁用</span>` : "") +
                             (m.hidden_in_t3 ? `<span class="badge b-neutral">T3 已隐藏</span>` : "");
             rows.push(`<tr class="sub-row ${isSn ? 'row-snoozed' : ''}">
@@ -920,7 +1746,7 @@
               <td style="color:var(--muted);font-size:11.5px;">可单独覆盖该实例的角色或挂起配额</td>
               <td>
                 <div style="display:flex; gap:5px; flex-wrap:wrap;">
-                  <button type="button" class="sm" onclick="openPromptModal('${esc(m.key)}')">实例提示</button>
+                  <button type="button" class="sm" onclick="openPromptModal(${escJsAttr(m.key)})">实例提示</button>
                   ${mSnBtn}
                 </div>
               </td>
@@ -938,6 +1764,484 @@
       document.getElementById("tbody-models").innerHTML = rows.join("") || `<tr><td colspan="6" style="color:var(--muted);">${emptyMsg}</td></tr>`;
     }
 
+    // ---- Modern Zero-Dependency Pointer-Capture Drag-and-Drop Engine ----
+    let ACTIVE_DRAG = null;
+    let DRAG_SEQ = 0;
+
+    function prefersReducedMotion() {
+      return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    }
+
+    function getListItems(list) {
+      return Array.from(list.children).filter(el => el.classList.contains("dnd-item"));
+    }
+
+    function moveNode(list, item, ref) {
+      if ("moveBefore" in Element.prototype) {
+        list.moveBefore(item, ref || null);
+      } else if (ref) {
+        ref.before(item);
+      } else {
+        list.append(item);
+      }
+    }
+
+    function clearDropMarker(list) {
+      if (!list) return;
+      delete list.dataset.drop;
+      list.style.removeProperty("--drop-x");
+      list.style.removeProperty("--drop-y");
+      list.style.removeProperty("--drop-w");
+      list.style.removeProperty("--drop-h");
+    }
+
+    function computeDropTarget(list, draggedItem, clientY) {
+      const listRect = list.getBoundingClientRect();
+      const clampedY = Math.max(listRect.top, Math.min(listRect.bottom, clientY));
+      const pointerInList = (clampedY - listRect.top) - list.clientTop + list.scrollTop;
+      const siblings = getListItems(list).filter(el => el !== draggedItem);
+      let ref = null;
+      for (const sib of siblings) {
+        const mid = sib.offsetTop + sib.offsetHeight / 2;
+        if (pointerInList < mid) {
+          ref = sib;
+          break;
+        }
+      }
+      return { ref, siblings };
+    }
+
+    function updateDropMarker(d) {
+      const { ref, siblings } = computeDropTarget(d.list, d.item, d.lastY);
+      d.dropRef = ref;
+      d.isNoOp = (ref === d.origNext);
+      if (d.isNoOp || !siblings.length) {
+        clearDropMarker(d.list);
+        return;
+      }
+      let y = 0;
+      let refBox = null;
+      if (!ref) {
+        const last = siblings[siblings.length - 1];
+        refBox = last.getBoundingClientRect();
+        y = refBox.bottom + 3;
+      } else if (ref === siblings[0]) {
+        refBox = ref.getBoundingClientRect();
+        y = refBox.top - 3;
+      } else {
+        const idx = siblings.indexOf(ref);
+        const prev = siblings[idx - 1];
+        const prevBox = prev.getBoundingClientRect();
+        refBox = ref.getBoundingClientRect();
+        y = (prevBox.bottom + refBox.top) / 2;
+      }
+      d.list.dataset.drop = "1";
+      d.list.style.setProperty("--drop-x", `${refBox.left}px`);
+      d.list.style.setProperty("--drop-y", `${y}px`);
+      d.list.style.setProperty("--drop-w", `${refBox.width}px`);
+      d.list.style.setProperty("--drop-h", "2px");
+    }
+
+    function runFlipAnimations(items, beforeRects, scrollDeltaY, liftedItem, seq) {
+      const reduced = prefersReducedMotion();
+      const promises = [];
+      for (const el of items) {
+        const oldR = beforeRects.get(el);
+        if (!oldR) continue;
+        el.getAnimations().forEach(a => a.finish());
+        const newR = el.getBoundingClientRect();
+        const dx = oldR.left - newR.left;
+        const dy = oldR.top - newR.top - scrollDeltaY;
+        if (reduced || (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5)) {
+          if (el === liftedItem && Number(el.dataset.dragSeq || 0) === seq) {
+            el.classList.remove("is-lifted");
+          }
+          continue;
+        }
+        const anim = el.animate(
+          [{ translate: `${dx}px ${dy}px` }, { translate: "0px 0px" }],
+          { duration: 190, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+        );
+        const p = anim.finished.catch(() => {}).finally(() => {
+          if (el === liftedItem && Number(el.dataset.dragSeq || 0) === seq) {
+            el.classList.remove("is-lifted");
+          }
+        });
+        promises.push(p);
+      }
+      if (liftedItem && !promises.length && Number(liftedItem.dataset.dragSeq || 0) === seq) {
+        liftedItem.classList.remove("is-lifted");
+      }
+      return Promise.all(promises);
+    }
+
+    const LIST_PERSIST_QUEUE = new Map();
+
+    function syncListRowControls(list) {
+      const kind = list.dataset.kind;
+      const items = getListItems(list);
+      const last = items.length - 1;
+      items.forEach((el, idx) => {
+        const up = el.querySelector('button[data-move="-1"]');
+        const dn = el.querySelector('button[data-move="1"]');
+        if (up) up.disabled = idx === 0;
+        if (dn) dn.disabled = idx === last;
+        const pill = el.querySelector(".rank-pill");
+        if (pill) {
+          if (kind === "instance") {
+            pill.className = `rank-pill ${idx === 0 ? "rank-1" : "rank-other"}`;
+            pill.textContent = `#${idx + 1}`;
+          } else if (idx === 0) {
+            pill.className = "rank-pill rank-1";
+            pill.textContent = "#1 首选";
+          } else if (idx === 1) {
+            pill.className = "rank-pill rank-2";
+            pill.textContent = "#2 备选";
+          } else {
+            pill.className = "rank-pill rank-other";
+            pill.textContent = `#${idx + 1}`;
+          }
+        }
+      });
+    }
+
+    function _hasPendingListPersists() {
+      for (const entry of LIST_PERSIST_QUEUE.values()) {
+        if (entry.running || entry.pending) return true;
+      }
+      return false;
+    }
+
+    async function persistListOrder(list, animPromise, focusRestore) {
+      const kind = list.dataset.kind;
+      const key = list.dataset.key || "";
+      const orderedIds = getListItems(list).map(el => el.dataset.id).filter(Boolean);
+      if (!orderedIds.length) return;
+      syncListRowControls(list);
+
+      const listKey = `${kind}:${key}`;
+      let entry = LIST_PERSIST_QUEUE.get(listKey);
+      if (!entry) {
+        entry = { running: false, seq: 0, pending: null };
+        LIST_PERSIST_QUEUE.set(listKey, entry);
+      }
+      const mySeq = ++entry.seq;
+      entry.pending = { orderedIds, animPromise, focusRestore, seq: mySeq };
+      if (entry.running) return;
+
+      entry.running = true;
+      let lastFocus = null;
+      let lastSeq = mySeq;
+      try {
+        while (entry.pending) {
+          const job = entry.pending;
+          entry.pending = null;
+          lastFocus = job.focusRestore;
+          lastSeq = job.seq;
+          let reqPromise;
+          if (kind === "role") {
+            reqPromise = saveRoleQueueModels(key, job.orderedIds);
+          } else if (kind === "reviewer") {
+            reqPromise = saveReviewerQueueModels(key, job.orderedIds);
+          } else if (kind === "instance") {
+            reqPromise = apiPost("/api/instance-priorities", { instance_ids: job.orderedIds }).then(() => {
+              toast(`已更新供应商实例顺位（#1 ${instDisplayName(job.orderedIds[0])}）`);
+            });
+          } else {
+            return;
+          }
+          await Promise.all([reqPromise, job.animPromise]);
+        }
+      } catch (e) {
+        toast("保存顺位失败: " + e.message);
+      } finally {
+        entry.running = false;
+      }
+
+      if (entry.pending || entry.seq !== lastSeq || ACTIVE_DRAG || _hasPendingListPersists()) return;
+      await loadState();
+      if (entry.seq !== lastSeq || ACTIVE_DRAG) return;
+      if (lastFocus) {
+        const sel = `[data-reorder-list][data-kind="${CSS.escape(kind)}"]${key ? `[data-key="${CSS.escape(key)}"]` : ""}`;
+        const newList = document.querySelector(sel);
+        if (newList) {
+          const newItem = Array.from(newList.children).find(el => el.dataset && el.dataset.id === lastFocus.id);
+          if (newItem) {
+            let targetBtn = null;
+            if (lastFocus.type === "handle") {
+              targetBtn = newItem.querySelector(".drag-handle");
+            } else {
+              const sameBtn = newItem.querySelector(`button[data-move="${lastFocus.delta}"]`);
+              const altBtn = newItem.querySelector(`button[data-move="${-lastFocus.delta}"]`);
+              targetBtn = (sameBtn && !sameBtn.disabled) ? sameBtn : altBtn;
+            }
+            if (targetBtn && !targetBtn.disabled) {
+              targetBtn.focus({ preventScroll: true });
+            }
+          }
+        }
+      }
+    }
+
+    function findScrollableAncestor(el) {
+      let cur = el;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        const st = getComputedStyle(cur);
+        if ((st.overflowY === "auto" || st.overflowY === "scroll") && cur.scrollHeight > cur.clientHeight + 2) {
+          return cur;
+        }
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+
+    function cleanupActiveDrag(d) {
+      if (!d) return;
+      if (d.rafId) cancelAnimationFrame(d.rafId);
+      document.removeEventListener("pointermove", onDragPointerMove);
+      document.removeEventListener("pointerup", onDragPointerUp);
+      document.removeEventListener("pointercancel", onDragPointerCancel);
+      document.removeEventListener("keydown", onDragKeyDown);
+      d.handle.removeEventListener("lostpointercapture", onDragLostCapture);
+      document.documentElement.classList.remove("is-dragging");
+      clearDropMarker(d.list);
+      try {
+        if (d.handle.hasPointerCapture(d.pointerId)) {
+          d.handle.releasePointerCapture(d.pointerId);
+        }
+      } catch (_) {}
+      if (ACTIVE_DRAG === d) ACTIVE_DRAG = null;
+    }
+
+    function cancelActiveDrag(d) {
+      if (!d) return;
+      const fromRect = d.item.getBoundingClientRect();
+      const label = d.item.dataset.label || d.item.dataset.id || "";
+      cleanupActiveDrag(d);
+      d.item.style.translate = "";
+      d.item.scrollIntoView({ block: "nearest", inline: "nearest" });
+      const beforeMap = new Map([[d.item, fromRect]]);
+      runFlipAnimations([d.item], beforeMap, 0, d.item, d.seq);
+      announceLive(`已取消调整 ${label} 顺位`);
+    }
+
+    function updateDraggedVisual(d) {
+      const dy = (d.lastY - d.startY) + (d.list.scrollTop - d.startScrollTop) + (window.scrollY - d.startWinY);
+      d.item.style.translate = `0px ${dy}px`;
+      updateDropMarker(d);
+    }
+
+    function startAutoScrollLoop(d) {
+      let prevTime = performance.now();
+      const step = (now) => {
+        if (ACTIVE_DRAG !== d) return;
+        const dt = Math.min(48, Math.max(4, now - prevTime)) / 1000;
+        prevTime = now;
+        const scroller = d.scrollBox;
+        let scrolled = false;
+        if (scroller) {
+          const rect = scroller.getBoundingClientRect();
+          const zone = Math.min(d.itemHeight, rect.height / 3);
+          let vel = 0;
+          if (d.lastY < rect.top + zone) {
+            const ratio = Math.min(2, (rect.top + zone - d.lastY) / Math.max(1, zone));
+            vel = -420 * ratio;
+          } else if (d.lastY > rect.bottom - zone) {
+            const ratio = Math.min(2, (d.lastY - (rect.bottom - zone)) / Math.max(1, zone));
+            vel = 420 * ratio;
+          }
+          if (vel !== 0) {
+            const before = scroller.scrollTop;
+            scroller.scrollTop += vel * dt;
+            if (scroller.scrollTop !== before) scrolled = true;
+          }
+        } else {
+          const vh = window.innerHeight;
+          const zone = Math.min(72, vh / 5);
+          let vel = 0;
+          if (d.lastY < zone) {
+            vel = -480 * Math.min(2, (zone - d.lastY) / Math.max(1, zone));
+          } else if (d.lastY > vh - zone) {
+            vel = 480 * Math.min(2, (d.lastY - (vh - zone)) / Math.max(1, zone));
+          }
+          if (vel !== 0) {
+            const before = window.scrollY;
+            window.scrollBy(0, vel * dt);
+            if (window.scrollY !== before) scrolled = true;
+          }
+        }
+        if (scrolled) updateDraggedVisual(d);
+        d.rafId = requestAnimationFrame(step);
+      };
+      d.rafId = requestAnimationFrame(step);
+    }
+
+    function onDragPointerMove(e) {
+      const d = ACTIVE_DRAG;
+      if (!d || e.pointerId !== d.pointerId) return;
+      d.lastY = e.clientY;
+      updateDraggedVisual(d);
+    }
+
+    function onDragPointerUp(e) {
+      const d = ACTIVE_DRAG;
+      if (!d || e.pointerId !== d.pointerId) return;
+      const list = d.list;
+      const item = d.item;
+      const ref = d.dropRef;
+      const isNoOp = d.isNoOp;
+      const seq = d.seq;
+      const label = item.dataset.label || item.dataset.id || "";
+
+      const allItems = getListItems(list);
+      const beforeRects = new Map();
+      for (const el of allItems) {
+        beforeRects.set(el, el.getBoundingClientRect());
+      }
+      const winYBefore = window.scrollY;
+      cleanupActiveDrag(d);
+      item.style.translate = "";
+
+      if (isNoOp) {
+        runFlipAnimations([item], beforeRects, 0, item, seq);
+        return;
+      }
+
+      moveNode(list, item, ref);
+      item.scrollIntoView({ block: "nearest", inline: "nearest" });
+      const scrollDeltaY = window.scrollY - winYBefore;
+      const newIndex = getListItems(list).indexOf(item);
+      const animP = runFlipAnimations(getListItems(list), beforeRects, scrollDeltaY, item, seq);
+      announceLive(`已将 ${label} 移至第 ${newIndex + 1} 位`);
+      persistListOrder(list, animP, { type: "handle", id: item.dataset.id });
+    }
+
+    function onDragPointerCancel(e) {
+      const d = ACTIVE_DRAG;
+      if (!d || e.pointerId !== d.pointerId) return;
+      cancelActiveDrag(d);
+    }
+
+    function onDragLostCapture(e) {
+      const d = ACTIVE_DRAG;
+      if (!d || e.pointerId !== d.pointerId) return;
+      cancelActiveDrag(d);
+    }
+
+    function onDragKeyDown(e) {
+      const d = ACTIVE_DRAG;
+      if (!d) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelActiveDrag(d);
+      }
+    }
+
+    function initReorderEngine() {
+      document.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || ACTIVE_DRAG) return;
+        const handle = e.target.closest(".drag-handle");
+        if (!handle) return;
+        const item = handle.closest(".dnd-item");
+        const list = handle.closest("[data-reorder-list]");
+        if (!item || !list) return;
+        const items = getListItems(list);
+        if (items.length < 2) return;
+
+        e.preventDefault();
+        item.getAnimations().forEach(a => a.finish());
+        const seq = ++DRAG_SEQ;
+        item.dataset.dragSeq = String(seq);
+
+        try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+
+        const d = {
+          pointerId: e.pointerId,
+          handle,
+          item,
+          list,
+          seq,
+          startY: e.clientY,
+          lastY: e.clientY,
+          startScrollTop: list.scrollTop,
+          startWinY: window.scrollY,
+          origNext: item.nextElementSibling,
+          dropRef: item.nextElementSibling,
+          isNoOp: true,
+          itemHeight: item.offsetHeight || 48,
+          scrollBox: findScrollableAncestor(list),
+          rafId: 0
+        };
+        ACTIVE_DRAG = d;
+        document.documentElement.classList.add("is-dragging");
+        item.classList.add("is-lifted");
+        document.addEventListener("pointermove", onDragPointerMove);
+        document.addEventListener("pointerup", onDragPointerUp);
+        document.addEventListener("pointercancel", onDragPointerCancel);
+        document.addEventListener("keydown", onDragKeyDown);
+        handle.addEventListener("lostpointercapture", onDragLostCapture);
+        startAutoScrollLoop(d);
+      });
+
+      // Alt + ArrowUp / ArrowDown on drag handle for power keyboard reordering
+      document.addEventListener("keydown", (e) => {
+        if (ACTIVE_DRAG) return;
+        if (e.key === "Escape") {
+          document.querySelectorAll(".modal-bg.open").forEach(m => m.classList.remove("open"));
+          return;
+        }
+        if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+        const handle = document.activeElement && document.activeElement.closest(".drag-handle");
+        if (!handle) return;
+        const item = handle.closest(".dnd-item");
+        const list = handle.closest("[data-reorder-list]");
+        if (!item || !list) return;
+        e.preventDefault();
+        reorderItemByDelta(list, item, e.key === "ArrowUp" ? -1 : 1, { type: "handle", id: item.dataset.id });
+      });
+
+      // Reveal full item on keyboard focus
+      document.addEventListener("focusin", (e) => {
+        const item = e.target && e.target.closest && e.target.closest(".dnd-item");
+        if (!item) return;
+        if (e.target.matches && e.target.matches(":focus-visible") && item.getAnimations().length === 0) {
+          item.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+      });
+    }
+
+    function reorderItemByDelta(list, item, delta, focusRestore) {
+      const items = getListItems(list);
+      const idx = items.indexOf(item);
+      const nextIdx = idx + delta;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= items.length) return;
+
+      const beforeRects = new Map();
+      for (const el of items) beforeRects.set(el, el.getBoundingClientRect());
+      const winYBefore = window.scrollY;
+      const ref = delta < 0 ? items[nextIdx] : (items[nextIdx + 1] || null);
+
+      moveNode(list, item, ref);
+      item.scrollIntoView({ block: "nearest", inline: "nearest" });
+      const scrollDeltaY = window.scrollY - winYBefore;
+
+      const seq = ++DRAG_SEQ;
+      item.dataset.dragSeq = String(seq);
+      const animP = runFlipAnimations(getListItems(list), beforeRects, scrollDeltaY, null, seq);
+      const label = item.dataset.label || item.dataset.id || "";
+      announceLive(`已将 ${label} 移至第 ${nextIdx + 1} 位`);
+      persistListOrder(list, animP, focusRestore);
+    }
+
+    function moveListItemBtn(btn, delta) {
+      const item = btn && btn.closest(".dnd-item");
+      const list = btn && btn.closest("[data-reorder-list]");
+      if (!item || !list) return;
+      reorderItemByDelta(list, item, delta, { type: "btn", id: item.dataset.id, delta });
+    }
+
+    // ---- Role Policy, Prompts, Channels, Subscriptions, Snooze & Tickets ----
     async function toggleModelRole(targetKey, field, checkedVal) {
       try {
         const payload = { target: targetKey };
@@ -994,14 +2298,14 @@
 
     function renderRules() {
       if (!STATE) return;
-      const rows = STATE.raw_prompts.map(p => `<tr>
+      const rows = (STATE.raw_prompts || []).map(p => `<tr>
         <td><div><strong>${esc(formatScopeDisplay(p.target))}</strong></div><div style="font-size:11.5px;color:var(--muted);">id: ${esc(p.id)}</div></td>
         <td><span class="badge ${p.status === 'active' ? 'b-ok' : (p.status === 'trial' ? 'b-warn' : 'b-neutral')}">${esc(p.status)}</span><div style="font-size:11.5px;color:var(--muted);margin-top:3px;">TTL: ${esc(p.ttl_days || '-')}d</div></td>
         <td class="mono" style="max-width:260px;">${esc(p.edit_prompt || '—')}</td>
         <td class="mono" style="max-width:220px;">${esc(p.review_prompt || '—')}</td>
         <td>
-          <button type="button" class="sm" onclick="editExistingRule('${esc(p.id)}')">编辑</button>
-          <button type="button" class="sm danger" onclick="deleteRule('${esc(p.id)}')">删除</button>
+          <button type="button" class="sm" onclick="editExistingRule(${escJsAttr(p.id)})">编辑</button>
+          <button type="button" class="sm danger" onclick="deleteRule(${escJsAttr(p.id)})">删除</button>
         </td>
       </tr>`);
       document.getElementById("tbody-rules").innerHTML = rows.join("") || `<tr><td colspan="5" style="color:var(--muted);">暂无个性化提示条目</td></tr>`;
@@ -1009,7 +2313,7 @@
 
     function renderChannels() {
       if (!STATE) return;
-      const rows = STATE.channels.map(c => {
+      const rows = (STATE.channels || []).map(c => {
         const stClass = c.effective_status === "healthy" ? "b-ok" : (c.effective_status === "throttled" ? "b-warn" : "b-err");
         const count429 = c.telemetry_7d["429_total"] || 0;
         const qEv = c.telemetry_7d["quota_events"] || 0;
@@ -1020,12 +2324,12 @@
           <td class="mono">${c.telemetry_7d.runs} 单 / 429×${count429}${qEv ? ` / 限额绕行×${qEv}` : ''}</td>
           <td style="font-size:12.5px;color:var(--muted);">${esc(c.notes)}</td>
           <td>
-            <button type="button" class="sm" onclick="openChannelModal('${esc(c.id)}')">调价/状态</button>
-            <button type="button" class="sm danger" onclick="tripCooldown('${esc(c.id)}')">熔断 72h</button>
+            <button type="button" class="sm" onclick="openChannelModal(${escJsAttr(c.id)})">调价/状态</button>
+            <button type="button" class="sm danger" onclick="tripCooldown(${escJsAttr(c.id)})">熔断 72h</button>
           </td>
         </tr>`;
       });
-      document.getElementById("tbody-channels").innerHTML = rows.join("");
+      document.getElementById("tbody-channels").innerHTML = rows.join("") || `<tr><td colspan="6" style="color:var(--muted);">暂无渠道配置</td></tr>`;
     }
 
     async function changeSubscription(instanceId, tier) {
@@ -1340,6 +2644,7 @@
       }
     }
 
+    initReorderEngine();
     loadState();
     loadTickets();
   </script>

@@ -520,6 +520,52 @@ def set_instance_priority(instance_id, priority=None, state_dir=None, now_dt=Non
     }
 
 
+def set_instance_priorities_order(instance_ids=None, clear=False, step=10, state_dir=None, now_dt=None):
+    """Batch-assigns ascending routing priorities (smaller = higher priority) to an ordered list
+    of instance IDs, or clears all explicit priorities when clear=True. Preserves untouched instances.
+    """
+    sdir = state_dir or get_state_dir()
+    now_dt = now_dt or utc_now()
+    if clear:
+        with state_lock(sdir):
+            qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
+            qs["priorities"] = {}
+            _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"], qs["priorities"])
+        return {"cleared": True, "priorities": {}}
+
+    if not isinstance(instance_ids, list) or not instance_ids:
+        raise ValueError("'instance_ids' must be a non-empty list of non-empty strings.")
+    deduped = []
+    seen = set()
+    for raw in instance_ids:
+        if not isinstance(raw, str):
+            raise ValueError("Every item in 'instance_ids' must be a non-empty string.")
+        iid = raw.strip()
+        if not iid:
+            raise ValueError("Every item in 'instance_ids' must be a non-empty string.")
+        if iid not in seen:
+            seen.add(iid)
+            deduped.append(iid)
+    if not deduped:
+        raise ValueError("'instance_ids' must be a non-empty list of non-empty strings.")
+    if len(deduped) > MAX_INSTANCE_PRIORITY:
+        raise ValueError(f"Too many instance IDs ({len(deduped)} > {MAX_INSTANCE_PRIORITY}).")
+    if isinstance(step, bool) or not isinstance(step, int) or step < 1:
+        raise ValueError("'step' must be a positive integer.")
+
+    effective_step = step if len(deduped) * step <= MAX_INSTANCE_PRIORITY else 1
+    updated = []
+    with state_lock(sdir):
+        qs = load_quota_state(state_dir=sdir, now_dt=now_dt)
+        for idx, iid in enumerate(deduped):
+            prio = (idx + 1) * effective_step
+            qs["priorities"][iid] = prio
+            updated.append({"instance_id": iid, "instance_priority": prio})
+        _save_quota_state_raw(_quota_state_path(sdir), qs["subscriptions"], qs["snoozes"], qs["priorities"])
+        prios_out = dict(qs["priorities"])
+    return {"priorities": prios_out, "updated": updated}
+
+
 def append_quota_unavailable_ledger(model_id, channel_id, effort, domain, task_id="", detail="quota_window_exhausted", state_dir=None, now_dt=None):
     """Logs UNAVAILABLE_QUOTA to outcomes.jsonl for quota-burn visibility while guaranteeing
     0% impact on model quality win_rate_pct or failure counts.
@@ -581,6 +627,23 @@ DEFAULT_ROLE_POLICY_GLOBAL = {
 }
 
 TIER_LABELS = {1: "T1", 2: "T2", 3: "T3"}
+VALID_ROLE_SLOTS = ("SCANNER", "MAPPER", "BUILDER", "DEEP_RCA", "VISUAL_DATA")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh")
+
+
+def _dedupe_nonempty_str_list(items):
+    out = []
+    seen = set()
+    if not isinstance(items, list):
+        return out
+    for raw in items:
+        if not isinstance(raw, str):
+            continue
+        s = raw.strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
 
 
 def _role_policy_path(state_dir=None):
@@ -655,6 +718,9 @@ def load_role_policy(state_dir=None):
     rpath = _role_policy_path(state_dir)
     glob_cfg = dict(DEFAULT_ROLE_POLICY_GLOBAL)
     models_cfg = {}
+    role_priorities = {}
+    role_efforts = {}
+    reviewer_priorities = {}
     if os.path.isfile(rpath):
         try:
             with open(rpath, "r", encoding="utf-8") as f:
@@ -682,12 +748,39 @@ def load_role_policy(state_dir=None):
                     for mk, mv in raw_m.items():
                         if isinstance(mv, dict):
                             models_cfg[str(mk)] = dict(mv)
+                raw_rp = loaded.get("role_priorities")
+                if isinstance(raw_rp, dict):
+                    for sk, sv in raw_rp.items():
+                        slot_u = str(sk or "").strip().upper()
+                        cleaned = _dedupe_nonempty_str_list(sv)
+                        if slot_u and cleaned:
+                            role_priorities[slot_u] = cleaned
+                raw_re = loaded.get("role_efforts")
+                if isinstance(raw_re, dict):
+                    for sk, sv in raw_re.items():
+                        slot_u = str(sk or "").strip().upper()
+                        eff_l = str(sv or "").strip().lower() if isinstance(sv, str) else ""
+                        if slot_u and eff_l in VALID_EFFORTS:
+                            role_efforts[slot_u] = eff_l
+                raw_revp = loaded.get("reviewer_priorities")
+                if isinstance(raw_revp, dict):
+                    for fk, fv in raw_revp.items():
+                        fam_l = str(fk or "").strip().lower()
+                        cleaned = _dedupe_nonempty_str_list(fv)
+                        if fam_l and fam_l not in ("reviewer_effort", "allow_same_family") and cleaned:
+                            reviewer_priorities[fam_l] = cleaned
         except Exception:
             pass
-    return {"global": glob_cfg, "models": models_cfg}
+    return {
+        "global": glob_cfg,
+        "models": models_cfg,
+        "role_priorities": role_priorities,
+        "role_efforts": role_efforts,
+        "reviewer_priorities": reviewer_priorities,
+    }
 
 
-def _save_role_policy_raw(rpath, glob_cfg, models_cfg):
+def _save_role_policy_raw(rpath, glob_cfg, models_cfg, role_priorities=None, role_efforts=None, reviewer_priorities=None):
     max_critics = glob_cfg.get("max_critics", 3)
     if not isinstance(max_critics, int) or isinstance(max_critics, bool) or not 1 <= max_critics <= 3:
         raise ValueError("max_critics must be an integer from 1 to 3")
@@ -713,6 +806,30 @@ def _save_role_policy_raw(rpath, glob_cfg, models_cfg):
             item["capability_tier"] = tval
         if item:
             clean_models[mk] = item
+
+    clean_rp = {}
+    for sk, sv in sorted((role_priorities or {}).items()):
+        slot_u = str(sk or "").strip().upper()
+        cleaned = _dedupe_nonempty_str_list(sv)
+        if slot_u and cleaned:
+            clean_rp[slot_u] = cleaned
+
+    clean_re = {}
+    for sk, sv in sorted((role_efforts or {}).items()):
+        slot_u = str(sk or "").strip().upper()
+        eff_l = str(sv or "").strip().lower() if isinstance(sv, str) else ""
+        if slot_u and eff_l:
+            if eff_l not in VALID_EFFORTS:
+                raise ValueError(f"Invalid role effort '{sv}' for slot '{slot_u}' (valid: {', '.join(VALID_EFFORTS)})")
+            clean_re[slot_u] = eff_l
+
+    clean_revp = {}
+    for fk, fv in sorted((reviewer_priorities or {}).items()):
+        fam_l = str(fk or "").strip().lower()
+        cleaned = _dedupe_nonempty_str_list(fv)
+        if fam_l and fam_l not in ("reviewer_effort", "allow_same_family") and cleaned:
+            clean_revp[fam_l] = cleaned
+
     doc = {
         "updated_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
         "global": {
@@ -733,6 +850,12 @@ def _save_role_policy_raw(rpath, glob_cfg, models_cfg):
         },
         "models": clean_models,
     }
+    if clean_rp:
+        doc["role_priorities"] = clean_rp
+    if clean_re:
+        doc["role_efforts"] = clean_re
+    if clean_revp:
+        doc["reviewer_priorities"] = clean_revp
     atomic_write_text(rpath, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
     return doc
 
@@ -997,7 +1120,14 @@ def set_model_role_policy(
                 cur["capability_tier"] = t_int
             rp["models"][tgt] = cur
 
-        doc = _save_role_policy_raw(_role_policy_path(sdir), rp["global"], rp["models"])
+        doc = _save_role_policy_raw(
+            _role_policy_path(sdir),
+            rp["global"],
+            rp["models"],
+            role_priorities=rp["role_priorities"],
+            role_efforts=rp["role_efforts"],
+            reviewer_priorities=rp["reviewer_priorities"],
+        )
         sync_res = (
             sync_provider_skill_symlinks(state_dir=sdir, runtime_dir=runtime_dir, t3_settings_path=t3_settings_path)
             if rp["global"].get("auto_sync_provider_symlinks", True)
@@ -1026,13 +1156,186 @@ def set_global_role_policy(updates, state_dir=None, runtime_dir=None, t3_setting
                     if not isinstance(updates[k], bool):
                         raise ValueError(f"{k} must be a boolean")
                     rp["global"][k] = updates[k]
-        doc = _save_role_policy_raw(_role_policy_path(sdir), rp["global"], rp["models"])
+        doc = _save_role_policy_raw(
+            _role_policy_path(sdir),
+            rp["global"],
+            rp["models"],
+            role_priorities=rp["role_priorities"],
+            role_efforts=rp["role_efforts"],
+            reviewer_priorities=rp["reviewer_priorities"],
+        )
         sync_res = (
             sync_provider_skill_symlinks(state_dir=sdir, runtime_dir=runtime_dir, t3_settings_path=t3_settings_path)
             if rp["global"].get("auto_sync_provider_symlinks", True)
             else {"synced": False}
         )
     return {"global": doc["global"], "symlink_sync": sync_res}
+
+
+def set_role_priority(slot, models=None, default_effort=None, reset_default=False, state_dir=None, runtime_dir=None):
+    """Sets strict ordered model priority queue and/or default_effort override for a role slot,
+    or resets slot (or 'ALL') back to routing.toml defaults.
+    """
+    sdir = state_dir or get_state_dir()
+    slot_u = str(slot or "").strip().upper()
+    if not slot_u:
+        raise ValueError("'slot' is required (e.g. 'BUILDER', 'SCANNER', 'MAPPER', 'DEEP_RCA', 'VISUAL_DATA').")
+
+    cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
+    configured_slots = {
+        str(r.get("slot", "")).strip().upper()
+        for r in cfgs["routing_doc"].get("roles", [])
+        if str(r.get("slot", "")).strip()
+    }
+    valid_slots = set(VALID_ROLE_SLOTS) | configured_slots
+
+    if reset_default:
+        if slot_u != "ALL" and slot_u not in valid_slots:
+            raise ValueError(f"Invalid role slot '{slot}' (valid: {', '.join(sorted(valid_slots))}, or 'ALL' when reset_default=True).")
+        with state_lock(sdir):
+            rp = load_role_policy(sdir)
+            if slot_u == "ALL":
+                rp["role_priorities"] = {}
+                rp["role_efforts"] = {}
+            else:
+                rp["role_priorities"].pop(slot_u, None)
+                rp["role_efforts"].pop(slot_u, None)
+            _save_role_policy_raw(
+                _role_policy_path(sdir),
+                rp["global"],
+                rp["models"],
+                role_priorities=rp["role_priorities"],
+                role_efforts=rp["role_efforts"],
+                reviewer_priorities=rp["reviewer_priorities"],
+            )
+        return {
+            "slot": slot_u,
+            "models": None,
+            "default_effort": None,
+            "customized": False,
+        }
+
+    if slot_u == "ALL" or slot_u not in valid_slots:
+        raise ValueError(f"Invalid role slot '{slot}' (valid: {', '.join(sorted(valid_slots))}).")
+    if models is None and default_effort is None:
+        raise ValueError("Either 'models' or 'default_effort' (or reset_default=True) is required.")
+
+    cleaned_models = None
+    if models is not None:
+        if not isinstance(models, list) or not models:
+            raise ValueError("'models' must be a non-empty list of non-empty model ID strings.")
+        cleaned_models = []
+        seen = set()
+        for raw in models:
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError("Every item in 'models' must be a non-empty string.")
+            mid = raw.strip()
+            if mid not in seen:
+                seen.add(mid)
+                cleaned_models.append(mid)
+
+    has_effort = default_effort is not None
+    clear_effort = False
+    eff_val = None
+    if has_effort:
+        if not isinstance(default_effort, str):
+            raise ValueError(f"Invalid default_effort '{default_effort}' (valid: {', '.join(VALID_EFFORTS)}, or 'default'/'reset'/'clear').")
+        eff_l = default_effort.strip().lower()
+        if eff_l in ("", "default", "reset", "clear"):
+            clear_effort = True
+        elif eff_l in VALID_EFFORTS:
+            eff_val = eff_l
+        else:
+            raise ValueError(f"Invalid default_effort '{default_effort}' (valid: {', '.join(VALID_EFFORTS)}, or 'default'/'reset'/'clear').")
+
+    with state_lock(sdir):
+        rp = load_role_policy(sdir)
+        if cleaned_models is not None:
+            rp["role_priorities"][slot_u] = cleaned_models
+        if has_effort:
+            if clear_effort:
+                rp["role_efforts"].pop(slot_u, None)
+            else:
+                rp["role_efforts"][slot_u] = eff_val
+        _save_role_policy_raw(
+            _role_policy_path(sdir),
+            rp["global"],
+            rp["models"],
+            role_priorities=rp["role_priorities"],
+            role_efforts=rp["role_efforts"],
+            reviewer_priorities=rp["reviewer_priorities"],
+        )
+        out_models = rp["role_priorities"].get(slot_u)
+        out_eff = rp["role_efforts"].get(slot_u)
+        customized = (slot_u in rp["role_priorities"]) or (slot_u in rp["role_efforts"])
+    return {
+        "slot": slot_u,
+        "models": list(out_models) if out_models is not None else None,
+        "default_effort": out_eff,
+        "customized": customized,
+    }
+
+
+def set_reviewer_priority(author_family, models=None, reset_default=False, state_dir=None):
+    """Sets strict ordered cross-family reviewer priority queue for an author family,
+    or resets author_family (or 'all') back to routing.toml [reviewers] defaults.
+    """
+    sdir = state_dir or get_state_dir()
+    fam = str(author_family or "").strip().lower()
+    if not fam or fam in ("reviewer_effort", "allow_same_family") or fam.startswith("deep_arch_reviewer_for_"):
+        raise ValueError(f"Invalid author_family '{author_family}'.")
+
+    if reset_default:
+        with state_lock(sdir):
+            rp = load_role_policy(sdir)
+            if fam == "all":
+                rp["reviewer_priorities"] = {}
+            else:
+                rp["reviewer_priorities"].pop(fam, None)
+            _save_role_policy_raw(
+                _role_policy_path(sdir),
+                rp["global"],
+                rp["models"],
+                role_priorities=rp["role_priorities"],
+                role_efforts=rp["role_efforts"],
+                reviewer_priorities=rp["reviewer_priorities"],
+            )
+        return {
+            "author_family": fam,
+            "models": None,
+            "customized": False,
+        }
+
+    if fam == "all":
+        raise ValueError("'all' is only allowed when reset_default=True.")
+    if not isinstance(models, list) or not models:
+        raise ValueError("'models' must be a non-empty list of non-empty model ID strings.")
+    cleaned_models = []
+    seen = set()
+    for raw in models:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("Every item in 'models' must be a non-empty string.")
+        mid = raw.strip()
+        if mid not in seen:
+            seen.add(mid)
+            cleaned_models.append(mid)
+
+    with state_lock(sdir):
+        rp = load_role_policy(sdir)
+        rp["reviewer_priorities"][fam] = cleaned_models
+        _save_role_policy_raw(
+            _role_policy_path(sdir),
+            rp["global"],
+            rp["models"],
+            role_priorities=rp["role_priorities"],
+            role_efforts=rp["role_efforts"],
+            reviewer_priorities=rp["reviewer_priorities"],
+        )
+    return {
+        "author_family": fam,
+        "models": list(cleaned_models),
+        "customized": True,
+    }
 
 
 DRIVER_TO_PROVIDER = {
@@ -2085,6 +2388,90 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
             }
         seen_instances[iid]["model_count"] += 1
 
+    sorted_instances = sorted(
+        seen_instances.values(),
+        key=lambda i: (int(i.get("instance_priority", DEFAULT_INSTANCE_PRIORITY)), str(i.get("instance_id", ""))),
+    )
+
+    routing_roles = cfgs["routing_doc"].get("roles", [])
+    roles_by_slot = {}
+    slot_order = []
+    for r in routing_roles:
+        sl = str(r.get("slot", "")).strip().upper()
+        if sl and sl not in roles_by_slot:
+            roles_by_slot[sl] = r
+            slot_order.append(sl)
+    for sl in VALID_ROLE_SLOTS:
+        if sl not in slot_order:
+            slot_order.append(sl)
+    rp_role_prios = role_pol.get("role_priorities") or {}
+    rp_role_effs = role_pol.get("role_efforts") or {}
+    rp_rev_prios = role_pol.get("reviewer_priorities") or {}
+
+    role_queues = []
+    for sl in slot_order:
+        rcfg = roles_by_slot.get(sl) or {}
+        default_models = []
+        for rk in ("primary", "fallback"):
+            mv = str(rcfg.get(rk) or "").strip()
+            if mv and mv not in default_models:
+                default_models.append(mv)
+        custom_models = rp_role_prios.get(sl)
+        models_q = list(custom_models) if custom_models else list(default_models)
+        routing_def_eff = str(rcfg.get("default_effort") or "medium").strip().lower()
+        eff_override = rp_role_effs.get(sl)
+        eff_default = eff_override or routing_def_eff
+        prio_custom = sl in rp_role_prios
+        role_queues.append({
+            "slot": sl,
+            "purpose": str(rcfg.get("purpose") or ""),
+            "worktree": bool(rcfg.get("worktree", False)),
+            "models": models_q,
+            "default_models": default_models,
+            "customized": bool(prio_custom or (sl in rp_role_effs)),
+            "priority_customized": prio_custom,
+            "default_effort": eff_default,
+            "routing_default_effort": routing_def_eff,
+        })
+
+    rev_map = cfgs["routing_doc"].get("reviewers", {}) or {}
+    rev_fams = ["openai", "gemini", "anthropic"]
+    for raw_k in rev_map.keys():
+        kl = str(raw_k or "").strip().lower()
+        if not kl or kl in ("reviewer_effort", "allow_same_family"):
+            continue
+        if kl.startswith("deep_arch_reviewer_for_"):
+            suffix = kl[len("deep_arch_reviewer_for_"):].strip()
+            if suffix and suffix not in rev_fams:
+                rev_fams.append(suffix)
+            continue
+        if kl not in rev_fams:
+            rev_fams.append(kl)
+    for raw_k in rp_rev_prios.keys():
+        kl = str(raw_k or "").strip().lower()
+        if kl and kl not in ("reviewer_effort", "allow_same_family") and kl not in rev_fams:
+            rev_fams.append(kl)
+
+    def _extend_rev_models(dest, val):
+        items = val if isinstance(val, list) else ([val] if isinstance(val, str) else [])
+        for it in items:
+            s = str(it or "").strip()
+            if s and s not in dest:
+                dest.append(s)
+
+    reviewer_queues = []
+    for fam in rev_fams:
+        def_rev = []
+        _extend_rev_models(def_rev, rev_map.get(fam))
+        _extend_rev_models(def_rev, rev_map.get(f"deep_arch_reviewer_for_{fam}"))
+        custom_rev = rp_rev_prios.get(fam)
+        reviewer_queues.append({
+            "author_family": fam,
+            "models": list(custom_rev) if custom_rev else list(def_rev),
+            "default_models": def_rev,
+            "customized": fam in rp_rev_prios,
+        })
+
     return {
         "t3_settings": {
             "exists": t3_info["exists"],
@@ -2097,12 +2484,14 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
         "role_policy_global": role_pol["global"],
         "orchestrator_candidates": [m["key"] for m in models_out if m["enabled"] and m["can_orchestrate"]],
         "worker_candidates": [m["key"] for m in models_out if m["enabled"] and m["can_delegate"]],
-        "instances": [seen_instances[k] for k in sorted(seen_instances.keys())],
+        "instances": sorted_instances,
         "active_snoozes": list(q_state["snoozes"].values()),
         "models": models_out,
         "channels": _evaluate_channels(cfgs["channels_doc"].get("channels", []), telemetry["channels"], now_dt),
-        "roles": cfgs["routing_doc"].get("roles", []),
-        "reviewers": cfgs["routing_doc"].get("reviewers", {}),
+        "roles": routing_roles,
+        "role_queues": role_queues,
+        "reviewers": rev_map,
+        "reviewer_queues": reviewer_queues,
         "raw_prompts": prompts_list,
         "quirks": quirks_list,
         "telemetry_total_runs_7d": telemetry["total_runs"],
@@ -3166,6 +3555,25 @@ def _plan_and_lock_task_impl(
     role_cfg = next((r for r in reg["roles"] if str(r.get("slot", "")).upper() == slot), None)
     if role_cfg is None and reg["roles"]:
         role_cfg = reg["roles"][0]
+    role_queue_obj = next(
+        (rq for rq in reg.get("role_queues", []) if str(rq.get("slot", "")).upper() == slot),
+        None,
+    )
+    slot_priority_strict = bool(role_queue_obj and role_queue_obj.get("priority_customized"))
+    if role_queue_obj and role_queue_obj.get("models"):
+        slot_queue = list(role_queue_obj["models"])
+    else:
+        slot_queue = []
+        if role_cfg:
+            for rk in ("primary", "fallback"):
+                mv = str(role_cfg.get(rk) or "").strip()
+                if mv and mv not in slot_queue:
+                    slot_queue.append(mv)
+    slot_effort = (
+        (role_queue_obj.get("default_effort") if role_queue_obj else None)
+        or (role_cfg.get("default_effort") if role_cfg else None)
+        or "medium"
+    )
 
     top_orchestrators = [
         m["key"]
@@ -3389,12 +3797,26 @@ def _plan_and_lock_task_impl(
         for m in candidates:
             groups[m["model_id"]].append(m)
 
+        dom_l_check = str(domain or "").lower()
+        slot_rank_map = {mid: idx for idx, mid in enumerate(slot_queue)}
+
+        def _is_domain_avoided(m):
+            if not dom_l_check:
+                return False
+            avoid_list = (m.get("personalization") or {}).get("avoid_domains") or []
+            return any(dom_l_check in d.lower() or d.lower() in dom_l_check for d in avoid_list if d)
+
+        def _slot_rank(m):
+            return slot_rank_map.get(m["model_id"], len(slot_queue) + 1000)
+
         def _layer1_instance_key(m):
             return (
                 -_pref_match(m),
                 0 if _channel_health_rank(m) > 0 else 1,
                 avoid_counts.get(m["key"], 0),
                 1 if _is_conserved_minimal(m) else 0,
+                (1 if _is_domain_avoided(m) else 0) if slot_priority_strict else 0,
+                _slot_rank(m) if slot_priority_strict else 0,
                 -_score_model_pure(m),
                 (m.get("quota_snooze_info") or {}).get("reset_at", "9999") if all_snoozed_warning else "",
                 m["model_id"],
@@ -3477,7 +3899,7 @@ def _plan_and_lock_task_impl(
         if effort != ud["effort"]:
             user_override["warnings"].append(f"effort '{ud['effort']}' is not offered by '{chosen['key']}'; using '{effort}'.")
     else:
-        want_eff = prof["default_effort_override"] or (role_cfg.get("default_effort") if role_cfg else "medium") or "medium"
+        want_eff = prof["default_effort_override"] or slot_effort or "medium"
         banned_effs = set(prof["banned_efforts"])
         legal_effs = [e for e in allowed_effs if e not in banned_effs] or allowed_effs or ["medium"]
         effort = nearest_legal_effort(want_eff, legal_effs)
@@ -4251,22 +4673,15 @@ def verify_locked_task(
             for k, v in rev_map.items()
             if k not in ("reviewer_effort", "allow_same_family") and str(v).strip()
         }
+        rev_queue_obj = next(
+            (rq for rq in reg.get("reviewer_queues", []) if str(rq.get("author_family", "")).lower() == str(author_fam).lower()),
+            None,
+        )
+        rev_priority_strict = bool(rev_queue_obj and rev_queue_obj.get("customized"))
+        rev_queue = list(rev_queue_obj["models"]) if (rev_queue_obj and rev_queue_obj.get("models")) else []
+        rev_rank_map = {mid: idx for idx, mid in enumerate(rev_queue)}
 
-        def _critic_rank(m):
-            t7 = m.get("telemetry_7d") or {}
-            wr = t7.get("win_rate_pct")
-            return (
-                1 if m["model_id"] == pref_rev_id else 0,
-                1 if m["model_id"] in configured_rev_ids else 0,
-                0 if m.get("hidden_in_t3") else 1,
-                int(m.get("capability_tier") or 2),
-                float(wr) if wr is not None else 80.0,
-                int(m.get("max_input_k") or 0),
-                -int(m.get("instance_priority", DEFAULT_INSTANCE_PRIORITY)),
-                SUBSCRIPTION_TIER_PRIORITY.get(m.get("subscription_tier", "standard"), 2),
-            )
-
-        # Prefer non-snoozed cross-family reviewers first, ranked by routing preference & tier!
+        # Prefer non-snoozed cross-family reviewers first, using two-layer model-then-instance_priority selection.
         cross_cands = [
             m for m in reg["models"]
             if m["enabled"] and m["can_delegate"] and not m["disqualified_from_review"]
@@ -4277,7 +4692,40 @@ def verify_locked_task(
                 m for m in reg["models"]
                 if m["enabled"] and m["can_delegate"] and not m["disqualified_from_review"] and m["family"] != author_fam
             ]
-        cross_cands.sort(key=_critic_rank, reverse=True)
+
+        by_model = defaultdict(list)
+        for m in cross_cands:
+            by_model[m["model_id"]].append(m)
+
+        def _rev_instance_key(m):
+            return (
+                1 if m.get("quota_snoozed") else 0,
+                int(m.get("instance_priority", DEFAULT_INSTANCE_PRIORITY)),
+                -SUBSCRIPTION_TIER_PRIORITY.get(m.get("subscription_tier", "standard"), 2),
+                m["key"],
+            )
+
+        model_reps = [min(grp, key=_rev_instance_key) for grp in by_model.values()]
+
+        def _critic_rep_rank(m):
+            t7 = m.get("telemetry_7d") or {}
+            wr = t7.get("win_rate_pct")
+            first_key = (
+                rev_rank_map.get(m["model_id"], len(rev_queue) + 1000)
+                if rev_priority_strict
+                else (0 if m["model_id"] == pref_rev_id else 1)
+            )
+            return (
+                first_key,
+                0 if m["model_id"] in configured_rev_ids else 1,
+                1 if m.get("hidden_in_t3") else 0,
+                -int(m.get("capability_tier") or 2),
+                -(float(wr) if wr is not None else 80.0),
+                -int(m.get("max_input_k") or 0),
+                m["model_id"],
+            )
+
+        model_reps.sort(key=_critic_rep_rank)
 
         risk_raw = next((x.split("risk=", 1)[1].split()[0] for x in stdout_txt.splitlines() if "risk=" in x), "")
         risks = {x.strip() for x in risk_raw.split(",") if x.strip() and x.strip().lower() != "none"}
@@ -4285,10 +4733,10 @@ def verify_locked_task(
         max_critics = int((reg.get("role_policy_global") or {}).get("max_critics", 3))
         target_count = min(max_critics, 3) if (high_risk and max_critics >= 2) else 1
 
-        # Priority 1: 1 best eligible model per distinct non-author family (pref_rev_id's family ranked first).
+        # Priority 1: 1 best eligible model per distinct non-author family (pref_rev_id/rev_queue ranked first).
         selected = []
         seen_fams = set()
-        for m in cross_cands:
+        for m in model_reps:
             if m["family"] not in seen_fams:
                 seen_fams.add(m["family"])
                 selected.append(m)
@@ -4297,7 +4745,7 @@ def verify_locked_task(
         # Priority 2: If only 1 non-author family exists, pick up to 2 distinct model_ids in that family.
         if high_risk and len(selected) < target_count and len(seen_fams) == 1:
             seen_mids = {m["model_id"] for m in selected}
-            for m in cross_cands:
+            for m in model_reps:
                 if m["model_id"] not in seen_mids:
                     seen_mids.add(m["model_id"])
                     selected.append(m)
@@ -4683,6 +5131,27 @@ def _validate_staged_json_file(rel, path):
             if "capability_tier" in mv and mv["capability_tier"] is not None:
                 if int(mv["capability_tier"]) not in (1, 2, 3):
                     raise ValueError(f"models['{mk}'].capability_tier must be 1, 2, or 3")
+        if "role_priorities" in doc and doc["role_priorities"] is not None:
+            rps = doc["role_priorities"]
+            if not isinstance(rps, dict):
+                raise ValueError("'role_priorities' must be an object")
+            for sk, sv in rps.items():
+                if not isinstance(sv, list) or not sv or not all(isinstance(x, str) and x.strip() for x in sv):
+                    raise ValueError(f"role_priorities['{sk}'] must be a non-empty list of non-empty strings")
+        if "role_efforts" in doc and doc["role_efforts"] is not None:
+            res_map = doc["role_efforts"]
+            if not isinstance(res_map, dict):
+                raise ValueError("'role_efforts' must be an object")
+            for sk, sv in res_map.items():
+                if not isinstance(sv, str) or sv.strip().lower() not in VALID_EFFORTS:
+                    raise ValueError(f"role_efforts['{sk}'] must be one of {', '.join(VALID_EFFORTS)}")
+        if "reviewer_priorities" in doc and doc["reviewer_priorities"] is not None:
+            revps = doc["reviewer_priorities"]
+            if not isinstance(revps, dict):
+                raise ValueError("'reviewer_priorities' must be an object")
+            for fk, fv in revps.items():
+                if not isinstance(fv, list) or not fv or not all(isinstance(x, str) and x.strip() for x in fv):
+                    raise ValueError(f"reviewer_priorities['{fk}'] must be a non-empty list of non-empty strings")
     elif rel == "quota-state.json":
         subs = doc.get("subscriptions") or {}
         if not isinstance(subs, dict):
@@ -4833,6 +5302,7 @@ def build_audit_snapshot(state_dir=None, runtime_dir=None, t3_settings_path=None
     last_dt = parse_iso_utc(last) if last else None
     cap_age = capabilities_snapshot_age_hours(sdir, now_dt)
     tel = summarize_telemetry(state_dir=sdir, now_dt=now_dt)
+    role_pol = load_role_policy(state_dir=sdir)
     return {
         "generated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "state_dir": sdir,
@@ -4842,7 +5312,10 @@ def build_audit_snapshot(state_dir=None, runtime_dir=None, t3_settings_path=None
         "telemetry_7d": {"runs": tel["total_runs"], "quota_events": tel["total_quota_events"]},
         "models": models,
         "roles": roles,
+        "role_priorities": dict(role_pol.get("role_priorities") or {}),
+        "role_efforts": dict(role_pol.get("role_efforts") or {}),
         "reviewers": cfgs["routing_doc"].get("reviewers", {}),
+        "reviewer_priorities": dict(role_pol.get("reviewer_priorities") or {}),
         "user_overrides": [{"key": k, **v} for k, v in sorted(overrides.items())],
         "budget_overflows": [m["key"] for m in models if not m["budget_ok"]],
         "expiring_7d": expiring,
@@ -4869,8 +5342,21 @@ def format_audit_snapshot(snap):
     for r in snap["roles"]:
         ov = f"  [USER-OVERRIDE: {r['user_override']}]" if r["user_override"] is not None else ""
         out.append(f"- {r['slot']}: {r['primary']} -> {r['fallback'] or '-'} @{r['effort'] or '-'}{ov}")
+    rp_ov = snap.get("role_priorities") or {}
+    re_ov = snap.get("role_efforts") or {}
+    if rp_ov or re_ov:
+        out.append("\n## role_priorities (role-policy.json overrides)")
+        for sl in sorted(set(rp_ov) | set(re_ov)):
+            q_str = " -> ".join(rp_ov[sl]) if sl in rp_ov else "(routing default)"
+            e_str = f" @{re_ov[sl]}" if sl in re_ov else ""
+            out.append(f"- {sl}: {q_str}{e_str}")
     out.append("\n## reviewers")
     out.append("- " + ", ".join(f"{k}={v}" for k, v in sorted(snap["reviewers"].items())) if snap["reviewers"] else "- (none)")
+    rev_ov = snap.get("reviewer_priorities") or {}
+    if rev_ov:
+        out.append("\n## reviewer_priorities (role-policy.json overrides)")
+        for fam in sorted(rev_ov):
+            out.append(f"- {fam}: {' -> '.join(rev_ov[fam])}")
     out.append(f"\n## user overrides ({len(snap['user_overrides'])}) — never change without explicit user approval")
     out.extend(f"- {o['key']} (routing.toml:{o['line']}): {o['reason'] or '(no reason)'}" for o in snap["user_overrides"])
     out.append(f"\n## expiring within {EXPIRY_HORIZON_DAYS}d ({len(snap['expiring_7d'])})")
@@ -4915,6 +5401,12 @@ def stage_proposal(topic="routing", reuse=False, with_json=False, state_dir=None
                 "global": rp["global"],
                 "models": rp["models"],
             }
+            if rp.get("role_priorities"):
+                doc_rp["role_priorities"] = rp["role_priorities"]
+            if rp.get("role_efforts"):
+                doc_rp["role_efforts"] = rp["role_efforts"]
+            if rp.get("reviewer_priorities"):
+                doc_rp["reviewer_priorities"] = rp["reviewer_priorities"]
             atomic_write_text(rp_dst, json.dumps(doc_rp, indent=2, ensure_ascii=False) + "\n")
         qs_dst = os.path.join(dest, "quota-state.json")
         if not os.path.isfile(qs_dst):
@@ -5014,7 +5506,13 @@ def apply_proposal(
                 rp_def = load_role_policy(sdir)
                 try:
                     st_doc = json.loads(new_txt)
-                    if st_doc.get("global") == rp_def["global"] and (st_doc.get("models") or {}) == rp_def["models"]:
+                    if (
+                        st_doc.get("global") == rp_def["global"]
+                        and (st_doc.get("models") or {}) == rp_def["models"]
+                        and (st_doc.get("role_priorities") or {}) == rp_def["role_priorities"]
+                        and (st_doc.get("role_efforts") or {}) == rp_def["role_efforts"]
+                        and (st_doc.get("reviewer_priorities") or {}) == rp_def["reviewer_priorities"]
+                    ):
                         continue
                 except Exception:
                     pass
