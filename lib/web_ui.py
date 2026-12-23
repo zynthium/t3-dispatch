@@ -10,13 +10,13 @@ import errno
 import json
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -452,6 +452,45 @@ def _cmd_stop(args):
     print(f"==> Stopped t3-dispatch UI (pid={pid}).")
 
 
+def _graphical_session_available():
+    if sys.platform == "darwin" or os.name == "nt":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def _open_browser(url):
+    """Best-effort GUI browser launch without handing the TTY to a text browser.
+
+    On headless Linux, webbrowser/xdg-open can fall back to www-browser/lynx,
+    which takes over the terminal running `t3-dispatch ui`. Skip auto-open
+    there, and always detach stdio/session for the opener we do launch.
+    """
+    if not _graphical_session_available():
+        return False
+    try:
+        if sys.platform == "darwin":
+            cmd = ["open", url]
+        elif os.name == "nt":
+            os.startfile(url)  # type: ignore[attr-defined]
+            return True
+        else:
+            opener = shutil.which("xdg-open")
+            if not opener:
+                return False
+            cmd = [opener, url]
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
 def _cmd_start(args):
     if args.print_token:
         sys.stderr.write("ERROR: --print-token is only supported in foreground mode.\n")
@@ -462,11 +501,8 @@ def _cmd_start(args):
     if st["status"] == "running":
         print(f"==> t3-dispatch UI already running (pid={st['pid']}) at {st['url']}")
         print(f"    Log file    : {st['log_path']}")
-        if not args.no_open:
-            try:
-                webbrowser.open(st["url"])
-            except Exception:
-                pass
+        if not args.no_open and not _open_browser(st["url"]):
+            print(f"    Auto-open skipped; open manually: {st['url']}")
         return
     if st["status"] == "unhealthy":
         sys.stderr.write(
@@ -520,11 +556,8 @@ def _cmd_start(args):
                 print(f"==> t3-dispatch UI started (pid={proc.pid}) at {url}")
                 print(f"    State dir   : {core.get_state_dir()}")
                 print(f"    Log file    : {logfile}")
-                if not args.no_open:
-                    try:
-                        webbrowser.open(url)
-                    except Exception:
-                        pass
+                if not args.no_open and not _open_browser(url):
+                    print(f"    Auto-open skipped; open manually: {url}")
                 return
         time.sleep(0.05)
 
@@ -555,11 +588,8 @@ def _cmd_run(args):
         st = _build_status_payload(pidfile, logfile)
         if st.get("status") == "running" and int(st.get("port") or 0) == int(args.port):
             print(f"==> t3-dispatch UI already running (pid={st['pid']}) at {st['url']}", flush=True)
-            if not args.no_open:
-                try:
-                    webbrowser.open(st["url"])
-                except Exception:
-                    pass
+            if not args.no_open and not _open_browser(st["url"]):
+                print(f"    Auto-open skipped; open manually: {st['url']}", flush=True)
             return
 
     token = secrets.token_hex(16)
@@ -591,10 +621,8 @@ def _cmd_run(args):
         print(f"    CSRF token  : {token}", flush=True)
 
     if not args.no_open and not args.write_pidfile:
-        try:
-            webbrowser.open(url)
-        except Exception:
-            pass
+        if not _open_browser(url):
+            print(f"    Auto-open skipped; open manually: {url}", flush=True)
 
     try:
         server.serve_forever()

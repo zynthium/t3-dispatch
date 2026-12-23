@@ -569,6 +569,45 @@ assert stop2.returncode == 0 and "not running" in stop2.stdout, (stop2.returncod
 
 st2 = subprocess.run([cli_bin, "ui", "status", "--json"], env=env, capture_output=True, text=True)
 assert st2.returncode == 1 and json.loads(st2.stdout)["status"] == "stopped", (st2.returncode, st2.stdout)
+
+# 8. Headless auto-open must not invoke xdg-open/www-browser (lynx) and hijack the terminal
+fake_bin = os.path.join(h1, "fake-bin")
+os.makedirs(fake_bin, exist_ok=True)
+marker = os.path.join(h1, "browser-opened")
+for name in ("xdg-open", "www-browser"):
+    fake = os.path.join(fake_bin, name)
+    with open(fake, "w", encoding="utf-8") as f:
+        f.write(f"#!/bin/sh\necho {name} >> {marker}\nexit 0\n")
+    os.chmod(fake, 0o755)
+headless_env = dict(env)
+headless_env["PATH"] = fake_bin + ":" + env.get("PATH", "")
+headless_env.pop("DISPLAY", None)
+headless_env.pop("WAYLAND_DISPLAY", None)
+headless_env.pop("BROWSER", None)
+ui_headless = subprocess.Popen(
+    [cli_bin, "ui", "--port", "0", "--print-token"],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=headless_env, text=True,
+)
+try:
+    url_h, token_h, out_lines = "", "", []
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        ln = ui_headless.stdout.readline()
+        if not ln:
+            break
+        out_lines.append(ln)
+        if "listening at " in ln:
+            url_h = ln.split("listening at ")[1].strip()
+        if "CSRF token" in ln:
+            token_h = ln.split(":", 1)[1].strip()
+        if url_h and token_h and any("Auto-open skipped" in x for x in out_lines):
+            break
+    assert url_h and token_h, f"Headless UI failed to start: {out_lines}"
+    assert any("Auto-open skipped" in x for x in out_lines), out_lines
+    assert not os.path.exists(marker), "Headless UI invoked a text browser/xdg-open"
+finally:
+    ui_headless.terminate()
+    ui_headless.wait(timeout=5)
 PYEOF
 
 SETTINGS_AFTER_SHA="$(sha256sum "$H1/.t3/userdata/settings.json" | awk '{print $1}')"
