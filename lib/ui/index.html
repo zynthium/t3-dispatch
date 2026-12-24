@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="t3-csrf-token" content="__T3_CSRF_TOKEN__">
+  <title>t3-dispatch · 优先级调度控制台</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1>t3-dispatch</h1>
+        <div class="status-strip" id="hdr-status">加载中...</div>
+      </div>
+      <div class="hdr-actions">
+        <button type="button" class="primary" data-action="refresh">刷新</button>
+        <details class="more-menu" id="more-menu">
+          <summary>更多 ▾</summary>
+          <div class="more-pop">
+            <button type="button" data-action="open-prompt-modal" data-target="">+ 新增提示词规则</button>
+            <button type="button" data-action="open-inbox-modal">+ 记情报笔记 (Inbox)</button>
+            <button type="button" data-action="run-pulse" data-mode="daily">运行日度脉冲</button>
+            <button type="button" data-action="run-pulse" data-mode="weekly">生成周度胜率报告</button>
+          </div>
+        </details>
+      </div>
+    </header>
+
+    <main>
+      <div class="tabs" role="tablist" aria-label="主视图">
+        <button type="button" role="tab" id="tab-models" aria-selected="true" tabindex="0" class="tab" data-action="switch-tab" data-tab="models">模型路由</button>
+        <button type="button" role="tab" id="tab-providers" aria-selected="false" tabindex="-1" class="tab" data-action="switch-tab" data-tab="providers">供应商与配额</button>
+        <button type="button" role="tab" id="tab-ops" aria-selected="false" tabindex="-1" class="tab" data-action="switch-tab" data-tab="ops">监控与高级</button>
+      </div>
+
+      <!-- Tab 1: 模型路由 -->
+      <section id="panel-models" class="panel" role="tabpanel" aria-labelledby="tab-models">
+        <div class="orch-bar">
+          <div class="orch-bar-top">
+            <div class="orch-bar-left">
+              <strong class="orch-title">主控模型</strong>
+              <span id="orch-symlink-badges" class="inline-badges"></span>
+            </div>
+            <div class="orch-bar-right">
+              <select id="orch-add-select" class="orch-add-select" aria-label="添加主控模型" data-action="add-orchestrator">
+                <option value="">+ 启用主控…</option>
+              </select>
+              <button type="button" class="sm ghost" data-action="open-guardrails">护栏设置 ↓</button>
+            </div>
+          </div>
+          <div class="orch-chips" id="orch-chips"></div>
+        </div>
+
+        <div class="sec-note">
+          <span><strong>工作模型优先级</strong> · 拖动 <span class="mono">⋮⋮</span> 或用 <span class="mono">↑/↓</span> 调整排序；手动调整后严格按从上到下优先调度，不可用时自动顺延。点击模型名或账号标签可统一配置提示词与供应商优先级。</span>
+        </div>
+
+        <div class="role-queues-grid" id="role-queues"></div>
+
+        <div class="card" id="reviewer-queues-card">
+          <div class="card-hd">
+            <div>
+              <span class="card-hd-title">跨家族终验优先级 (REVIEWER)</span>
+              <span class="card-hd-sub card-hd-sub-inline">按被审代码作者家族隔离 · 自动过滤同家族与禁审模型</span>
+            </div>
+          </div>
+          <div class="reviewer-queues-grid" id="reviewer-queues"></div>
+        </div>
+
+        <!-- Folded Global Guardrails at bottom of Tab 1 -->
+        <details class="card collapsible-card" id="guardrails-details">
+          <summary>
+            <span class="summary-title">主控防越级与终验全局护栏</span>
+            <span class="summary-meta" id="guardrails-summary"></span>
+          </summary>
+          <div class="collapsible-body">
+            <div class="collapsible-toolbar">
+              <span class="card-hd-sub" id="hdr-meta">正在读取本地配置...</span>
+              <button type="button" class="sm" data-action="reset-all-roles">重置角色默认推荐</button>
+            </div>
+            <div class="policy-list">
+              <label><input type="checkbox" id="pol-forbid-uphill" data-action="save-global-policy"> 禁止弱主控越级派写单（子模型水位 ≤ 主控水位）</label>
+              <label><input type="checkbox" id="pol-t2-readonly-t3" data-action="save-global-policy"> 允许 T2 主力呼叫 T3 旗舰做只读终验 / DEEP_RCA 深审</label>
+              <label><input type="checkbox" id="pol-block-unknown" data-action="save-global-policy"> 硬拦截未授权或未知主控模型</label>
+              <label><input type="checkbox" id="pol-native-scouts" data-action="save-global-policy"> 允许 BUILDER / DEEP_RCA 使用只读原生侦察</label>
+              <label>跨家族终验评审数
+                <select id="pol-max-critics" data-action="save-global-policy" class="inline-select">
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                </select>
+              </label>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- Tab 2: 供应商与配额 -->
+      <section id="panel-providers" class="panel" role="tabpanel" aria-labelledby="tab-providers" hidden>
+        <div class="card">
+          <div class="card-hd">
+            <div>
+              <div class="card-hd-title">供应商优先级与配额</div>
+              <div class="card-hd-sub">同一模型在多个供应商可用时，按从上到下优先级依次选择（不跨模型抢单）；挂起或设为 <span class="mono">minimal</span> 的供应商在常规任务中自动降级。</div>
+            </div>
+            <div class="card-hd-actions">
+              <label class="inline-check">
+                <input type="checkbox" id="q-show-disabled" data-action="toggle-show-disabled"> 显示已禁用
+              </label>
+              <button type="button" class="sm" data-action="open-snooze-modal" data-scope="" data-reset-in="5h">+ 定时挂起</button>
+              <div id="clear-all-snooze-wrap"></div>
+              <button type="button" class="sm" data-action="reset-instance-priorities">恢复默认优先级</button>
+            </div>
+          </div>
+          <div id="inst-list" class="dnd-list inst-list" data-reorder-list data-kind="instance"></div>
+        </div>
+
+        <!-- Folded Channels Discount at bottom of Tab 2 -->
+        <details class="card collapsible-card" id="channels-details">
+          <summary>
+            <span class="summary-title">来源渠道折扣与熔断 (channels.toml)</span>
+            <span class="summary-meta" id="channels-summary"></span>
+          </summary>
+          <div class="collapsible-body">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>渠道 ID</th>
+                    <th>状态</th>
+                    <th>成本倍率 / 期效</th>
+                    <th>7 天运行 / 429</th>
+                    <th>备注</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-channels"></tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- Tab 3: 监控与高级 -->
+      <section id="panel-ops" class="panel" role="tabpanel" aria-labelledby="tab-ops" hidden>
+        <div class="subtabs" role="tablist" aria-label="监控与高级子视图">
+          <button type="button" role="tab" id="subtab-tickets" aria-selected="true" tabindex="0" class="subtab" data-action="switch-subtab" data-subtab="tickets">派单流水</button>
+          <button type="button" role="tab" id="subtab-catalog" aria-selected="false" tabindex="-1" class="subtab" data-action="switch-subtab" data-subtab="catalog">模型目录</button>
+          <button type="button" role="tab" id="subtab-rules-audit" aria-selected="false" tabindex="-1" class="subtab" data-action="switch-subtab" data-subtab="rules-audit">规则与周审</button>
+        </div>
+
+        <!-- Subtab 1: 派单流水 -->
+        <div id="subpanel-tickets" class="subpanel" role="tabpanel" aria-labelledby="subtab-tickets">
+          <div class="card">
+            <div class="card-hd">
+              <div>
+                <div class="card-hd-title">近期派单与门禁流水</div>
+                <div class="card-hd-sub" id="tickets-sub">最近 50 条记录</div>
+              </div>
+              <div class="card-hd-actions">
+                <select id="q-ticket-status" aria-label="按状态筛选派单" data-action="filter-tickets">
+                  <option value="">全部状态</option>
+                  <option value="PASS">已通过 (PASS)</option>
+                  <option value="FAIL">门禁拦截 (FAIL_*)</option>
+                  <option value="UNAVAILABLE_QUOTA">限额绕行 (QUOTA)</option>
+                  <option value="REJECT">终验驳回 (REJECT)</option>
+                  <option value="LOCKED">执行中 (LOCKED)</option>
+                </select>
+                <button type="button" class="sm" data-action="refresh-tickets">刷新</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Ticket / 时间</th>
+                    <th>角色 · 领域</th>
+                    <th>主控 → 执行模型</th>
+                    <th>状态</th>
+                    <th>摘要</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-tickets"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Subtab 2: 模型目录 -->
+        <div id="subpanel-catalog" class="subpanel" role="tabpanel" aria-labelledby="subtab-catalog" hidden>
+          <div class="card">
+            <search class="filter-bar" aria-label="筛选模型目录">
+              <input type="text" id="q-search" class="search-input" placeholder="筛选模型、实例或领域..." aria-label="筛选模型、实例或领域" data-action="filter-catalog">
+              <select id="q-prov" aria-label="按实例筛选" data-action="filter-catalog"><option value="">全部实例</option></select>
+              <select id="q-role" aria-label="按角色筛选" data-action="filter-catalog">
+                <option value="">全部角色</option>
+                <option value="orch">主控候选</option>
+                <option value="worker">子模型候选</option>
+                <option value="t1">T1 轻量</option>
+              </select>
+              <label class="inline-check">
+                <input type="checkbox" id="q-show-unrouted" data-action="filter-catalog"> 显示未纳入 routing.toml 的发现模型
+              </label>
+              <label class="inline-check">
+                <input type="checkbox" id="q-show-hidden" data-action="filter-catalog"> 显示 T3 已隐藏模型
+              </label>
+              <label class="inline-check">
+                <input type="checkbox" id="q-show-disabled-catalog" data-action="toggle-show-disabled"> 显示已禁用
+              </label>
+            </search>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>模型 · 可用实例</th>
+                    <th>主控 / 子模型与水位</th>
+                    <th>配额与档位</th>
+                    <th>7 天胜率</th>
+                    <th>领域与提示词</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-models"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Subtab 3: 规则与周审 -->
+        <div id="subpanel-rules-audit" class="subpanel" role="tabpanel" aria-labelledby="subtab-rules-audit" hidden>
+          <div class="card">
+            <div class="card-hd">
+              <div class="card-hd-title">个性化提示词条目 (model-prompts.toml)</div>
+              <button type="button" class="sm" data-action="open-prompt-modal" data-target="">+ 新增提示</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>匹配目标 / ID</th>
+                    <th>状态与 TTL</th>
+                    <th>写代码提示</th>
+                    <th>终验提示</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-rules"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-hd">
+              <div class="card-hd-title">脉冲与周度胜率输出</div>
+              <div class="card-hd-actions">
+                <button type="button" class="sm" data-action="open-inbox-modal">+ 记情报笔记</button>
+                <button type="button" class="sm" data-action="run-pulse" data-mode="daily">运行日度脉冲</button>
+                <button type="button" class="sm primary" data-action="run-pulse" data-mode="weekly">生成周度胜率报告</button>
+              </div>
+            </div>
+            <pre class="report" id="digest-box">点击右上角按钮即可生成实时脉冲或周度胜率报告。</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native Modal Dialogs (closedby="any" + pointerdown/pointerup fallback in modals.js) -->
+
+  <!-- Unified Model Dialog: Prompt Rules + Per-Model Provider Priority -->
+  <dialog id="model-dialog" closedby="any" aria-labelledby="md-title">
+    <div class="dialog-hd">
+      <div class="dialog-hd-main">
+        <h2 id="md-title">模型配置</h2>
+        <span id="md-badge" class="badge b-neutral" hidden></span>
+      </div>
+      <button type="button" class="ghost icon-btn" data-action="close-dialog" data-dialog="model-dialog" aria-label="关闭对话框">×</button>
+    </div>
+
+    <div class="dialog-tabs" id="md-tabs" role="tablist" aria-label="模型配置视图">
+      <button type="button" role="tab" id="md-tab-prompt" aria-selected="true" tabindex="0" class="tab sm-tab" data-action="switch-model-dialog-tab" data-tab="prompt">个性化提示词</button>
+      <button type="button" role="tab" id="md-tab-providers" aria-selected="false" tabindex="-1" class="tab sm-tab" data-action="switch-model-dialog-tab" data-tab="providers">供应商优先级</button>
+    </div>
+
+    <div id="md-pane-prompt" role="tabpanel" aria-labelledby="md-tab-prompt">
+      <div class="row2">
+        <div class="field">
+          <label for="pm-target"><span>匹配目标</span><span id="pm-target-label" class="label-echo"></span></label>
+          <input type="text" id="pm-target" class="mono full-w" data-action="update-scope-labels" placeholder="如 *:gemini-4-neon 或 实例:模型">
+        </div>
+        <div class="field">
+          <label for="pm-status"><span>状态与 TTL(天)</span></label>
+          <div class="inline-pair">
+            <select id="pm-status" class="grow">
+              <option value="trial">trial (试用)</option>
+              <option value="active">active (长期)</option>
+              <option value="disabled">disabled (停用)</option>
+            </select>
+            <input type="number" id="pm-ttl" value="14" min="1" max="365" class="ttl-input" aria-label="TTL 天数">
+          </div>
+        </div>
+      </div>
+      <div class="field">
+        <label for="pm-edit"><span>写代码提示 (edit_prompt)</span><span id="pm-edit-wc">0 / 120 词</span></label>
+        <textarea id="pm-edit" data-action="update-word-meters" placeholder="正向可观测约束，≤ 120 词"></textarea>
+        <div class="meter"><div class="meter-fill" id="pm-edit-bar"></div></div>
+      </div>
+      <div class="field">
+        <label for="pm-rev"><span>终验提示 (review_prompt)</span><span id="pm-rev-wc">0 / 120 词</span></label>
+        <textarea id="pm-rev" data-action="update-word-meters"></textarea>
+      </div>
+      <div class="row2">
+        <div class="field"><label for="pm-pref-dom"><span>优先领域 (逗号分隔)</span></label><input type="text" id="pm-pref-dom" class="full-w"></div>
+        <div class="field"><label for="pm-avoid-dom"><span>规避领域 (逗号分隔)</span></label><input type="text" id="pm-avoid-dom" class="full-w"></div>
+      </div>
+      <div class="row2">
+        <div class="field"><label for="pm-ban-eff"><span>禁用档位</span></label><input type="text" id="pm-ban-eff" class="full-w" placeholder="low"></div>
+        <div class="field"><label for="pm-notes"><span>备忘说明</span></label><input type="text" id="pm-notes" class="full-w"></div>
+      </div>
+      <input type="hidden" id="pm-id">
+      <div class="dialog-ft">
+        <button type="button" data-action="close-dialog" data-dialog="model-dialog">取消</button>
+        <button type="button" class="primary" data-action="save-prompt">保存提示词</button>
+      </div>
+    </div>
+
+    <div id="md-pane-providers" role="tabpanel" aria-labelledby="md-tab-providers" hidden>
+      <div class="prov-pane-top">
+        <span class="meta-muted wrap-text">仅对当前模型生效，覆盖全局供应商优先级；未自定义时跟随「供应商与配额」Tab 的顺序。</span>
+        <div id="mpm-reset-wrap"></div>
+      </div>
+      <div id="model-prov-list" class="dnd-list" data-reorder-list data-kind="model-provider" data-key=""></div>
+      <div class="dialog-ft">
+        <button type="button" data-action="close-dialog" data-dialog="model-dialog">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Quota Snooze Dialog -->
+  <dialog id="snooze-dialog" closedby="any" aria-labelledby="sd-title">
+    <div class="dialog-hd">
+      <h2 id="sd-title">配额挂起 (Quota Snooze)</h2>
+      <button type="button" class="ghost icon-btn" data-action="close-dialog" data-dialog="snooze-dialog" aria-label="关闭对话框">×</button>
+    </div>
+    <div class="field">
+      <label for="sm-scope"><span>挂起作用域 (实例 ID 或 实例:模型)</span><span id="sm-scope-label" class="label-echo"></span></label>
+      <input type="text" id="sm-scope" class="mono full-w" data-action="update-scope-labels" placeholder="如 codex 或 antigravity:gemini-4-carbon">
+    </div>
+    <div class="row2">
+      <div class="field">
+        <label for="sm-reset-in"><span>恢复时长 (reset_in)</span></label>
+        <input type="text" id="sm-reset-in" class="mono full-w" value="5h">
+        <div class="preset-row">
+          <button type="button" class="sm" data-action="pick-snooze-preset" data-val="1h">1h</button>
+          <button type="button" class="sm" data-action="pick-snooze-preset" data-val="5h">5h</button>
+          <button type="button" class="sm" data-action="pick-snooze-preset" data-val="24h">24h</button>
+          <button type="button" class="sm" data-action="pick-snooze-preset" data-val="7d">7d</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="sm-reset-at"><span>或精确重置时刻 (ISO UTC)</span></label>
+        <input type="text" id="sm-reset-at" class="mono full-w" placeholder="留空按左侧时长">
+      </div>
+    </div>
+    <div class="field">
+      <label for="sm-reason"><span>原因备注</span></label>
+      <input type="text" id="sm-reason" class="full-w" value="Subscription quota window exhausted">
+    </div>
+    <div class="dialog-ft">
+      <button type="button" data-action="close-dialog" data-dialog="snooze-dialog">取消</button>
+      <button type="button" class="primary" data-action="save-snooze">立即挂起</button>
+    </div>
+  </dialog>
+
+  <!-- Channel Dialog -->
+  <dialog id="channel-dialog" closedby="any" aria-labelledby="cd-title">
+    <div class="dialog-hd">
+      <h2 id="cd-title">编辑渠道倍率与状态</h2>
+      <button type="button" class="ghost icon-btn" data-action="close-dialog" data-dialog="channel-dialog" aria-label="关闭对话框">×</button>
+    </div>
+    <div class="row2">
+      <div class="field"><label for="cm-id"><span>渠道 ID</span></label><input type="text" id="cm-id" class="mono full-w"></div>
+      <div class="field">
+        <label for="cm-status"><span>状态</span></label>
+        <select id="cm-status" class="full-w">
+          <option value="healthy">healthy</option>
+          <option value="throttled">throttled</option>
+          <option value="cooldown">cooldown</option>
+          <option value="down">down</option>
+        </select>
+      </div>
+    </div>
+    <div class="row2">
+      <div class="field"><label for="cm-mult"><span>成本倍率</span></label><input type="number" step="0.05" min="0" max="10" id="cm-mult" class="full-w"></div>
+      <div class="field"><label for="cm-exp"><span>折扣到期 (ISO UTC)</span></label><input type="text" id="cm-exp" class="mono full-w"></div>
+    </div>
+    <div class="field"><label for="cm-cool"><span>熔断截止 (ISO UTC)</span></label><input type="text" id="cm-cool" class="mono full-w"></div>
+    <div class="field"><label for="cm-notes"><span>备注</span></label><input type="text" id="cm-notes" class="full-w"></div>
+    <div class="dialog-ft">
+      <button type="button" data-action="close-dialog" data-dialog="channel-dialog">取消</button>
+      <button type="button" class="primary" data-action="save-channel">保存</button>
+    </div>
+  </dialog>
+
+  <!-- Inbox Note Dialog -->
+  <dialog id="inbox-dialog" closedby="any" aria-labelledby="id-title">
+    <div class="dialog-hd">
+      <h2 id="id-title">记情报笔记 (inbox/)</h2>
+      <button type="button" class="ghost icon-btn" data-action="close-dialog" data-dialog="inbox-dialog" aria-label="关闭对话框">×</button>
+    </div>
+    <div class="row2">
+      <div class="field"><label for="im-topic"><span>主题标签 (可选)</span></label><input type="text" id="im-topic" class="mono full-w"></div>
+      <div class="field">
+        <label for="im-urgent"><span>优先级</span></label>
+        <label class="inline-check urgent-check">
+          <input type="checkbox" id="im-urgent"> 标记 [URGENT]
+        </label>
+      </div>
+    </div>
+    <div class="field"><label for="im-text"><span>情报内容</span></label><textarea id="im-text"></textarea></div>
+    <div class="dialog-ft">
+      <button type="button" data-action="close-dialog" data-dialog="inbox-dialog">取消</button>
+      <button type="button" class="primary" data-action="save-inbox">保存</button>
+    </div>
+  </dialog>
+
+  <div id="dnd-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

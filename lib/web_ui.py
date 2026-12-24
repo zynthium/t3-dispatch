@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -27,7 +27,19 @@ if HERE not in sys.path:
 import t3_dispatch_core as core  # noqa: E402
 
 
-def create_handler(csrf_token, html_template_path):
+def create_handler(csrf_token, ui_root):
+    if os.path.isdir(ui_root):
+        ui_dir_real = os.path.realpath(ui_root)
+        html_template_path = os.path.join(ui_dir_real, "index.html")
+    else:
+        html_template_path = os.path.realpath(ui_root)
+        ui_dir_real = os.path.dirname(html_template_path)
+
+    asset_mime_types = {
+        ".css": "text/css; charset=utf-8",
+        ".js": "text/javascript; charset=utf-8",
+    }
+
     class DispatchUIHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             if os.environ.get("T3_DISPATCH_UI_VERBOSE") == "1":
@@ -63,6 +75,32 @@ def create_handler(csrf_token, html_template_path):
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if parsed.path.startswith("/assets/"):
+                rel_raw = unquote(parsed.path[len("/assets/"):])
+                if not rel_raw or "\x00" in rel_raw or rel_raw.startswith("/") or "\\" in rel_raw:
+                    self._send_json(404, {"ok": False, "error": "Not found"})
+                    return
+                candidate = os.path.realpath(os.path.join(ui_dir_real, rel_raw))
+                try:
+                    contained = os.path.commonpath([ui_dir_real, candidate]) == ui_dir_real
+                except ValueError:
+                    contained = False
+                _, ext = os.path.splitext(candidate)
+                mime = asset_mime_types.get(ext.lower())
+                if not contained or candidate == ui_dir_real or not mime or not os.path.isfile(candidate):
+                    self._send_json(404, {"ok": False, "error": "Not found"})
+                    return
+                with open(candidate, "rb") as f:
+                    raw = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 self.wfile.write(raw)
                 return
@@ -615,7 +653,8 @@ def _cmd_start(args):
 
 
 def _cmd_run(args):
-    html_path = os.path.join(HERE, "ui_index.html")
+    ui_dir = os.path.join(HERE, "ui")
+    html_path = os.path.join(ui_dir, "index.html")
     if not os.path.isfile(html_path):
         sys.stderr.write(f"ERROR: Missing UI template at {html_path}\n")
         sys.exit(1)
@@ -631,7 +670,7 @@ def _cmd_run(args):
 
     token = secrets.token_hex(16)
     try:
-        server = ThreadingHTTPServer((args.host, args.port), create_handler(token, html_path))
+        server = ThreadingHTTPServer((args.host, args.port), create_handler(token, ui_dir))
     except OSError as exc:
         if getattr(exc, "errno", None) == errno.EADDRINUSE:
             sys.stderr.write(

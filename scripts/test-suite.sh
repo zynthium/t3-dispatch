@@ -32,17 +32,14 @@ assert (r/'skills/t3-dispatch/SKILL.md').stat().st_size < 2900
 PYEOF
 
 if command -v node >/dev/null 2>&1; then
-  JS_TMP="$(mktemp "${TMPDIR:-/tmp}/ui-check.XXXXXX.js")"
-  python3 - "$REPO_ROOT/lib/ui_index.html" "$JS_TMP" <<'PYEOF'
-import re, sys
-html = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r"<script>([\s\S]*?)</script>", html)
-assert m, "No <script> tag found"
-open(sys.argv[2], "w", encoding="utf-8").write(m.group(1))
-PYEOF
-  node --check "$JS_TMP"
-  rm -f "$JS_TMP"
-  pass "Bash, Python & Web UI JavaScript syntax checks (node --check) all clean"
+  for js_file in "$REPO_ROOT/lib/ui"/*.js "$REPO_ROOT/lib/ui/views"/*.js; do
+    [[ -f "$js_file" ]] || die "Missing UI ES module: $js_file"
+    node --input-type=module --check < "$js_file"
+  done
+  if grep -rnE "on(click|change|input)=" "$REPO_ROOT/lib/ui/"; then
+    die "Found inline event handler attribute under lib/ui/"
+  fi
+  pass "Bash, Python & Web UI ES Module syntax checks (node --input-type=module --check) all clean"
 else
   pass "Bash & Python syntax checks clean"
 fi
@@ -412,28 +409,89 @@ try:
             break
     assert url and token, f"Failed starting UI: url={url} token={token}"
 
-    # 1. GET / HTML dashboard
+    # 1. GET / HTML dashboard & /assets/* ES modules + traversal protection
     html = urllib.request.urlopen(f"{url}/", timeout=5).read().decode("utf-8")
-    assert token in html and "允许做主控" in html and "允许做子模型" in html
-    assert "instDisplayName" in html and "formatScopeDisplay" in html and "q-show-disabled" in html
-    assert "q-show-unrouted" in html and "toggleExpandModel" in html
+    assert token in html and "/assets/styles.css" in html and "/assets/app.js" in html
+    assert "q-show-disabled" in html and "q-show-unrouted" in html
     for needle in (
+        "<header>",
+        "<main>",
+        "<search",
+        'closedby="any"',
+        "<details",
+        "panel-models",
         "panel-providers",
+        "panel-ops",
+        "subpanel-tickets",
+        "subpanel-catalog",
+        "subpanel-rules-audit",
+        "guardrails-details",
+        "channels-details",
         "role-queues",
         "reviewer-queues",
+        "model-dialog",
+        "dnd-live",
+    ):
+        assert needle in html, f"Missing expected UI token in index.html: {needle}"
+
+    assets_text = {}
+    expected_assets = (
+        ("styles.css", "text/css"),
+        ("api.js", "javascript"),
+        ("dnd.js", "javascript"),
+        ("app.js", "javascript"),
+        ("views/models.js", "javascript"),
+        ("views/providers.js", "javascript"),
+        ("views/ops.js", "javascript"),
+        ("views/modals.js", "javascript"),
+    )
+    for rel_asset, expected_ct in expected_assets:
+        with urllib.request.urlopen(f"{url}/assets/{rel_asset}", timeout=5) as resp:
+            assert resp.status == 200, (rel_asset, resp.status)
+            ct = resp.headers.get("Content-Type", "")
+            cc = resp.headers.get("Cache-Control", "")
+            assert expected_ct in ct, (rel_asset, ct)
+            assert "no-store" in cc, (rel_asset, cc)
+            assets_text[rel_asset] = resp.read().decode("utf-8")
+
+    # Traversal and non-whitelisted files under /assets/* must return 404
+    for bad_path in (
+        "/assets/../web_ui.py",
+        "/assets/%2e%2e/web_ui.py",
+        "/assets/index.html",
+        "/assets/does-not-exist.js",
+    ):
+        try:
+            urllib.request.urlopen(f"{url}{bad_path}", timeout=5)
+            raise AssertionError(f"Expected 404 for {bad_path}!")
+        except urllib.error.HTTPError as herr:
+            assert herr.code == 404, (bad_path, herr.code)
+
+    all_js = "\n".join(v for k, v in assets_text.items() if k.endswith(".js"))
+    css_text = assets_text["styles.css"]
+    for needle in (
+        "instDisplayName",
+        "formatScopeDisplay",
+        "UI_PREFS",
+        "允许做主控",
+        "允许做子模型",
         "/api/role-priorities",
         "/api/reviewer-priorities",
         "/api/instance-priorities",
         "/api/model-provider-priorities",
-        "model-prov-modal",
-        "openModelProviderModal",
         "自定账号",
-        "dnd-live",
         "setPointerCapture",
         "moveBefore",
-        "prefers-reduced-motion",
+        "closedBy",
     ):
-        assert needle in html, f"Missing expected UI token in index.html: {needle}"
+        assert needle in all_js, f"Missing expected JS token across /assets/*.js: {needle}"
+    for needle in (
+        "prefers-reduced-motion",
+        "overscroll-behavior: contain",
+        "align-items: stretch",
+        "::details-content",
+    ):
+        assert needle in css_text, f"Missing expected CSS token in /assets/styles.css: {needle}"
 
     # 2. GET /api/state
     st = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode("utf-8"))
@@ -504,7 +562,6 @@ try:
     clx_inst = next(i for i in st_prio["instances"] if i["instance_id"] == "claudex")
     assert clx_inst["instance_priority"] == 15 and clx_inst["priority_customized"] is True, clx_inst
     assert all(m["instance_priority"] == 15 and m["priority_customized"] is True for m in st_prio["models"] if m["instance_id"] == "claudex")
-    assert "changeInstancePriority" in html and "/api/instance-priority" in html
 
     # Invalid priority -> HTTP 400
     req_prio_bad = urllib.request.Request(

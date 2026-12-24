@@ -48,7 +48,11 @@ echo "    Bin dir     : $BIN_DIR"
 echo ""
 
 # 1. Core runtime files & executables
-for rel in SKILL.md src/SKILL.md.tmpl schedules/weekly-hitl-audit.md lib/t3_dispatch_core.py lib/mcp_server.py lib/web_ui.py lib/ui_index.html; do
+for rel in \
+  SKILL.md src/SKILL.md.tmpl schedules/weekly-hitl-audit.md \
+  lib/t3_dispatch_core.py lib/mcp_server.py lib/web_ui.py \
+  lib/ui/index.html lib/ui/styles.css lib/ui/api.js lib/ui/dnd.js lib/ui/app.js \
+  lib/ui/views/models.js lib/ui/views/providers.js lib/ui/views/ops.js lib/ui/views/modals.js; do
   if [[ -s "$RUNTIME_DIR/$rel" ]]; then
     ok "Runtime file present: $rel"
   else

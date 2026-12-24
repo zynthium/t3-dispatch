@@ -272,9 +272,14 @@ if [[ "$LINK_MODE" -eq 1 ]]; then
   for s in compile.sh verify-diff.sh collect-diff.sh doctor.sh install.sh uninstall.sh; do
     [[ -f "$SCRIPT_DIR/$s" ]] && run ln -sfn "$SCRIPT_DIR/$s" "$SRC_SKILL/scripts/$s"
   done
-  for lf in t3_dispatch_core.py mcp_server.py web_ui.py ui_index.html; do
+  for lf in t3_dispatch_core.py mcp_server.py web_ui.py; do
     [[ -f "$REPO_ROOT/lib/$lf" ]] && run ln -sfn "$REPO_ROOT/lib/$lf" "$SRC_SKILL/lib/$lf"
   done
+  if [[ -d "$SRC_SKILL/lib/ui" && ! -L "$SRC_SKILL/lib/ui" ]]; then
+    run rm -rf "$SRC_SKILL/lib/ui"
+  fi
+  [[ -d "$REPO_ROOT/lib/ui" ]] && run ln -sfn "$REPO_ROOT/lib/ui" "$SRC_SKILL/lib/ui"
+  run rm -f "$SRC_SKILL/lib/ui_index.html"
   for bf in t3-dispatch t3-dispatch-mcp; do
     [[ -f "$REPO_ROOT/bin/$bf" ]] && run ln -sfn "$REPO_ROOT/bin/$bf" "$SRC_SKILL/bin/$bf"
   done
@@ -295,9 +300,11 @@ else
       run chmod +x "$RUNTIME_STAGE/scripts/$s"
     fi
   done
-  for lf in t3_dispatch_core.py mcp_server.py web_ui.py ui_index.html; do
+  for lf in t3_dispatch_core.py mcp_server.py web_ui.py; do
     run cp "$REPO_ROOT/lib/$lf" "$RUNTIME_STAGE/lib/$lf"
   done
+  run rm -rf "$RUNTIME_STAGE/lib/ui" "$RUNTIME_STAGE/lib/ui_index.html"
+  run cp -R "$REPO_ROOT/lib/ui" "$RUNTIME_STAGE/lib/ui"
   for bf in t3-dispatch t3-dispatch-mcp; do
     run cp "$REPO_ROOT/bin/$bf" "$RUNTIME_STAGE/bin/$bf"
     run chmod +x "$RUNTIME_STAGE/bin/$bf"
