@@ -586,6 +586,243 @@ try:
             os.environ["T3_SETTINGS_PATH"] = prev_t3s
 finally:
     shutil.rmtree(lc_root, ignore_errors=True)
+
+# 8. Truncated capabilities snapshot preservation + shared cross-family reviewer ranking & effective_critics
+cr_root = tempfile.mkdtemp(prefix="t3d-cap-rev-")
+try:
+    cr_repo = os.path.join(cr_root, "repo")
+    cr_sdir = os.path.join(cr_root, "state")
+    cr_t3s = os.path.join(cr_root, "settings.json")
+    os.makedirs(cr_repo, exist_ok=True)
+    os.makedirs(cr_sdir, exist_ok=True)
+    subprocess.run(["git", "-C", cr_repo, "init", "-q"], check=True)
+    subprocess.run(["git", "-C", cr_repo, "config", "user.email", "t3@example.com"], check=True)
+    subprocess.run(["git", "-C", cr_repo, "config", "user.name", "T3"], check=True)
+    with open(os.path.join(cr_repo, "base.py"), "w", encoding="utf-8") as f:
+        f.write("X = 1\n")
+    subprocess.run(["git", "-C", cr_repo, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", cr_repo, "commit", "-q", "-m", "init"], check=True)
+
+    # 8a. omittedModels > 0 / omitted_models > 0 / truncated=True preserve routing.toml models & prior cached entries,
+    #     while complete snapshots still prune per-instance routing.toml models.
+    with open(cr_t3s, "w", encoding="utf-8") as f:
+        json.dump({
+            "providerInstances": {
+                "antigravity": {"driver": "antigravity", "displayName": "AG Primary", "enabled": True},
+                "antigravity_slim": {"driver": "antigravity", "displayName": "AG Slim", "enabled": True},
+                "antigravity_trunc": {"driver": "antigravity", "displayName": "AG Trunc", "enabled": True},
+            }
+        }, f)
+    # Seed prior snapshot with cached entries
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-4-neon"}, {"id": "gemini-cached-prev"}]},
+        {"providerInstanceId": "antigravity_slim", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-helium"}, {"id": "gemini-4-neon"}]},
+        {"providerInstanceId": "antigravity_trunc", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-prior-trunc"}]},
+    ]}, state_dir=cr_sdir, t3_settings_path=cr_t3s)
+
+    # Now save partial snapshots for antigravity (omittedModels > 0) and antigravity_trunc (truncated=True),
+    # alongside a complete snapshot for antigravity_slim (omittedModels=0).
+    snap_part = core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "omittedModels": 5, "models": [{"id": "gemini-helium"}]},
+        {"providerInstanceId": "antigravity_slim", "driverKind": "antigravity", "canRunChildTask": True,
+         "omittedModels": 0, "models": [{"id": "gemini-helium"}]},
+        {"providerInstanceId": "antigravity_trunc", "driverKind": "antigravity", "canRunChildTask": True,
+         "truncated": True, "models": [{"id": "gemini-4-neon"}]},
+    ]}, state_dir=cr_sdir, t3_settings_path=cr_t3s)
+    assert snap_part["partial_instances"] == ["antigravity", "antigravity_trunc"], snap_part["partial_instances"]
+    reg_part = core.build_registered_models_catalog(state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    by_inst_part = {}
+    for m in reg_part["models"]:
+        by_inst_part.setdefault(m["instance_id"], set()).add(m["model_id"])
+    assert {"gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-cached-prev"} <= by_inst_part["antigravity"], by_inst_part["antigravity"]
+    assert {"gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-prior-trunc"} <= by_inst_part["antigravity_trunc"], by_inst_part["antigravity_trunc"]
+    assert by_inst_part["antigravity_slim"] == {"gemini-helium"}, by_inst_part["antigravity_slim"]
+
+    # snake_case omitted_models > 0 also preserves cached entries
+    snap_snake = core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "omitted_models": 2, "models": [{"id": "gemini-helium"}]},
+    ]}, state_dir=cr_sdir, t3_settings_path=cr_t3s)
+    assert snap_snake["partial_instances"] == ["antigravity"], snap_snake["partial_instances"]
+    assert any(m["instance_id"] == "antigravity" and m["id"] == "gemini-cached-prev" for m in snap_snake["models"]), snap_snake["models"]
+
+    # Complete snapshot replaces partial state and resumes pruning
+    snap_full = core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "omittedModels": 0, "models": [{"id": "gemini-helium"}]},
+    ]}, state_dir=cr_sdir, t3_settings_path=cr_t3s)
+    assert snap_full["partial_instances"] == [], snap_full["partial_instances"]
+    reg_full = core.build_registered_models_catalog(state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    ag_full_mids = {m["model_id"] for m in reg_full["models"] if m["instance_id"] == "antigravity"}
+    assert ag_full_mids == {"gemini-helium"}, ag_full_mids
+
+    # 8b & 8d. Managed routing.toml models strictly outrank unrouted t3:capabilities discoveries regardless of
+    #          win_rate/tier/max_input_k/alphabetical order; reviewer_queues[].effective_critics matches runtime
+    #          selection with accurate in_queue and managed flags.
+    with open(cr_t3s, "w", encoding="utf-8") as f:
+        json.dump({
+            "providerInstances": {
+                "codex": {"driver": "codex", "displayName": "Codex Main", "enabled": True},
+                "antigravity": {"driver": "antigravity", "displayName": "AG Primary", "enabled": True},
+                "claude": {"driver": "claude", "displayName": "Claude Pro", "enabled": True},
+                "opencode": {"driver": "opencode", "displayName": "OpenCode", "enabled": True},
+            }
+        }, f)
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["high"]}]}]},
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [
+             {"id": "gemini-4-neon", "options": [{"id": "thought_level", "values": ["high"]}]},
+             {"id": "gemini-4-carbon", "options": [{"id": "thought_level", "values": ["high"]}]},
+         ]},
+        {"providerInstanceId": "claude", "driverKind": "claude", "canRunChildTask": True,
+         "models": [
+             {"id": "claude-sonnet-4-5", "contextWindow": 200000, "options": [{"id": "effort", "values": ["high"]}]},
+             {"id": "claude-aaa-opus-discovered", "contextWindow": 1000000, "options": [{"id": "effort", "values": ["high"]}]},
+         ]},
+        {"providerInstanceId": "opencode", "driverKind": "opencode", "canRunChildTask": True,
+         "models": [{"id": "deepseek-unrouted-v3", "options": [{"id": "effort", "values": ["high"]}]}]},
+    ]}, state_dir=cr_sdir, t3_settings_path=cr_t3s)
+    core.set_global_role_policy({"max_critics": 3}, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+
+    # Give unrouted claude-aaa-opus-discovered 100% win_rate and claude-sonnet-4-5 20% win_rate
+    os.makedirs(os.path.join(cr_sdir, "telemetry"), exist_ok=True)
+    now_iso = core.utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    with open(os.path.join(cr_sdir, "telemetry", "outcomes.jsonl"), "w", encoding="utf-8") as lf:
+        for i in range(5):
+            lf.write(json.dumps({
+                "ts": now_iso, "task_id": f"disc-{i}", "root_task_id": f"disc-{i}", "attempt": 1,
+                "repo": "r", "model": "claude-aaa-opus-discovered", "channel": "t3-subscriptions",
+                "effort": "high", "domain": "backend", "mode": "edit", "files_changed": 1,
+                "lines_added": 1, "lines_deleted": 0, "turns": 1, "ctx_k": 10, "http_429": 0,
+                "cmd_count": 1, "duration_s": 1, "stage1": "PASS", "exit_code": 0, "detail": "ok",
+                "needs_alt_review": False, "risk_reasons": "none",
+            }) + "\n")
+        for i in range(5):
+            lf.write(json.dumps({
+                "ts": now_iso, "task_id": f"son-{i}", "root_task_id": f"son-{i}", "attempt": 1,
+                "repo": "r", "model": "claude-sonnet-4-5", "channel": "t3-subscriptions",
+                "effort": "high", "domain": "backend", "mode": "edit", "files_changed": 1,
+                "lines_added": 1, "lines_deleted": 0, "turns": 1, "ctx_k": 10, "http_429": 0,
+                "cmd_count": 1, "duration_s": 1, "stage1": "PASS" if i == 0 else "FAIL_CMD",
+                "exit_code": 0 if i == 0 else 4, "detail": "x",
+                "needs_alt_review": False, "risk_reasons": "none",
+            }) + "\n")
+
+    reg_mgr = core.build_registered_models_catalog(state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    oai_rq = next(q for q in reg_mgr["reviewer_queues"] if q["author_family"] == "openai")
+    eff_critics = oai_rq["effective_critics"]
+    expected_keys = {"key", "model_id", "instance_id", "instance_display_name", "family", "capability_tier", "quota_snoozed", "in_queue", "managed"}
+    assert len(eff_critics) == 3, eff_critics
+    for ec in eff_critics:
+        assert set(ec.keys()) == expected_keys, ec
+    # Managed routing.toml claude-sonnet-4-5 MUST beat unrouted claude-aaa-opus-discovered despite tier/win_rate/ctx/alpha!
+    assert [c["key"] for c in eff_critics] == [
+        "antigravity:gemini-4-neon",
+        "claude:claude-sonnet-4-5",
+        "opencode:deepseek-unrouted-v3",
+    ], eff_critics
+    assert eff_critics[0]["in_queue"] is True and eff_critics[0]["managed"] is True and eff_critics[0]["instance_display_name"] == "AG Primary"
+    assert eff_critics[1]["in_queue"] is False and eff_critics[1]["managed"] is True and eff_critics[1]["instance_display_name"] == "Claude Pro"
+    assert eff_critics[2]["in_queue"] is False and eff_critics[2]["managed"] is False and eff_critics[2]["instance_display_name"] == "OpenCode"
+
+    # Runtime verify_locked_task (high_risk=True via sensitive_domain_path) must match effective_critics exactly!
+    base_sha = subprocess.check_output(["git", "-C", cr_repo, "rev-parse", "HEAD"], text=True).strip()
+    core.save_ticket(cr_sdir, {
+        "task_id": "cr-rt-parity", "root_task_id": "cr-rt-parity", "created_at": now_iso,
+        "caller_model": "codex:gpt-6.3-astra", "goal": "Parity check",
+        "mode": "edit", "role": "BUILDER", "domain": "backend",
+        "instance_id": "codex", "t3_provider": "codex", "model_id": "gpt-6.3-astra",
+        "family": "openai", "effort": "high", "channel": "t3-subscriptions",
+        "allow_globs": [], "deny_globs": [], "frozen_globs": [],
+        "acceptance_criteria": ["Match effective_critics"], "non_goals": [], "verify_cmds": [],
+        "repo_root": cr_repo, "base_sha": base_sha, "pre_dirty": {}, "attempt": 1,
+    })
+    with open(os.path.join(cr_repo, "auth_guard.py"), "w", encoding="utf-8") as f:
+        f.write("def verify_token(tok):\n    return bool(tok)\n")
+    v_par = core.verify_locked_task("cr-rt-parity", repo_path=cr_repo, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    assert v_par["passed"] and v_par["critic_mode"] == "multi", v_par
+    assert [c["reviewer"]["key"] for c in v_par["alt_review_critics"]] == [c["key"] for c in eff_critics], (v_par["alt_review_critics"], eff_critics)
+
+    # Promoting claude-aaa-opus-discovered via role_customized makes it managed=True so it can outrank sonnet by tier/win_rate
+    core.set_model_role_policy("claude:claude-aaa-opus-discovered", capability_tier=3, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    reg_prom = core.build_registered_models_catalog(state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    oai_rq_prom = next(q for q in reg_prom["reviewer_queues"] if q["author_family"] == "openai")
+    anth_prom = next(c for c in oai_rq_prom["effective_critics"] if c["family"] == "anthropic")
+    assert anth_prom["model_id"] == "claude-aaa-opus-discovered" and anth_prom["managed"] is True, anth_prom
+
+    # 8c. deep_arch_reviewer_for_<fam> honored in default queue order even when customized=False.
+    #     Put gemini-aaa-ultra in [reviewers] for another family so BOTH gemini-4-carbon and gemini-aaa-ultra
+    #     are in configured_rev_ids, managed=True, tier=3, with gemini-aaa-ultra having larger contextWindow (1000k > 300k);
+    #     only honoring rev_rank_map (deep_arch_reviewer_for_openai) lets gemini-4-carbon win!
+    tmpl_routing = os.path.join(rdir, "skills", "t3-dispatch", "templates", "routing.example.toml")
+    if not os.path.isfile(tmpl_routing):
+        tmpl_routing = os.path.join(rdir, "templates", "routing.example.toml")
+    with open(tmpl_routing, "r", encoding="utf-8") as rf:
+        routing_txt = rf.read()
+    with open(os.path.join(cr_sdir, "routing.toml"), "w", encoding="utf-8") as wf:
+        wf.write(routing_txt.rstrip() + '\notherfam = "gemini-aaa-ultra"\n')
+
+    with open(cr_t3s, "w", encoding="utf-8") as f:
+        json.dump({
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": True},
+                "antigravity": {"driver": "antigravity", "enabled": True, "customModels": ["gemini-aaa-ultra"]},
+                "claude": {"driver": "claude", "enabled": True},
+            }
+        }, f)
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["high"]}]}]},
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [
+             {"id": "gemini-4-neon", "options": [{"id": "thought_level", "values": ["high"]}]},
+             {"id": "gemini-4-carbon", "options": [{"id": "thought_level", "values": ["high"]}]},
+             {"id": "gemini-aaa-ultra", "contextWindow": 1000000, "options": [{"id": "thought_level", "values": ["high"]}]},
+         ]},
+        {"providerInstanceId": "claude", "driverKind": "claude", "canRunChildTask": True,
+         "models": [{"id": "claude-sonnet-4-5", "options": [{"id": "effort", "values": ["high"]}]}]},
+    ]}, state_dir=cr_sdir, t3_settings_path=cr_t3s)
+    core.set_model_role_policy("antigravity:gemini-aaa-ultra", capability_tier=3, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+
+    # (i) Snooze primary gemini-4-neon: deep_arch_reviewer_for_openai (gemini-4-carbon) must take rank 0 (customized=False)!
+    core.set_quota_snooze("antigravity:gemini-4-neon", reset_in="2h", reason="test deep_arch", state_dir=cr_sdir)
+    reg_da1 = core.build_registered_models_catalog(state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    oai_da1 = next(q for q in reg_da1["reviewer_queues"] if q["author_family"] == "openai")
+    assert oai_da1["customized"] is False and oai_da1["models"] == ["gemini-4-neon", "gemini-4-carbon"], oai_da1
+    assert oai_da1["effective_critics"][0]["model_id"] == "gemini-4-carbon" and oai_da1["effective_critics"][0]["in_queue"] is True, oai_da1["effective_critics"]
+
+    # (ii) Clear snooze and disable claude -> 2-family fallback must pick [gemini-4-neon, gemini-4-carbon] over gemini-aaa-ultra!
+    core.clear_quota_snooze("antigravity:gemini-4-neon", state_dir=cr_sdir)
+    with open(cr_t3s, "w", encoding="utf-8") as f:
+        json.dump({
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": True},
+                "antigravity": {"driver": "antigravity", "enabled": True, "customModels": ["gemini-aaa-ultra"]},
+                "claude": {"driver": "claude", "enabled": False},
+            }
+        }, f)
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["high"]}]}]},
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [
+             {"id": "gemini-4-neon", "options": [{"id": "thought_level", "values": ["high"]}]},
+             {"id": "gemini-4-carbon", "options": [{"id": "thought_level", "values": ["high"]}]},
+             {"id": "gemini-aaa-ultra", "contextWindow": 1000000, "options": [{"id": "thought_level", "values": ["high"]}]},
+         ]},
+    ]}, state_dir=cr_sdir, t3_settings_path=cr_t3s)
+    reg_da2 = core.build_registered_models_catalog(state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    oai_da2 = next(q for q in reg_da2["reviewer_queues"] if q["author_family"] == "openai")
+    assert [c["model_id"] for c in oai_da2["effective_critics"]] == ["gemini-4-neon", "gemini-4-carbon"], oai_da2["effective_critics"]
+    assert all(c["in_queue"] is True and c["managed"] is True for c in oai_da2["effective_critics"]), oai_da2["effective_critics"]
+finally:
+    shutil.rmtree(cr_root, ignore_errors=True)
 PYEOF
 
 echo "  [PASS] Suite 13: All P0 + P1 + P2 upgrades verified!"

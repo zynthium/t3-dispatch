@@ -67,6 +67,7 @@
               <span class="card-hd-title">跨家族终验优先级 (REVIEWER)</span>
               <span class="card-hd-sub card-hd-sub-inline">按被审代码作者家族隔离 · 自动过滤同家族与禁审模型</span>
             </div>
+            <div class="card-hd-actions" id="reviewer-unrouted-hint"></div>
           </div>
           <div class="reviewer-queues-grid" id="reviewer-queues"></div>
         </div>
@@ -203,7 +204,7 @@
                 <option value="t1">T1 轻量</option>
               </select>
               <label class="inline-check">
-                <input type="checkbox" id="q-show-unrouted" data-action="filter-catalog"> 显示未纳入 routing.toml 的发现模型
+                <input type="checkbox" id="q-show-unrouted" data-action="filter-catalog"> 显示未纳入 routing.toml 的发现模型 <span id="unrouted-count-badge" class="badge b-neutral" hidden></span>
               </label>
               <label class="inline-check">
                 <input type="checkbox" id="q-show-hidden" data-action="filter-catalog"> 显示 T3 已隐藏模型

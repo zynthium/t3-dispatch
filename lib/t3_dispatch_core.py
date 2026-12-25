@@ -1916,6 +1916,27 @@ def save_capabilities_snapshot(capabilities_payload, state_dir=None, t3_settings
     capabilities_payload = unwrap_capabilities_payload(capabilities_payload)
     cache_path = os.path.join(sdir, "cache", "t3_capabilities.json")
     entries = []
+    partial_instances = set()
+
+    def _is_truncated_obj(obj):
+        if not isinstance(obj, dict):
+            return False
+        if obj.get("truncated") is True:
+            return True
+        for k in ("omittedModels", "omitted_models"):
+            v = obj.get(k)
+            if isinstance(v, bool):
+                if v:
+                    return True
+                continue
+            try:
+                if v is not None and int(v) > 0:
+                    return True
+            except (ValueError, TypeError):
+                pass
+        return False
+
+    payload_truncated = _is_truncated_obj(capabilities_payload)
 
     raw_providers = []
     if isinstance(capabilities_payload, list):
@@ -1936,11 +1957,14 @@ def save_capabilities_snapshot(capabilities_payload, state_dir=None, t3_settings
     for item in raw_providers:
         if not isinstance(item, dict):
             continue
+        item_truncated = _is_truncated_obj(item) or payload_truncated
         if isinstance(item.get("models"), list):
             inst_id = str(
                 item.get("providerInstanceId") or item.get("instanceId") or item.get("id")
                 or item.get("provider") or "default"
             )
+            if item_truncated:
+                partial_instances.add(inst_id)
             t3p = normalize_driver(item.get("driverKind") or item.get("driver") or item.get("provider") or inst_id)
             constraints = item.get("constraints") if isinstance(item.get("constraints"), list) else []
             disabled_by_constraint = any("disabled" in str(c).lower() for c in constraints)
@@ -1983,10 +2007,19 @@ def save_capabilities_snapshot(capabilities_payload, state_dir=None, t3_settings
                         "max_input_k": ctx_v,
                     })
         else:
+            inst_id = str(
+                item.get("providerInstanceId") or item.get("instanceId") or item.get("provider") or "default"
+            )
+            if item_truncated:
+                partial_inst = str(
+                    item.get("providerInstanceId") or item.get("instanceId")
+                    or item.get("provider") or item.get("id") or "default"
+                ).strip()
+                if partial_inst:
+                    partial_instances.add(partial_inst)
             mid = str(item.get("model") or item.get("id") or "").strip()
             if not mid:
                 continue
-            inst_id = str(item.get("instanceId") or item.get("provider") or "default")
             t3p = normalize_driver(item.get("driver") or item.get("provider") or inst_id)
             effs = item.get("efforts") or ["low", "medium", "high"]
             entries.append({
@@ -1998,12 +2031,36 @@ def save_capabilities_snapshot(capabilities_payload, state_dir=None, t3_settings
                 "efforts": [str(e) for e in effs] if isinstance(effs, list) else ["low", "medium", "high"],
             })
 
-    doc = {
-        "synced_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "settings_fingerprint": t3_settings_fingerprint(t3_settings_path),
-        "models": entries,
-    }
-    atomic_write_text(cache_path, json.dumps(doc, indent=2) + "\n")
+    with state_lock(sdir):
+        if partial_instances and os.path.isfile(cache_path):
+            prev_doc = {}
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    loaded_prev = json.load(f)
+                if isinstance(loaded_prev, dict):
+                    prev_doc = loaded_prev
+            except Exception:
+                prev_doc = {}
+            seen_keys = {
+                (str(e.get("instance_id") or e.get("t3_provider") or "default"), str(e.get("id") or "").strip())
+                for e in entries
+            }
+            for pm in prev_doc.get("models") or []:
+                if not isinstance(pm, dict):
+                    continue
+                p_iid = str(pm.get("instance_id") or pm.get("t3_provider") or "default")
+                p_mid = str(pm.get("id") or "").strip()
+                if p_iid in partial_instances and p_mid and (p_iid, p_mid) not in seen_keys:
+                    entries.append(dict(pm))
+                    seen_keys.add((p_iid, p_mid))
+
+        doc = {
+            "synced_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "settings_fingerprint": t3_settings_fingerprint(t3_settings_path),
+            "partial_instances": sorted(partial_instances),
+            "models": entries,
+        }
+        atomic_write_text(cache_path, json.dumps(doc, indent=2) + "\n")
     return doc
 
 
@@ -2385,6 +2442,117 @@ def resolve_personalized_profile(instance_id, t3_provider, family, model_id, bas
     }
 
 
+def _is_managed_model(m):
+    if not isinstance(m, dict):
+        return False
+    sources = set(m.get("sources") or [])
+    if "routing.toml" in sources or "t3:customModels" in sources:
+        return True
+    return bool(m.get("role_customized"))
+
+
+def _select_cross_family_reviewers(models_list, rev_map, rev_queue_obj, author_fam, max_critics=3, high_risk=True):
+    rev_map = rev_map or {}
+    author_fam_l = str(author_fam or "").strip().lower()
+
+    def _extend_ids(dest, val):
+        items = val if isinstance(val, list) else ([val] if isinstance(val, str) else [])
+        for it in items:
+            s = str(it or "").strip()
+            if s and s not in dest:
+                dest.append(s)
+
+    configured_rev_ids = set()
+    for k, v in rev_map.items():
+        if str(k).strip().lower() in ("reviewer_effort", "allow_same_family"):
+            continue
+        tmp_ids = []
+        _extend_ids(tmp_ids, v)
+        configured_rev_ids.update(tmp_ids)
+
+    if rev_queue_obj and rev_queue_obj.get("models"):
+        rev_queue = [str(x).strip() for x in rev_queue_obj["models"] if str(x).strip()]
+    else:
+        rev_queue = []
+        _extend_ids(rev_queue, rev_map.get(author_fam_l))
+        if author_fam != author_fam_l:
+            _extend_ids(rev_queue, rev_map.get(author_fam))
+        _extend_ids(rev_queue, rev_map.get(f"deep_arch_reviewer_for_{author_fam_l}"))
+        if author_fam != author_fam_l:
+            _extend_ids(rev_queue, rev_map.get(f"deep_arch_reviewer_for_{author_fam}"))
+    rev_rank_map = {mid: idx for idx, mid in enumerate(rev_queue)}
+
+    # Prefer non-snoozed cross-family reviewers first, using two-layer model-then-instance_priority selection.
+    cross_cands = [
+        m for m in (models_list or [])
+        if m.get("enabled") and m.get("can_delegate") and not m.get("disqualified_from_review")
+        and str(m.get("family") or "").strip().lower() != author_fam_l and not m.get("quota_snoozed")
+    ]
+    if not cross_cands:
+        cross_cands = [
+            m for m in (models_list or [])
+            if m.get("enabled") and m.get("can_delegate") and not m.get("disqualified_from_review")
+            and str(m.get("family") or "").strip().lower() != author_fam_l
+        ]
+
+    by_model = defaultdict(list)
+    for m in cross_cands:
+        by_model[m["model_id"]].append(m)
+
+    def _rev_instance_key(m):
+        return (
+            1 if m.get("quota_snoozed") else 0,
+            _effective_provider_order_key(m),
+            -SUBSCRIPTION_TIER_PRIORITY.get(m.get("subscription_tier", "standard"), 2),
+            m["key"],
+        )
+
+    model_reps = [min(grp, key=_rev_instance_key) for grp in by_model.values()]
+
+    def _critic_rep_rank(m):
+        t7 = m.get("telemetry_7d") or {}
+        wr = t7.get("win_rate_pct")
+        first_key = rev_rank_map.get(m["model_id"], len(rev_queue) + 1000)
+        return (
+            first_key,
+            0 if m["model_id"] in configured_rev_ids else 1,
+            1 if m.get("hidden_in_t3") else 0,
+            0 if _is_managed_model(m) else 1,
+            -int(m.get("capability_tier") or 2),
+            -(float(wr) if wr is not None else 80.0),
+            -int(m.get("max_input_k") or 0),
+            m["model_id"],
+        )
+
+    model_reps.sort(key=_critic_rep_rank)
+
+    max_critics_i = int(max_critics) if max_critics is not None else 3
+    target_count = min(max_critics_i, 3) if (high_risk and max_critics_i >= 2) else (1 if max_critics_i >= 1 else 0)
+    if target_count <= 0:
+        return []
+
+    # Priority 1: 1 best eligible model per distinct non-author family (rev_queue ranked first).
+    selected = []
+    seen_fams = set()
+    for m in model_reps:
+        mfam = str(m.get("family") or "").strip().lower()
+        if mfam not in seen_fams:
+            seen_fams.add(mfam)
+            selected.append(m)
+            if len(selected) >= target_count:
+                break
+    # Priority 2: If only 1 non-author family exists, pick up to 2 distinct model_ids in that family.
+    if high_risk and len(selected) < target_count and len(seen_fams) == 1:
+        seen_mids = {m["model_id"] for m in selected}
+        for m in model_reps:
+            if m["model_id"] not in seen_mids:
+                seen_mids.add(m["model_id"])
+                selected.append(m)
+                if len(selected) >= min(target_count, 2):
+                    break
+    return selected[:target_count]
+
+
 def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_settings_path=None, now_dt=None):
     now_dt = now_dt or utc_now()
     sdir = state_dir or get_state_dir()
@@ -2405,6 +2573,11 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
         cap_mid = str(cap_m.get("id") or "").strip()
         if cap_mid:
             cap_models_by_inst[cap_iid].add(cap_mid)
+    partial_cap_instances = {
+        str(x).strip()
+        for x in (cfgs["cap_cache"].get("partial_instances") or [])
+        if str(x).strip()
+    }
 
     catalog = {}
     inst_by_provider = defaultdict(list)
@@ -2417,7 +2590,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
         cand_instances = inst_by_provider.get(t3p) or [{"instance_id": t3p, "t3_provider": t3p, "display_name": t3p, "enabled": True, "base_url": ""}]
         for iobj in cand_instances:
             iid = iobj["instance_id"]
-            if iid in cap_models_by_inst and mid not in cap_models_by_inst[iid]:
+            if iid in cap_models_by_inst and iid not in partial_cap_instances and mid not in cap_models_by_inst[iid]:
                 continue
             key = f"{iid}:{mid}"
             hidden = mid in t3_info["hidden_models"].get(iid, set())
@@ -2668,18 +2841,39 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
             if s and s not in dest:
                 dest.append(s)
 
+    max_critics_cfg = int((role_pol.get("global") or {}).get("max_critics", 3))
     reviewer_queues = []
     for fam in rev_fams:
         def_rev = []
         _extend_rev_models(def_rev, rev_map.get(fam))
         _extend_rev_models(def_rev, rev_map.get(f"deep_arch_reviewer_for_{fam}"))
         custom_rev = rp_rev_prios.get(fam)
-        reviewer_queues.append({
+        rq_models = list(custom_rev) if custom_rev else list(def_rev)
+        rq_entry = {
             "author_family": fam,
-            "models": list(custom_rev) if custom_rev else list(def_rev),
+            "models": rq_models,
             "default_models": def_rev,
             "customized": fam in rp_rev_prios,
-        })
+        }
+        selected_critics = _select_cross_family_reviewers(
+            models_out, rev_map, rq_entry, fam, max_critics=max_critics_cfg, high_risk=True
+        )
+        rq_set = set(rq_models)
+        rq_entry["effective_critics"] = [
+            {
+                "key": cm["key"],
+                "model_id": cm["model_id"],
+                "instance_id": cm["instance_id"],
+                "instance_display_name": cm["instance_display_name"],
+                "family": cm["family"],
+                "capability_tier": cm["capability_tier"],
+                "quota_snoozed": bool(cm.get("quota_snoozed", False)),
+                "in_queue": cm["model_id"] in rq_set,
+                "managed": _is_managed_model(cm),
+            }
+            for cm in selected_critics
+        ]
+        reviewer_queues.append(rq_entry)
 
     return {
         "t3_settings": {
@@ -4875,92 +5069,18 @@ def verify_locked_task(
         )
         author_fam = ticket.get("family", "openai")
         rev_map = reg["reviewers"]
-        pref_rev_id = str(rev_map.get(author_fam, "")).strip()
         base_rev_eff = str(rev_map.get("reviewer_effort") or "high")
-        configured_rev_ids = {
-            str(v).strip()
-            for k, v in rev_map.items()
-            if k not in ("reviewer_effort", "allow_same_family") and str(v).strip()
-        }
         rev_queue_obj = next(
             (rq for rq in reg.get("reviewer_queues", []) if str(rq.get("author_family", "")).lower() == str(author_fam).lower()),
             None,
         )
-        rev_priority_strict = bool(rev_queue_obj and rev_queue_obj.get("customized"))
-        rev_queue = list(rev_queue_obj["models"]) if (rev_queue_obj and rev_queue_obj.get("models")) else []
-        rev_rank_map = {mid: idx for idx, mid in enumerate(rev_queue)}
-
-        # Prefer non-snoozed cross-family reviewers first, using two-layer model-then-instance_priority selection.
-        cross_cands = [
-            m for m in reg["models"]
-            if m["enabled"] and m["can_delegate"] and not m["disqualified_from_review"]
-            and m["family"] != author_fam and not m["quota_snoozed"]
-        ]
-        if not cross_cands:
-            cross_cands = [
-                m for m in reg["models"]
-                if m["enabled"] and m["can_delegate"] and not m["disqualified_from_review"] and m["family"] != author_fam
-            ]
-
-        by_model = defaultdict(list)
-        for m in cross_cands:
-            by_model[m["model_id"]].append(m)
-
-        def _rev_instance_key(m):
-            return (
-                1 if m.get("quota_snoozed") else 0,
-                _effective_provider_order_key(m),
-                -SUBSCRIPTION_TIER_PRIORITY.get(m.get("subscription_tier", "standard"), 2),
-                m["key"],
-            )
-
-        model_reps = [min(grp, key=_rev_instance_key) for grp in by_model.values()]
-
-        def _critic_rep_rank(m):
-            t7 = m.get("telemetry_7d") or {}
-            wr = t7.get("win_rate_pct")
-            first_key = (
-                rev_rank_map.get(m["model_id"], len(rev_queue) + 1000)
-                if rev_priority_strict
-                else (0 if m["model_id"] == pref_rev_id else 1)
-            )
-            return (
-                first_key,
-                0 if m["model_id"] in configured_rev_ids else 1,
-                1 if m.get("hidden_in_t3") else 0,
-                -int(m.get("capability_tier") or 2),
-                -(float(wr) if wr is not None else 80.0),
-                -int(m.get("max_input_k") or 0),
-                m["model_id"],
-            )
-
-        model_reps.sort(key=_critic_rep_rank)
-
         risk_raw = next((x.split("risk=", 1)[1].split()[0] for x in stdout_txt.splitlines() if "risk=" in x), "")
         risks = {x.strip() for x in risk_raw.split(",") if x.strip() and x.strip().lower() != "none"}
         high_risk = bool(risks & {"sensitive_domain_path", "high_risk_primitive_in_diff"}) or len(risks) >= 2
         max_critics = int((reg.get("role_policy_global") or {}).get("max_critics", 3))
-        target_count = min(max_critics, 3) if (high_risk and max_critics >= 2) else 1
-
-        # Priority 1: 1 best eligible model per distinct non-author family (pref_rev_id/rev_queue ranked first).
-        selected = []
-        seen_fams = set()
-        for m in model_reps:
-            if m["family"] not in seen_fams:
-                seen_fams.add(m["family"])
-                selected.append(m)
-                if len(selected) >= target_count:
-                    break
-        # Priority 2: If only 1 non-author family exists, pick up to 2 distinct model_ids in that family.
-        if high_risk and len(selected) < target_count and len(seen_fams) == 1:
-            seen_mids = {m["model_id"] for m in selected}
-            for m in model_reps:
-                if m["model_id"] not in seen_mids:
-                    seen_mids.add(m["model_id"])
-                    selected.append(m)
-                    if len(selected) >= min(target_count, 2):
-                        break
-        selected = selected[:target_count]
+        selected = _select_cross_family_reviewers(
+            reg["models"], rev_map, rev_queue_obj, author_fam, max_critics=max_critics, high_risk=high_risk
+        )
 
         with open(bundle_path, "r", encoding="utf-8") as bf:
             bundle_md = bf.read()

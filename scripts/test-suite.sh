@@ -996,7 +996,7 @@ PASS_SUITES=$((PASS_SUITES + 1))
 # ---------------------------------------------------------------------------
 banner "Suite 5: Quota Snooze decoupling (0% win-rate pollution), subscription headroom & time-travel auto-recovery"
 python3 - "$H1" "$REPO2" <<'PYEOF'
-import json, os, subprocess, sys
+import datetime, json, os, subprocess, sys
 
 h1, repo2 = sys.argv[1], sys.argv[2]
 base_env = dict(os.environ)
@@ -1024,7 +1024,11 @@ def call_mcp(env_override, calls):
     p.wait(timeout=5)
     return outputs
 
-now_t0 = "2026-12-17T00:00:00Z"
+now_dt0 = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+now_t0 = now_dt0.strftime("%Y-%m-%dT%H:%M:%SZ")
+now_t1 = (now_dt0 + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+now_t5 = (now_dt0 + datetime.timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+now_t6 = (now_dt0 + datetime.timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 # 1. Baseline check: gpt-6.3-astra currently has 100.0% win rate (1/1 from Suite 4)
 cat0, = call_mcp({"T3_DISPATCH_NOW_ISO": now_t0}, [("dispatch_customize", {"action": "list_models"})])
@@ -1058,21 +1062,20 @@ q_ver, = call_mcp({"T3_DISPATCH_NOW_ISO": now_t0}, [(
     }
 )])
 assert q_ver["quota_exhausted"] is True and q_ver["win_rate_penalized"] is False, q_ver
-assert q_ver["snooze"]["scope"] == "codex" and q_ver["snooze"]["reset_at"] == "2026-12-17T05:00:00Z", q_ver
+assert q_ver["snooze"]["scope"] == "codex" and q_ver["snooze"]["reset_at"] == now_t5, q_ver
 rerouted_target = q_ver["rerouted_plan"]["selected"]["instance_id"]
 assert rerouted_target != "codex", f"Expected reroute away from snoozed codex, got {q_ver['rerouted_plan']['selected']}"
 
 # 3. Verify ZERO pollution of outcomes.jsonl win-rate in BOTH MCP catalog AND collect-diff.sh --weekly!
-cat1, = call_mcp({"T3_DISPATCH_NOW_ISO": "2026-12-17T01:00:00Z"}, [("dispatch_customize", {"action": "list_models"})])
+cat1, = call_mcp({"T3_DISPATCH_NOW_ISO": now_t1}, [("dispatch_customize", {"action": "list_models"})])
 astra1 = next(m for m in cat1["models"] if m["key"] == "codex:gpt-6.3-astra")
 assert astra1["quota_snoozed"] is True
 assert astra1["win_rate_7d_pct"] == 100.0 and astra1["runs_7d"] == 1 and astra1["quota_events_7d"] == 1, astra1
 
-weekly_out = subprocess.check_output([cli_bin, "weekly", "--state-dir", f"{h1}/.config/t3-dispatch"], env=base_env, text=True)
+weekly_out = subprocess.check_output([cli_bin, "weekly", "--state-dir", f"{h1}/.config/t3-dispatch", "--now", now_t1], env=base_env, text=True)
 assert "gpt-6.3-astra" in weekly_out and "| 1 | 100% |" in weekly_out and "quota_rerouted=1 (0% win-rate penalty)" in weekly_out, f"Weekly digest win-rate polluted:\n{weekly_out}"
 
 # 4. Time-travel +6 hours (past 05:00:00Z reset_at) -> verify Quota Snooze auto-recovers without manual intervention!
-now_t6 = "2026-12-17T06:00:00Z"
 cat6, plan6 = call_mcp({"T3_DISPATCH_NOW_ISO": now_t6}, [
     ("dispatch_customize", {"action": "list_models"}),
     ("dispatch_plan", {"caller_model": "antigravity:gemini-4-carbon", "goal": "Build parser module", "mode": "edit", "role": "BUILDER"}),
