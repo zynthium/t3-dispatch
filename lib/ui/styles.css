@@ -517,6 +517,19 @@ button.badge-btn { border: none; cursor: pointer; }
   border-color: var(--warn);
   background: color-mix(in srgb, var(--warn-soft) 55%, var(--card));
 }
+.rev-eff-chip.is-fallback {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--warn) 70%, var(--line));
+  background: color-mix(in srgb, var(--warn-soft) 45%, var(--card));
+}
+.rev-eff-chip.is-fallback:hover:not(:disabled) {
+  border-color: var(--warn);
+  background: color-mix(in srgb, var(--warn-soft) 68%, var(--card));
+}
+.rev-eff-chip.is-fallback:focus-visible {
+  outline: 2px solid var(--warn);
+  outline-offset: 2px;
+}
 .rev-eff-chip.is-snoozed { opacity: 0.78; }
 .rev-eff-rank {
   font-family: var(--mono);
@@ -552,6 +565,20 @@ button.badge-btn { border: none; cursor: pointer; }
   font-size: 11.5px;
   color: var(--muted);
   padding: 2px;
+}
+.rev-eff-fallback-row {
+  margin-block-start: 4px;
+  padding-block-start: 6px;
+  border-block-start: 1px dashed var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rev-eff-fallback-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warn);
+  line-height: 1.25;
 }
 
 /* Decoupled Drag-and-Drop Engine Styles ([data-dnd-item] vs visual classes) */
@@ -815,6 +842,11 @@ textarea { width: 100%; min-height: 68px; resize: vertical; font-family: var(--m
 
 .policy-list { padding: 14px 16px; display: flex; flex-direction: column; gap: 11px; font-size: 13px; }
 .policy-list label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.policy-list input[type="checkbox"] { flex-shrink: 0; accent-color: var(--accent); }
+.policy-list input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 .table-wrap { width: 100%; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; }

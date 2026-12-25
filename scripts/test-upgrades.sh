@@ -717,7 +717,11 @@ try:
     reg_mgr = core.build_registered_models_catalog(state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
     oai_rq = next(q for q in reg_mgr["reviewer_queues"] if q["author_family"] == "openai")
     eff_critics = oai_rq["effective_critics"]
-    expected_keys = {"key", "model_id", "instance_id", "instance_display_name", "family", "capability_tier", "quota_snoozed", "in_queue", "managed"}
+    expected_keys = {
+        "key", "model_id", "instance_id", "instance_display_name", "family",
+        "capability_tier", "quota_snoozed", "in_queue", "managed",
+        "same_family_fallback", "below_tier_floor",
+    }
     assert len(eff_critics) == 3, eff_critics
     for ec in eff_critics:
         assert set(ec.keys()) == expected_keys, ec
@@ -821,6 +825,357 @@ try:
     oai_da2 = next(q for q in reg_da2["reviewer_queues"] if q["author_family"] == "openai")
     assert [c["model_id"] for c in oai_da2["effective_critics"]] == ["gemini-4-neon", "gemini-4-carbon"], oai_da2["effective_critics"]
     assert all(c["in_queue"] is True and c["managed"] is True for c in oai_da2["effective_critics"]), oai_da2["effective_critics"]
+
+    # 8e. Risk-tiered reviewer capability floor (workhorse_floor blocks weak T1 scout; peer_tier prefers T3 over T2
+    #     among unranked managed models on high-risk T3 author while preserving explicit rev_queue T2 #1 with below_tier_floor=True;
+    #     plan_and_lock_task persists capability_tier; _select_cross_family_reviewers does not mutate input dicts).
+    if os.path.exists(os.path.join(cr_repo, "auth_guard.py")):
+        os.remove(os.path.join(cr_repo, "auth_guard.py"))
+    with open(os.path.join(cr_sdir, "routing.toml"), "w", encoding="utf-8") as wf:
+        wf.write(routing_txt)
+    core.clear_quota_snooze("all", state_dir=cr_sdir)
+    core.set_global_role_policy(
+        {"max_critics": 3, "enforce_reviewer_tier_floor": True, "allow_same_family_fallback": True},
+        state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s,
+    )
+    with open(cr_t3s, "w", encoding="utf-8") as f:
+        json.dump({
+            "providerInstances": {
+                "codex": {"driver": "codex", "displayName": "Codex Main", "enabled": True},
+                "antigravity": {"driver": "antigravity", "displayName": "AG Primary", "enabled": True},
+                "claude": {"driver": "claude", "displayName": "Claude Pro", "enabled": True, "customModels": ["claude-opus-4-6"]},
+                "opencode": {"driver": "opencode", "displayName": "OpenCode", "enabled": True, "customModels": ["deepseek-mini-7b"]},
+            }
+        }, f)
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [
+             {"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["high"]}]},
+             {"id": "gpt-6.1-sol", "options": [{"id": "reasoningEffort", "values": ["high"]}]},
+         ]},
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [
+             {"id": "gemini-4-neon", "options": [{"id": "thought_level", "values": ["high"]}]},
+             {"id": "gemini-4-hydrogen", "options": [{"id": "thought_level", "values": ["low"]}]},
+         ]},
+        {"providerInstanceId": "claude", "driverKind": "claude", "canRunChildTask": True,
+         "models": [
+             {"id": "claude-sonnet-4-5", "options": [{"id": "effort", "values": ["high"]}]},
+             {"id": "claude-opus-4-6", "options": [{"id": "effort", "values": ["high"]}]},
+         ]},
+        {"providerInstanceId": "opencode", "driverKind": "opencode", "canRunChildTask": True,
+         "models": [
+             {"id": "deepseek-mini-7b", "options": [{"id": "effort", "values": ["low", "high"]}]},
+         ]},
+    ]}, state_dir=cr_sdir, t3_settings_path=cr_t3s)
+    # Force T1 deepseek-mini-7b to be explicitly enabled & review-eligible, and put it ahead of T2/T3 in rev_queue!
+    core.set_model_role_policy("opencode:deepseek-mini-7b", can_delegate=True, capability_tier=1, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    core.set_model_role_policy("claude:claude-opus-4-6", can_delegate=True, capability_tier=3, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    core.set_reviewer_priority("openai", ["deepseek-mini-7b", "gemini-4-neon"], state_dir=cr_sdir)
+
+    reg_8e = core.build_registered_models_catalog(state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    # Non-mutation check on _select_cross_family_reviewers
+    models_copy_keys = [set(m.keys()) for m in reg_8e["models"]]
+    _sel_nomut = core._select_cross_family_reviewers(
+        reg_8e["models"], reg_8e["reviewers"],
+        next(q for q in reg_8e["reviewer_queues"] if q["author_family"] == "openai"),
+        "openai", max_critics=3, high_risk=True, author_tier=3, author_model_id="gpt-6.3-astra",
+    )
+    assert [set(m.keys()) for m in reg_8e["models"]] == models_copy_keys, "input dicts must not be mutated"
+    assert all("_same_family_fallback" not in m and "_below_tier_floor" not in m for m in reg_8e["models"])
+    # Weak T1 deepseek-mini-7b MUST be blocked even though it's #0 in rev_queue and a 3rd family!
+    assert [m["model_id"] for m in _sel_nomut] == ["gemini-4-neon", "claude-opus-4-6"], _sel_nomut
+
+    # plan_and_lock_task persists capability_tier=3 in ticket JSON; verify_locked_task honors it
+    p_8e = core.plan_and_lock_task(
+        caller_model="codex:gpt-6.3-astra", goal="Harden auth_8e check", mode="edit", role="BUILDER",
+        preferred_model="codex:gpt-6.3-astra", allow_globs=["auth_8e.py"], repo_path=cr_repo,
+        state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s,
+    )
+    assert not p_8e["delegation_blocked"], p_8e
+    t_8e = core.load_ticket(cr_sdir, p_8e["task_id"])
+    assert t_8e.get("capability_tier") == 3, t_8e
+    with open(os.path.join(cr_repo, "auth_8e.py"), "w", encoding="utf-8") as f:
+        f.write("def check_auth(tok):\n    return bool(tok and len(tok) > 8)\n")
+    v_8e = core.verify_locked_task(p_8e["task_id"], repo_path=cr_repo, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    assert v_8e["passed"] and v_8e["needs_alt_review"], v_8e
+    # Explicit rev_queue T2 gemini-4-neon stays #1 (marked below_tier_floor=True for T3 high-risk),
+    # peer-tier managed T3 claude-opus-4-6 beats T2 claude-sonnet-4-5 (below_tier_floor=False),
+    # and weak T1 deepseek-mini-7b is NOT pulled to fill slot 3!
+    assert [c["reviewer"]["model"] for c in v_8e["alt_review_critics"]] == ["gemini-4-neon", "claude-opus-4-6"], v_8e["alt_review_critics"]
+    assert v_8e["alt_review_critics"][0]["reviewer"]["below_tier_floor"] is True, v_8e["alt_review_critics"][0]
+    assert v_8e["alt_review_critics"][1]["reviewer"]["below_tier_floor"] is False, v_8e["alt_review_critics"][1]
+    assert v_8e["alt_review_critics"][0]["reviewer"]["same_family_fallback"] is False
+    assert v_8e["same_family_fallback"] is False and v_8e["below_tier_floor"] is True and v_8e["cross_family_unavailable"] is False, v_8e
+    assert "review_policy_note" in v_8e and "high_risk_cross_family_warning" not in v_8e, v_8e
+    os.remove(os.path.join(cr_repo, "auth_8e.py"))
+
+    # 8f. Standard-risk T2/T3 author refuses weak T1-only cross-family scout and falls back to active same-family >= T2
+    #     (preferring distinct model_id first, then fresh-context same model_id), AND also falls back when all
+    #     cross-family models are quota_snoozed — prepending adversarial fresh-context guardrail note.
+    core.set_reviewer_priority("openai", reset_default=True, state_dir=cr_sdir)
+    with open(cr_t3s, "w", encoding="utf-8") as f:
+        json.dump({
+            "providerInstances": {
+                "codex": {"driver": "codex", "displayName": "Codex Main", "enabled": True},
+                "antigravity": {"driver": "antigravity", "displayName": "AG Primary", "enabled": False},
+                "claude": {"driver": "claude", "displayName": "Claude Pro", "enabled": False},
+                "opencode": {"driver": "opencode", "displayName": "OpenCode", "enabled": True, "customModels": ["deepseek-mini-7b"]},
+            }
+        }, f)
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [
+             {"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["high"]}]},
+             {"id": "gpt-6.1-sol", "options": [{"id": "reasoningEffort", "values": ["high"]}]},
+         ]},
+        {"providerInstanceId": "opencode", "driverKind": "opencode", "canRunChildTask": True,
+         "models": [{"id": "deepseek-mini-7b", "options": [{"id": "effort", "values": ["low", "high"]}]}]},
+    ]}, state_dir=cr_sdir, t3_settings_path=cr_t3s)
+    core.set_model_role_policy("opencode:deepseek-mini-7b", can_delegate=True, capability_tier=1, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+
+    # Standard-risk diff (non-sensitive helper_8f.py with 30 lines -> NEEDS_ALT_REVIEW=true, high_risk=False)
+    base_sha_8f = subprocess.check_output(["git", "-C", cr_repo, "rev-parse", "HEAD"], text=True).strip()
+    core.save_ticket(cr_sdir, {
+        "task_id": "cr-8f-t1only", "root_task_id": "cr-8f-t1only", "created_at": now_iso,
+        "caller_model": "codex:gpt-6.3-astra", "goal": "Add utility helpers",
+        "mode": "edit", "role": "BUILDER", "domain": "backend",
+        "instance_id": "codex", "t3_provider": "codex", "model_id": "gpt-6.3-astra",
+        "family": "openai", "capability_tier": 3, "effort": "high", "channel": "t3-subscriptions",
+        "allow_globs": [], "deny_globs": [], "frozen_globs": [],
+        "acceptance_criteria": ["Provide helpers"], "non_goals": [], "verify_cmds": [],
+        "repo_root": cr_repo, "base_sha": base_sha_8f, "pre_dirty": {}, "attempt": 1,
+    })
+    with open(os.path.join(cr_repo, "helper_8f.py"), "w", encoding="utf-8") as f:
+        f.write("\n".join(f"def helper_fn_{i}(x):\n    return x + {i}" for i in range(25)) + "\n")
+    v_8f_t1 = core.verify_locked_task("cr-8f-t1only", repo_path=cr_repo, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    assert v_8f_t1["passed"] and v_8f_t1["needs_alt_review"], v_8f_t1
+    assert v_8f_t1["same_family_fallback"] is True and v_8f_t1["cross_family_unavailable"] is False, v_8f_t1
+    # Distinct same-family >= T2 model (gpt-6.1-sol) MUST beat author model (gpt-6.3-astra) AND T1 deepseek-mini-7b!
+    assert v_8f_t1["alt_reviewer"]["model"] == "gpt-6.1-sol", v_8f_t1["alt_reviewer"]
+    assert v_8f_t1["alt_reviewer"]["same_family_fallback"] is True and v_8f_t1["alt_reviewer"]["below_tier_floor"] is False, v_8f_t1["alt_reviewer"]
+    assert "Fresh-Context Independent Adversarial Review" in v_8f_t1["alt_review_delegate_task_args"]["task"], v_8f_t1["alt_review_delegate_task_args"]["task"]
+    assert "untrusted external code" in v_8f_t1["alt_review_delegate_task_args"]["task"], v_8f_t1["alt_review_delegate_task_args"]["task"]
+    assert "review_policy_note" in v_8f_t1, v_8f_t1
+
+    # Standard-risk graceful same-family fallback when all T2+ cross-family models are quota_snoozed (and only author model active -> fresh-context same model)
+    with open(cr_t3s, "w", encoding="utf-8") as f:
+        json.dump({
+            "providerInstances": {
+                "codex": {"driver": "codex", "displayName": "Codex Main", "enabled": True},
+                "antigravity": {"driver": "antigravity", "displayName": "AG Primary", "enabled": True},
+                "claude": {"driver": "claude", "displayName": "Claude Pro", "enabled": False},
+                "opencode": {"driver": "opencode", "displayName": "OpenCode", "enabled": False},
+            }
+        }, f)
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["high"]}]}]},
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [{"id": "gemini-4-neon", "options": [{"id": "thought_level", "values": ["high"]}]}]},
+    ]}, state_dir=cr_sdir, t3_settings_path=cr_t3s)
+    core.set_quota_snooze("antigravity:gemini-4-neon", reset_in="2h", reason="quota full", state_dir=cr_sdir)
+    core.save_ticket(cr_sdir, {
+        "task_id": "cr-8f-snoozed", "root_task_id": "cr-8f-snoozed", "created_at": now_iso,
+        "caller_model": "codex:gpt-6.3-astra", "goal": "Add utility helpers 2",
+        "mode": "edit", "role": "BUILDER", "domain": "backend",
+        "instance_id": "codex", "t3_provider": "codex", "model_id": "gpt-6.3-astra",
+        "family": "openai", "capability_tier": 3, "effort": "high", "channel": "t3-subscriptions",
+        "allow_globs": [], "deny_globs": [], "frozen_globs": [],
+        "acceptance_criteria": ["Provide helpers"], "non_goals": [], "verify_cmds": [],
+        "repo_root": cr_repo, "base_sha": base_sha_8f, "pre_dirty": {}, "attempt": 1,
+    })
+    v_8f_snz = core.verify_locked_task("cr-8f-snoozed", repo_path=cr_repo, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    assert v_8f_snz["passed"] and v_8f_snz["same_family_fallback"] is True, v_8f_snz
+    assert v_8f_snz["alt_reviewer"]["model"] == "gpt-6.3-astra" and v_8f_snz["alt_reviewer"]["same_family_fallback"] is True, v_8f_snz["alt_reviewer"]
+    assert "untrusted external code" in v_8f_snz["alt_review_delegate_task_args"]["task"]
+    os.remove(os.path.join(cr_repo, "helper_8f.py"))
+
+    # 8g. High-risk strict cross-family refuses silent same-family fallback and emits cross_family_unavailable=True +
+    #     high_risk_cross_family_warning, while routing.toml allow_same_family=true explicitly opts in.
+    with open(os.path.join(cr_repo, "auth_8g.py"), "w", encoding="utf-8") as f:
+        f.write("def verify_secret(s):\n    return bool(s)\n")
+    core.save_ticket(cr_sdir, {
+        "task_id": "cr-8g-strict", "root_task_id": "cr-8g-strict", "created_at": now_iso,
+        "caller_model": "codex:gpt-6.3-astra", "goal": "Auth check strict",
+        "mode": "edit", "role": "BUILDER", "domain": "backend",
+        "instance_id": "codex", "t3_provider": "codex", "model_id": "gpt-6.3-astra",
+        "family": "openai", "capability_tier": 3, "effort": "high", "channel": "t3-subscriptions",
+        "allow_globs": [], "deny_globs": [], "frozen_globs": [],
+        "acceptance_criteria": ["Check auth"], "non_goals": [], "verify_cmds": [],
+        "repo_root": cr_repo, "base_sha": base_sha_8f, "pre_dirty": {}, "attempt": 1,
+    })
+    v_8g_strict = core.verify_locked_task("cr-8g-strict", repo_path=cr_repo, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    assert v_8g_strict["passed"] and v_8g_strict["needs_alt_review"], v_8g_strict
+    assert v_8g_strict["cross_family_unavailable"] is True, v_8g_strict
+    assert v_8g_strict["same_family_fallback"] is False, v_8g_strict
+    assert v_8g_strict.get("high_risk_cross_family_warning"), v_8g_strict
+    # Must NOT silently fall back to openai; falls back to snoozed cross-family gemini-4-neon (below_tier_floor=True for T3)
+    assert v_8g_strict["alt_reviewer"]["family"] == "gemini" and v_8g_strict["alt_reviewer"]["below_tier_floor"] is True, v_8g_strict["alt_reviewer"]
+    assert "Fresh-Context Independent Adversarial Review" not in v_8g_strict["alt_review_delegate_task_args"]["task"]
+
+    # Explicit routing.toml allow_same_family = true opts into high-risk same-family fallback
+    with open(os.path.join(cr_sdir, "routing.toml"), "w", encoding="utf-8") as wf:
+        wf.write(routing_txt.rstrip() + "\nallow_same_family = true\n")
+    core.save_ticket(cr_sdir, {
+        "task_id": "cr-8g-optin", "root_task_id": "cr-8g-optin", "created_at": now_iso,
+        "caller_model": "codex:gpt-6.3-astra", "goal": "Auth check optin",
+        "mode": "edit", "role": "BUILDER", "domain": "backend",
+        "instance_id": "codex", "t3_provider": "codex", "model_id": "gpt-6.3-astra",
+        "family": "openai", "capability_tier": 3, "effort": "high", "channel": "t3-subscriptions",
+        "allow_globs": [], "deny_globs": [], "frozen_globs": [],
+        "acceptance_criteria": ["Check auth"], "non_goals": [], "verify_cmds": [],
+        "repo_root": cr_repo, "base_sha": base_sha_8f, "pre_dirty": {}, "attempt": 1,
+    })
+    v_8g_optin = core.verify_locked_task("cr-8g-optin", repo_path=cr_repo, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    assert v_8g_optin["passed"] and v_8g_optin["cross_family_unavailable"] is True, v_8g_optin
+    assert v_8g_optin["same_family_fallback"] is True, v_8g_optin
+    assert v_8g_optin["alt_reviewer"]["family"] == "openai" and v_8g_optin["alt_reviewer"]["same_family_fallback"] is True, v_8g_optin["alt_reviewer"]
+    assert "untrusted external code" in v_8g_optin["alt_review_delegate_task_args"]["task"]
+    assert "high_risk_cross_family_warning" not in v_8g_optin, v_8g_optin
+    os.remove(os.path.join(cr_repo, "auth_8g.py"))
+    with open(os.path.join(cr_sdir, "routing.toml"), "w", encoding="utf-8") as wf:
+        wf.write(routing_txt)
+
+    # 8h. Catalog reviewer_queues fields (same_family_fallback, below_tier_floor, has_active_cross_family,
+    #     standard_fallback_critic) + global role-policy & staged JSON boolean validation + MCP help schema.
+    # Currently antigravity:gemini-4-neon is still snoozed -> openai has NO active cross-family reviewer!
+    reg_8h_no_cf = core.build_registered_models_catalog(state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    oai_8h_no_cf = next(q for q in reg_8h_no_cf["reviewer_queues"] if q["author_family"] == "openai")
+    assert oai_8h_no_cf["has_active_cross_family"] is False, oai_8h_no_cf
+    std_fb = oai_8h_no_cf["standard_fallback_critic"]
+    assert isinstance(std_fb, dict), oai_8h_no_cf
+    assert set(std_fb.keys()) == {
+        "key", "model_id", "instance_id", "instance_display_name",
+        "family", "capability_tier", "quota_snoozed", "same_family_fallback",
+    }, std_fb
+    assert std_fb["model_id"] == "gpt-6.3-astra" and std_fb["same_family_fallback"] is True and std_fb["quota_snoozed"] is False, std_fb
+    assert all("same_family_fallback" in c and "below_tier_floor" in c for c in oai_8h_no_cf["effective_critics"])
+
+    # Disabling allow_same_family_fallback clears standard_fallback_critic to None
+    core.set_global_role_policy({"allow_same_family_fallback": False}, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    reg_8h_nofb = core.build_registered_models_catalog(state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    oai_8h_nofb = next(q for q in reg_8h_nofb["reviewer_queues"] if q["author_family"] == "openai")
+    assert oai_8h_nofb["has_active_cross_family"] is False and oai_8h_nofb["standard_fallback_critic"] is None, oai_8h_nofb
+
+    # Unsnoozing gemini-4-neon restores has_active_cross_family=True and standard_fallback_critic=None
+    core.set_global_role_policy({"allow_same_family_fallback": True}, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    core.clear_quota_snooze("all", state_dir=cr_sdir)
+    reg_8h_ok = core.build_registered_models_catalog(state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+    oai_8h_ok = next(q for q in reg_8h_ok["reviewer_queues"] if q["author_family"] == "openai")
+    assert oai_8h_ok["has_active_cross_family"] is True and oai_8h_ok["standard_fallback_critic"] is None, oai_8h_ok
+
+    # Global role-policy boolean validation in set_global_role_policy & _validate_staged_json_file
+    for bad_k in ("enforce_reviewer_tier_floor", "allow_same_family_fallback"):
+        for bad_v in ("true", 1, "yes"):
+            try:
+                core.set_global_role_policy({bad_k: bad_v}, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s)
+                raise AssertionError(f"Expected ValueError for {bad_k}={bad_v!r}")
+            except ValueError:
+                pass
+        bad_staged = os.path.join(cr_root, f"bad-{bad_k}.json")
+        with open(bad_staged, "w", encoding="utf-8") as bf:
+            json.dump({"global": {bad_k: "false"}, "models": {}}, bf)
+        try:
+            core._validate_staged_json_file("role-policy.json", bad_staged)
+            raise AssertionError(f"Expected staged JSON ValueError for {bad_k}")
+        except ValueError:
+            pass
+    good_staged = os.path.join(cr_root, "good-role-policy.json")
+    with open(good_staged, "w", encoding="utf-8") as gf:
+        json.dump({"global": {"enforce_reviewer_tier_floor": False, "allow_same_family_fallback": True}, "models": {}}, gf)
+    core._validate_staged_json_file("role-policy.json", good_staged)
+
+    # Roundtrip toggle & MCP CUSTOMIZE_ACTION_SCHEMAS docs check
+    saved_gp = core.set_global_role_policy(
+        {"enforce_reviewer_tier_floor": False, "allow_same_family_fallback": False},
+        state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s,
+    )
+    assert saved_gp["global"]["enforce_reviewer_tier_floor"] is False
+    assert saved_gp["global"]["allow_same_family_fallback"] is False
+    reloaded_gp = core.load_role_policy(state_dir=cr_sdir)["global"]
+    assert reloaded_gp["enforce_reviewer_tier_floor"] is False and reloaded_gp["allow_same_family_fallback"] is False
+    import mcp_server as _mcp_srv
+    gp_schema_params = _mcp_srv.CUSTOMIZE_ACTION_SCHEMAS["set_global_policy"]["params"]
+    assert "enforce_reviewer_tier_floor?" in gp_schema_params and "allow_same_family_fallback?" in gp_schema_params, gp_schema_params
+
+    # 8i. Critic-caught regressions:
+    # (1) _same_family_rep_rank must rank managed & distinct model_id != author_model_id ahead of hidden_in_t3
+    #     so a hidden eligible managed peer beats visible self-review of the author model.
+    same_fam_models = [
+        {
+            "key": "openai:gpt-author", "model_id": "gpt-author", "instance_id": "openai",
+            "instance_display_name": "OpenAI", "family": "openai", "capability_tier": 3,
+            "enabled": True, "can_delegate": True, "disqualified_from_review": False,
+            "quota_snoozed": False, "hidden_in_t3": False, "sources": ["routing.toml"],
+            "provider_priority": 10, "subscription_tier": "premium", "max_input_k": 200, "telemetry_7d": {},
+        },
+        {
+            "key": "openai:gpt-hidden-peer", "model_id": "gpt-hidden-peer", "instance_id": "openai",
+            "instance_display_name": "OpenAI", "family": "openai", "capability_tier": 3,
+            "enabled": True, "can_delegate": True, "disqualified_from_review": False,
+            "quota_snoozed": False, "hidden_in_t3": True, "sources": ["routing.toml"],
+            "provider_priority": 10, "subscription_tier": "premium", "max_input_k": 200, "telemetry_7d": {},
+        },
+    ]
+    sel_8i = core._select_cross_family_reviewers(
+        same_fam_models, {}, None, "openai", max_critics=1, high_risk=False,
+        author_tier=3, author_model_id="gpt-author", enforce_tier_floor=True, allow_same_family_fallback=True,
+    )
+    assert len(sel_8i) == 1 and sel_8i[0]["model_id"] == "gpt-hidden-peer" and sel_8i[0]["_same_family_fallback"] is True, sel_8i
+
+    # (2) Reverification clears stale ticket alt_reviewer / alt_review_critics when a standard-risk
+    #     same-family fallback is followed by a high-risk revision with zero eligible cross-family critics.
+    core.set_global_role_policy(
+        {"enforce_reviewer_tier_floor": True, "allow_same_family_fallback": True},
+        state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s,
+    )
+    with open(cr_t3s, "w", encoding="utf-8") as f:
+        json.dump({
+            "providerInstances": {
+                "codex": {"driver": "codex", "displayName": "Codex Main", "enabled": True},
+                "antigravity": {"driver": "antigravity", "displayName": "AG Primary", "enabled": False},
+                "claude": {"driver": "claude", "displayName": "Claude Pro", "enabled": False},
+                "opencode": {"driver": "opencode", "displayName": "OpenCode", "enabled": False},
+            }
+        }, f)
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [{"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["high"]}]}]},
+    ]}, state_dir=cr_sdir, t3_settings_path=cr_t3s)
+    # Pass 1: standard-risk diff (>40 lines, non-sensitive) gets same-family fallback and records alt_reviewer on ticket
+    with open(os.path.join(cr_repo, "helper_8i.py"), "w", encoding="utf-8") as wf:
+        wf.write("".join(f"def fn_{i}():\n    return {i}\n" for i in range(25)))
+    t_8i = {
+        "task_id": "cr-8i-reverify", "root_task_id": "cr-8i-reverify", "created_at": now_iso, "attempt": 1,
+        "caller_model": "codex:gpt-6.3-astra", "goal": "Reverify transition test",
+        "mode": "edit", "role": "BUILDER", "domain": "backend",
+        "instance_id": "codex", "t3_provider": "codex", "model_id": "gpt-6.3-astra",
+        "family": "openai", "capability_tier": 3, "effort": "high", "channel": "t3-subscriptions",
+        "allow_globs": ["helper_8i.py", "auth_8i.py"], "deny_globs": [], "frozen_globs": [],
+        "acceptance_criteria": ["Clear stale reviewer"], "non_goals": [], "verify_cmds": [],
+        "repo_root": cr_repo, "base_sha": base_sha_8f, "pre_dirty": {},
+    }
+    core.save_ticket(cr_sdir, t_8i)
+    v_8i_std = core.verify_locked_task(
+        "cr-8i-reverify", repo_path=cr_repo, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s
+    )
+    assert v_8i_std["passed"] is True and v_8i_std["same_family_fallback"] is True, v_8i_std
+    t_after_std = core.load_ticket(cr_sdir, "cr-8i-reverify")
+    assert t_after_std.get("alt_reviewer") and t_after_std.get("alt_review_critics"), t_after_std
+
+    # Pass 2: revise to high-risk auth file with zero cross-family candidates -> stale reviewer must be cleared!
+    os.remove(os.path.join(cr_repo, "helper_8i.py"))
+    with open(os.path.join(cr_repo, "auth_8i.py"), "w", encoding="utf-8") as wf:
+        wf.write("def check_token(tok):\n    return tok == 'ok'\n")
+    v_8i_hr = core.verify_locked_task(
+        "cr-8i-reverify", repo_path=cr_repo, state_dir=cr_sdir, runtime_dir=rdir, t3_settings_path=cr_t3s
+    )
+    assert v_8i_hr["passed"] is True and v_8i_hr["cross_family_unavailable"] is True, v_8i_hr
+    assert "alt_reviewer" not in v_8i_hr and "alt_review_critics" not in v_8i_hr, v_8i_hr
+    t_after_hr = core.load_ticket(cr_sdir, "cr-8i-reverify")
+    assert "alt_reviewer" not in t_after_hr and "alt_review_critics" not in t_after_hr, t_after_hr
+    os.remove(os.path.join(cr_repo, "auth_8i.py"))
 finally:
     shutil.rmtree(cr_root, ignore_errors=True)
 PYEOF

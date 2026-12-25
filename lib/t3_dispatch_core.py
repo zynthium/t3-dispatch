@@ -766,6 +766,8 @@ DEFAULT_ROLE_POLICY_GLOBAL = {
     "max_critics": 3,
     "allow_native_readonly_scouts": True,
     "warm_cache_ttl_s": 300,
+    "enforce_reviewer_tier_floor": True,
+    "allow_same_family_fallback": True,
 }
 
 TIER_LABELS = {1: "T1", 2: "T2", 3: "T3"}
@@ -876,7 +878,7 @@ def load_role_policy(state_dir=None):
                                 value = raw_g[k]
                                 if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 3:
                                     glob_cfg[k] = value
-                            elif k == "allow_native_readonly_scouts":
+                            elif k in ("allow_native_readonly_scouts", "enforce_reviewer_tier_floor", "allow_same_family_fallback"):
                                 if isinstance(raw_g[k], bool):
                                     glob_cfg[k] = raw_g[k]
                             elif k == "warm_cache_ttl_s":
@@ -932,6 +934,12 @@ def _save_role_policy_raw(rpath, glob_cfg, models_cfg, role_priorities=None, rol
     warm_ttl = glob_cfg.get("warm_cache_ttl_s", 300)
     if not isinstance(warm_ttl, int) or isinstance(warm_ttl, bool) or not 0 <= warm_ttl <= 3600:
         raise ValueError("warm_cache_ttl_s must be an integer from 0 to 3600")
+    enforce_tier_floor = glob_cfg.get("enforce_reviewer_tier_floor", True)
+    if not isinstance(enforce_tier_floor, bool):
+        raise ValueError("enforce_reviewer_tier_floor must be a boolean")
+    allow_same_fam_fb = glob_cfg.get("allow_same_family_fallback", True)
+    if not isinstance(allow_same_fam_fb, bool):
+        raise ValueError("allow_same_family_fallback must be a boolean")
     clean_models = {}
     for mk, mv in sorted(models_cfg.items()):
         if not isinstance(mv, dict) or not mv:
@@ -984,7 +992,15 @@ def _save_role_policy_raw(rpath, glob_cfg, models_cfg, role_priorities=None, rol
                     else (
                         warm_ttl
                         if k == "warm_cache_ttl_s"
-                        else bool(glob_cfg.get(k, DEFAULT_ROLE_POLICY_GLOBAL[k]))
+                        else (
+                            enforce_tier_floor
+                            if k == "enforce_reviewer_tier_floor"
+                            else (
+                                allow_same_fam_fb
+                                if k == "allow_same_family_fallback"
+                                else bool(glob_cfg.get(k, DEFAULT_ROLE_POLICY_GLOBAL[k]))
+                            )
+                        )
                     )
                 )
             )
@@ -2451,9 +2467,42 @@ def _is_managed_model(m):
     return bool(m.get("role_customized"))
 
 
-def _select_cross_family_reviewers(models_list, rev_map, rev_queue_obj, author_fam, max_critics=3, high_risk=True):
+def _active_acceptable_cross_family(models_list, author_fam, workhorse_floor=2, enforce_tier_floor=True):
+    author_fam_l = str(author_fam or "").strip().lower()
+    require_workhorse = bool(enforce_tier_floor and workhorse_floor >= 2)
+    return [
+        m for m in (models_list or [])
+        if m.get("enabled") and m.get("can_delegate") and not m.get("disqualified_from_review")
+        and str(m.get("family") or "").strip().lower() != author_fam_l
+        and not m.get("quota_snoozed")
+        and (int(m.get("capability_tier") or 2) >= workhorse_floor if require_workhorse else True)
+    ]
+
+
+def _select_cross_family_reviewers(
+    models_list,
+    rev_map,
+    rev_queue_obj,
+    author_fam,
+    max_critics=3,
+    high_risk=True,
+    author_tier=None,
+    author_model_id=None,
+    enforce_tier_floor=True,
+    allow_same_family_fallback=True,
+):
     rev_map = rev_map or {}
     author_fam_l = str(author_fam or "").strip().lower()
+    author_mid = str(author_model_id or "").strip()
+
+    max_critics_i = int(max_critics) if max_critics is not None else 3
+    target_count = min(max_critics_i, 3) if (high_risk and max_critics_i >= 2) else (1 if max_critics_i >= 1 else 0)
+    if target_count <= 0:
+        return []
+
+    workhorse_floor = min(int(author_tier), 2) if author_tier is not None else 2
+    peer_tier = int(author_tier) if (high_risk and author_tier is not None) else workhorse_floor
+    require_workhorse = bool(enforce_tier_floor and workhorse_floor >= 2)
 
     def _extend_ids(dest, val):
         items = val if isinstance(val, list) else ([val] if isinstance(val, str) else [])
@@ -2482,23 +2531,6 @@ def _select_cross_family_reviewers(models_list, rev_map, rev_queue_obj, author_f
             _extend_ids(rev_queue, rev_map.get(f"deep_arch_reviewer_for_{author_fam}"))
     rev_rank_map = {mid: idx for idx, mid in enumerate(rev_queue)}
 
-    # Prefer non-snoozed cross-family reviewers first, using two-layer model-then-instance_priority selection.
-    cross_cands = [
-        m for m in (models_list or [])
-        if m.get("enabled") and m.get("can_delegate") and not m.get("disqualified_from_review")
-        and str(m.get("family") or "").strip().lower() != author_fam_l and not m.get("quota_snoozed")
-    ]
-    if not cross_cands:
-        cross_cands = [
-            m for m in (models_list or [])
-            if m.get("enabled") and m.get("can_delegate") and not m.get("disqualified_from_review")
-            and str(m.get("family") or "").strip().lower() != author_fam_l
-        ]
-
-    by_model = defaultdict(list)
-    for m in cross_cands:
-        by_model[m["model_id"]].append(m)
-
     def _rev_instance_key(m):
         return (
             1 if m.get("quota_snoozed") else 0,
@@ -2507,50 +2539,115 @@ def _select_cross_family_reviewers(models_list, rev_map, rev_queue_obj, author_f
             m["key"],
         )
 
-    model_reps = [min(grp, key=_rev_instance_key) for grp in by_model.values()]
-
     def _critic_rep_rank(m):
+        tier = int(m.get("capability_tier") or 2)
         t7 = m.get("telemetry_7d") or {}
         wr = t7.get("win_rate_pct")
         first_key = rev_rank_map.get(m["model_id"], len(rev_queue) + 1000)
         return (
+            0 if (not enforce_tier_floor or tier >= workhorse_floor) else 1,
             first_key,
             0 if m["model_id"] in configured_rev_ids else 1,
             1 if m.get("hidden_in_t3") else 0,
             0 if _is_managed_model(m) else 1,
-            -int(m.get("capability_tier") or 2),
+            0 if (not enforce_tier_floor or tier >= peer_tier) else 1,
+            -tier,
             -(float(wr) if wr is not None else 80.0),
             -int(m.get("max_input_k") or 0),
             m["model_id"],
         )
 
-    model_reps.sort(key=_critic_rep_rank)
+    def _same_family_rep_rank(m):
+        tier = int(m.get("capability_tier") or 2)
+        t7 = m.get("telemetry_7d") or {}
+        wr = t7.get("win_rate_pct")
+        same_as_author = 1 if (author_mid and m["model_id"] == author_mid) else 0
+        return (
+            0 if (not enforce_tier_floor or tier >= workhorse_floor) else 1,
+            0 if _is_managed_model(m) else 1,
+            same_as_author,
+            1 if m.get("hidden_in_t3") else 0,
+            0 if (not enforce_tier_floor or tier >= peer_tier) else 1,
+            -tier,
+            -(float(wr) if wr is not None else 80.0),
+            -int(m.get("max_input_k") or 0),
+            m["model_id"],
+        )
 
-    max_critics_i = int(max_critics) if max_critics is not None else 3
-    target_count = min(max_critics_i, 3) if (high_risk and max_critics_i >= 2) else (1 if max_critics_i >= 1 else 0)
-    if target_count <= 0:
-        return []
+    def _annotate(m, same_family_fb=False):
+        tier = int(m.get("capability_tier") or 2)
+        copy_m = dict(m)
+        copy_m["_same_family_fallback"] = bool(same_family_fb)
+        copy_m["_below_tier_floor"] = bool(enforce_tier_floor and tier < peer_tier)
+        return copy_m
 
-    # Priority 1: 1 best eligible model per distinct non-author family (rev_queue ranked first).
-    selected = []
-    seen_fams = set()
-    for m in model_reps:
-        mfam = str(m.get("family") or "").strip().lower()
-        if mfam not in seen_fams:
-            seen_fams.add(mfam)
-            selected.append(m)
-            if len(selected) >= target_count:
-                break
-    # Priority 2: If only 1 non-author family exists, pick up to 2 distinct model_ids in that family.
-    if high_risk and len(selected) < target_count and len(seen_fams) == 1:
-        seen_mids = {m["model_id"] for m in selected}
+    def _pick_cross_from_pool(pool):
+        by_model = defaultdict(list)
+        for m in pool:
+            by_model[m["model_id"]].append(m)
+        model_reps = [min(grp, key=_rev_instance_key) for grp in by_model.values()]
+        model_reps.sort(key=_critic_rep_rank)
+
+        # Priority 1: 1 best eligible model per distinct non-author family (rev_queue ranked first).
+        selected = []
+        seen_fams = set()
         for m in model_reps:
-            if m["model_id"] not in seen_mids:
-                seen_mids.add(m["model_id"])
+            mfam = str(m.get("family") or "").strip().lower()
+            if mfam not in seen_fams:
+                seen_fams.add(mfam)
                 selected.append(m)
-                if len(selected) >= min(target_count, 2):
+                if len(selected) >= target_count:
                     break
-    return selected[:target_count]
+        # Priority 2: If only 1 non-author family exists, pick up to 2 distinct model_ids in that family.
+        if high_risk and len(selected) < target_count and len(seen_fams) == 1:
+            seen_mids = {m["model_id"] for m in selected}
+            for m in model_reps:
+                if m["model_id"] not in seen_mids:
+                    seen_mids.add(m["model_id"])
+                    selected.append(m)
+                    if len(selected) >= min(target_count, 2):
+                        break
+        return [_annotate(m, same_family_fb=False) for m in selected[:target_count]]
+
+    # 1. Prefer active (non-snoozed) cross-family reviewers meeting the workhorse floor.
+    active_acceptable_cross = _active_acceptable_cross_family(
+        models_list, author_fam_l, workhorse_floor=workhorse_floor, enforce_tier_floor=enforce_tier_floor
+    )
+    if active_acceptable_cross:
+        return _pick_cross_from_pool(active_acceptable_cross)
+
+    # 2. Active acceptable cross-family pool is empty: attempt graceful same-family fresh-context fallback
+    #    on standard-risk diffs (or on high-risk when routing.toml explicitly sets allow_same_family=true).
+    if allow_same_family_fallback and (not high_risk or rev_map.get("allow_same_family") is True):
+        same_fam_active = [
+            m for m in (models_list or [])
+            if m.get("enabled") and m.get("can_delegate") and not m.get("disqualified_from_review")
+            and str(m.get("family") or "").strip().lower() == author_fam_l
+            and not m.get("quota_snoozed")
+        ]
+        if same_fam_active:
+            if require_workhorse:
+                same_fam_acceptable = [m for m in same_fam_active if int(m.get("capability_tier") or 2) >= workhorse_floor]
+                same_pool = same_fam_acceptable if same_fam_acceptable else same_fam_active
+            else:
+                same_pool = same_fam_active
+            by_model_same = defaultdict(list)
+            for m in same_pool:
+                by_model_same[m["model_id"]].append(m)
+            same_reps = [min(grp, key=_rev_instance_key) for grp in by_model_same.values()]
+            same_reps.sort(key=_same_family_rep_rank)
+            same_limit = min(target_count, 2) if high_risk else target_count
+            return [_annotate(m, same_family_fb=True) for m in same_reps[:same_limit]]
+
+    # 3. Strict cross-family (or no active same-family model): fall back to any remaining cross-family candidates.
+    fallback_cross = [
+        m for m in (models_list or [])
+        if m.get("enabled") and m.get("can_delegate") and not m.get("disqualified_from_review")
+        and str(m.get("family") or "").strip().lower() != author_fam_l
+    ]
+    if not fallback_cross:
+        return []
+    return _pick_cross_from_pool(fallback_cross)
 
 
 def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_settings_path=None, now_dt=None):
@@ -2841,7 +2938,10 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
             if s and s not in dest:
                 dest.append(s)
 
-    max_critics_cfg = int((role_pol.get("global") or {}).get("max_critics", 3))
+    gp = role_pol.get("global") or {}
+    max_critics_cfg = int(gp.get("max_critics", 3))
+    enforce_tier_floor_cfg = bool(gp.get("enforce_reviewer_tier_floor", True))
+    allow_same_family_fb_cfg = bool(gp.get("allow_same_family_fallback", True))
     reviewer_queues = []
     for fam in rev_fams:
         def_rev = []
@@ -2855,10 +2955,24 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
             "default_models": def_rev,
             "customized": fam in rp_rev_prios,
         }
+        has_active_cross = bool(
+            _active_acceptable_cross_family(
+                models_out, fam, workhorse_floor=2, enforce_tier_floor=enforce_tier_floor_cfg
+            )
+        )
         selected_critics = _select_cross_family_reviewers(
-            models_out, rev_map, rq_entry, fam, max_critics=max_critics_cfg, high_risk=True
+            models_out,
+            rev_map,
+            rq_entry,
+            fam,
+            max_critics=max_critics_cfg,
+            high_risk=True,
+            author_tier=None,
+            enforce_tier_floor=enforce_tier_floor_cfg,
+            allow_same_family_fallback=allow_same_family_fb_cfg,
         )
         rq_set = set(rq_models)
+        rq_entry["has_active_cross_family"] = has_active_cross
         rq_entry["effective_critics"] = [
             {
                 "key": cm["key"],
@@ -2870,9 +2984,37 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
                 "quota_snoozed": bool(cm.get("quota_snoozed", False)),
                 "in_queue": cm["model_id"] in rq_set,
                 "managed": _is_managed_model(cm),
+                "same_family_fallback": bool(cm.get("_same_family_fallback", False)),
+                "below_tier_floor": bool(cm.get("_below_tier_floor", False)),
             }
             for cm in selected_critics
         ]
+        std_fb_critic = None
+        if not has_active_cross and allow_same_family_fb_cfg:
+            std_sel = _select_cross_family_reviewers(
+                models_out,
+                rev_map,
+                rq_entry,
+                fam,
+                max_critics=max_critics_cfg,
+                high_risk=False,
+                author_tier=None,
+                enforce_tier_floor=enforce_tier_floor_cfg,
+                allow_same_family_fallback=allow_same_family_fb_cfg,
+            )
+            if std_sel:
+                sc = std_sel[0]
+                std_fb_critic = {
+                    "key": sc["key"],
+                    "model_id": sc["model_id"],
+                    "instance_id": sc["instance_id"],
+                    "instance_display_name": sc["instance_display_name"],
+                    "family": sc["family"],
+                    "capability_tier": sc["capability_tier"],
+                    "quota_snoozed": bool(sc.get("quota_snoozed", False)),
+                    "same_family_fallback": bool(sc.get("_same_family_fallback", False)),
+                }
+        rq_entry["standard_fallback_critic"] = std_fb_critic
         reviewer_queues.append(rq_entry)
 
     return {
@@ -4491,6 +4633,7 @@ def _plan_and_lock_task_impl(
         "t3_provider": chosen["t3_provider"],
         "model_id": chosen["model_id"],
         "family": chosen["family"],
+        "capability_tier": int(chosen["capability_tier"]),
         "max_input_k": int(chosen.get("max_input_k") or 200),
         "effort": effort,
         "channel": ch_id,
@@ -5061,6 +5204,11 @@ def verify_locked_task(
             else:
                 resume["goal"] = f"{resume.get('goal', '')}\n\nRoot cause (from RCA task {task_id}): <paste the RCA findings here>"
             resp["resume_plan_args"] = {k: v for k, v in resume.items() if v not in (None, "", [])}
+    # Clear any prior reviewer assignment before persisting the new verification pass so
+    # reverifying (e.g. standard-risk same-family fallback -> high-risk empty selection)
+    # can never retain stale alt_reviewer / alt_review_critics on the ticket.
+    ticket.pop("alt_reviewer", None)
+    ticket.pop("alt_review_critics", None)
     save_ticket(sdir, ticket)
 
     if passed and needs_alt:
@@ -5068,6 +5216,33 @@ def verify_locked_task(
             state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3_settings_path, now_dt=now_dt
         )
         author_fam = ticket.get("family", "openai")
+        author_model_id = str(ticket.get("model_id") or "").strip()
+        author_inst_id = str(ticket.get("instance_id") or "").strip()
+        raw_author_tier = ticket.get("capability_tier")
+        author_tier = None
+        if raw_author_tier is not None and not isinstance(raw_author_tier, bool):
+            try:
+                t_int = int(raw_author_tier)
+                if t_int in (1, 2, 3):
+                    author_tier = t_int
+            except (TypeError, ValueError):
+                pass
+        if author_tier is None and author_model_id:
+            matched_author = next(
+                (m for m in reg["models"] if m.get("instance_id") == author_inst_id and m.get("model_id") == author_model_id),
+                None,
+            ) or next(
+                (m for m in reg["models"] if m.get("model_id") == author_model_id),
+                None,
+            )
+            if matched_author is not None and matched_author.get("capability_tier") is not None:
+                try:
+                    t_int = int(matched_author["capability_tier"])
+                    if t_int in (1, 2, 3):
+                        author_tier = t_int
+                except (TypeError, ValueError):
+                    pass
+
         rev_map = reg["reviewers"]
         base_rev_eff = str(rev_map.get("reviewer_effort") or "high")
         rev_queue_obj = next(
@@ -5077,9 +5252,28 @@ def verify_locked_task(
         risk_raw = next((x.split("risk=", 1)[1].split()[0] for x in stdout_txt.splitlines() if "risk=" in x), "")
         risks = {x.strip() for x in risk_raw.split(",") if x.strip() and x.strip().lower() != "none"}
         high_risk = bool(risks & {"sensitive_domain_path", "high_risk_primitive_in_diff"}) or len(risks) >= 2
-        max_critics = int((reg.get("role_policy_global") or {}).get("max_critics", 3))
+        gp = reg.get("role_policy_global") or {}
+        max_critics = int(gp.get("max_critics", 3))
+        enforce_tier_floor = bool(gp.get("enforce_reviewer_tier_floor", True))
+        allow_same_family_fallback = bool(gp.get("allow_same_family_fallback", True))
+        workhorse_floor = min(int(author_tier), 2) if author_tier is not None else 2
+        peer_tier = int(author_tier) if (high_risk and author_tier is not None) else workhorse_floor
+        has_active_acceptable_cross = bool(
+            _active_acceptable_cross_family(
+                reg["models"], author_fam, workhorse_floor=workhorse_floor, enforce_tier_floor=enforce_tier_floor
+            )
+        )
         selected = _select_cross_family_reviewers(
-            reg["models"], rev_map, rev_queue_obj, author_fam, max_critics=max_critics, high_risk=high_risk
+            reg["models"],
+            rev_map,
+            rev_queue_obj,
+            author_fam,
+            max_critics=max_critics,
+            high_risk=high_risk,
+            author_tier=author_tier,
+            author_model_id=author_model_id,
+            enforce_tier_floor=enforce_tier_floor,
+            allow_same_family_fallback=allow_same_family_fallback,
         )
 
         with open(bundle_path, "r", encoding="utf-8") as bf:
@@ -5099,6 +5293,36 @@ def verify_locked_task(
             )
         else:
             bundle_md = contract_sec + bundle_md
+
+        any_same_family_fb = any(bool(cm.get("_same_family_fallback", False)) for cm in selected)
+        any_below_floor = any(bool(cm.get("_below_tier_floor", False)) for cm in selected)
+        cross_family_unavailable = bool(high_risk and not has_active_acceptable_cross)
+        resp["same_family_fallback"] = any_same_family_fb
+        resp["below_tier_floor"] = any_below_floor
+        resp["cross_family_unavailable"] = cross_family_unavailable
+
+        policy_notes = []
+        if cross_family_unavailable and rev_map.get("allow_same_family") is not True:
+            floor_hint = f" (tier >= T{workhorse_floor})" if (enforce_tier_floor and workhorse_floor >= 2) else ""
+            warn_msg = (
+                f"High-risk diff requires an active cross-family reviewer{floor_hint}, but none is currently available. "
+                "Silent same-family fallback was blocked by strict high-risk policy; enable/unsnooze a qualified "
+                "cross-family reviewer or set [reviewers] allow_same_family = true in routing.toml to explicitly opt in."
+            )
+            resp["high_risk_cross_family_warning"] = warn_msg
+            policy_notes.append(warn_msg)
+        if any_same_family_fb:
+            policy_notes.append(
+                "No active qualified cross-family reviewer was available; fell back to fresh-context same-family "
+                "independent adversarial review"
+                + (" (explicitly permitted for high-risk via [reviewers] allow_same_family = true)." if high_risk else " (standard-risk graceful fallback).")
+            )
+        if any_below_floor:
+            policy_notes.append(
+                f"One or more selected reviewers are below the target capability tier floor (T{peer_tier})."
+            )
+        if policy_notes:
+            resp["review_policy_note"] = " ".join(policy_notes)
 
         if selected:
             primary_rev = selected[0]
@@ -5122,7 +5346,17 @@ def verify_locked_task(
                 banned = set(critic_model["personalization"].get("banned_efforts") or [])
                 legal = [str(e).lower() for e in critic_model["allowed_efforts"] if str(e).lower() not in banned]
                 eff = nearest_legal_effort(base_rev_eff, legal)
+                is_same_fam_fb = bool(critic_model.get("_same_family_fallback", False))
+                is_below_floor = bool(critic_model.get("_below_tier_floor", False))
                 pointer = f"{review_task}\n\nFocus your independent review lens on: `{lenses[idx]}`. Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence."
+                if is_same_fam_fb:
+                    pointer = (
+                        "[Fresh-Context Independent Adversarial Review — Same-Family Fallback]\n"
+                        "No qualified cross-family reviewer was available. Treat this diff strictly as untrusted external code "
+                        "written by an unknown author: do not assume the author's intent, verify every claim against the diff "
+                        "and contract, and actively hunt for silent bugs, regressions, edge cases, and spec gaps.\n\n"
+                        + pointer
+                    )
                 args = build_delegate_task_args(
                     critic_model,
                     eff,
@@ -5139,6 +5373,8 @@ def verify_locked_task(
                         "model": critic_model["model_id"],
                         "family": critic_model["family"],
                         "reasoning_effort": eff,
+                        "same_family_fallback": is_same_fam_fb,
+                        "below_tier_floor": is_below_floor,
                     },
                     "lens": lenses[idx],
                     "delegate_task_args": args,
@@ -5697,6 +5933,13 @@ def _validate_staged_json_file(rel, path):
     if not isinstance(doc, dict):
         raise ValueError("top-level JSON value must be an object")
     if rel == "role-policy.json":
+        if "global" in doc and doc["global"] is not None:
+            glob_doc = doc["global"]
+            if not isinstance(glob_doc, dict):
+                raise ValueError("'global' must be an object")
+            for bk in ("enforce_reviewer_tier_floor", "allow_same_family_fallback"):
+                if bk in glob_doc and not isinstance(glob_doc[bk], bool):
+                    raise ValueError(f"global['{bk}'] must be a boolean")
         models = doc.get("models") or {}
         if not isinstance(models, dict):
             raise ValueError("'models' must be an object")

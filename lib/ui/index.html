@@ -88,6 +88,8 @@
               <label><input type="checkbox" id="pol-t2-readonly-t3" data-action="save-global-policy"> 允许 T2 主力呼叫 T3 旗舰做只读终验 / DEEP_RCA 深审</label>
               <label><input type="checkbox" id="pol-block-unknown" data-action="save-global-policy"> 硬拦截未授权或未知主控模型</label>
               <label><input type="checkbox" id="pol-native-scouts" data-action="save-global-policy"> 允许 BUILDER / DEEP_RCA 使用只读原生侦察</label>
+              <label for="pol-reviewer-tier-floor"><input type="checkbox" id="pol-reviewer-tier-floor" data-action="save-global-policy"> 终验能力下限（优先同/高梯队评委，避免弱 T1 审强模型）</label>
+              <label for="pol-same-family-fallback"><input type="checkbox" id="pol-same-family-fallback" data-action="save-global-policy"> 常规改动跨家族不可用时允许同家族全新上下文降级兜底（高风险仍强跨家族）</label>
               <label>跨家族终验评审数
                 <select id="pol-max-critics" data-action="save-global-policy" class="inline-select">
                   <option value="1">1</option>

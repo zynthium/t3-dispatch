@@ -139,7 +139,16 @@ CUSTOMIZE_ACTION_SCHEMAS = {
         "params": {"can_orchestrate?": "bool", "can_delegate?": "bool", "capability_tier?": "1|2|3", "reset_default?": "bool"},
     },
     "set_global_policy": {
-        "params": {"forbid_uphill_edit?": "bool", "allow_t2_readonly_t3?": "bool", "block_unknown_caller?": "bool", "max_critics?": "int 1..3", "allow_native_readonly_scouts?": "bool", "warm_cache_ttl_s?": "int 0..3600 (default 300; 0 disables)"},
+        "params": {
+            "forbid_uphill_edit?": "bool",
+            "allow_t2_readonly_t3?": "bool",
+            "block_unknown_caller?": "bool",
+            "max_critics?": "int 1..3",
+            "allow_native_readonly_scouts?": "bool",
+            "warm_cache_ttl_s?": "int 0..3600 (default 300; 0 disables)",
+            "enforce_reviewer_tier_floor?": "bool (default true)",
+            "allow_same_family_fallback?": "bool (default true)",
+        },
     },
     "set_role_priority": {
         "target": "SCANNER|MAPPER|BUILDER|DEEP_RCA|VISUAL_DATA|ALL",
