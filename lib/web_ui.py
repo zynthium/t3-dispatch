@@ -145,6 +145,15 @@ def create_handler(csrf_token, ui_root):
                         self._send_json(200, {"ok": True, "prompt": saved})
                     return
 
+                if parsed.path == "/api/quirk":
+                    if body.get("delete"):
+                        rem = core.delete_quirk(str(body.get("id") or ""))
+                        self._send_json(200, {"ok": True, "remaining": rem})
+                    else:
+                        saved = core.upsert_quirk(body)
+                        self._send_json(200, {"ok": True, "quirk": saved})
+                    return
+
                 if parsed.path == "/api/channel":
                     saved_ch = core.upsert_channel(body)
                     self._send_json(200, {"ok": True, "channel": saved_ch})

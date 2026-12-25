@@ -430,6 +430,12 @@ try:
         "role-queues",
         "reviewer-queues",
         "model-dialog",
+        "md-tab-quirks",
+        "md-pane-quirks",
+        "md-effective-summary",
+        "pm-def-eff",
+        "pm-ban-eff-group",
+        "tbody-quirks",
         "dnd-live",
     ):
         assert needle in html, f"Missing expected UI token in index.html: {needle}"
@@ -479,6 +485,7 @@ try:
         "/api/reviewer-priorities",
         "/api/instance-priorities",
         "/api/model-provider-priorities",
+        "/api/quirk",
         "自定账号",
         "setPointerCapture",
         "moveBefore",
@@ -502,6 +509,11 @@ try:
     assert inst_map["codex"]["display_name"] == "codex", inst_map["codex"]
     mod_map = {m["key"]: m for m in st["data"]["models"]}
     assert mod_map["claudex:deepseek-v4.1"]["instance_display_name"] == "Claude Relay", mod_map["claudex:deepseek-v4.1"]
+    astra_prof = mod_map["codex:gpt-6.3-astra"]["personalization"]
+    for prov_key in ("base_domain_strengths", "base_banned_efforts", "matched_prompts", "matched_quirks"):
+        assert prov_key in astra_prof, (prov_key, astra_prof)
+    assert "ts-frontend" in astra_prof["base_domain_strengths"], astra_prof["base_domain_strengths"]
+    assert any(q["id"] == "gpt6-anchor-discipline" for q in astra_prof["matched_quirks"]), astra_prof["matched_quirks"]
 
     # 3. Unauthenticated POST without X-T3-Token must return 403 Forbidden!
     req_no_csrf = urllib.request.Request(
@@ -686,7 +698,19 @@ try:
     assert gp_state["max_critics"] == 2 and gp_state["allow_native_readonly_scouts"] is False, gp_state
     assert "pol-native-scouts" in html and "pol-max-critics" in html
 
-    # 6. Valid authenticated POST /api/model-prompt
+    # 6. Valid authenticated POST /api/model-prompt + default_effort roundtrip
+    req_bad_eff = urllib.request.Request(
+        f"{url}/api/model-prompt",
+        data=json.dumps({"target": "codex:gpt-6.3-astra", "default_effort": "bogus"}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-T3-Token": token},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req_bad_eff, timeout=5)
+        raise AssertionError("Expected 400 on invalid default_effort in /api/model-prompt!")
+    except urllib.error.HTTPError as herr:
+        assert herr.code == 400, herr.code
+
     res_ok = ui_post("/api/model-prompt", {
         "target": "claudex:gpt-6.2-relay",
         "status": "trial",
@@ -695,6 +719,174 @@ try:
         "preferred_domains": ["sql-migration"],
     })
     assert res_ok["ok"] is True
+
+    res_eff = ui_post("/api/model-prompt", {
+        "target": "codex:gpt-6.3-astra",
+        "status": "active",
+        "ttl_days": 30,
+        "edit_prompt": "Prefer strict TypeScript narrowing over casts.",
+        "preferred_domains": ["ts-frontend", "web-ui-fullstack"],
+        "avoid_domains": ["multimodal-pdf"],
+        "default_effort": "high",
+        "banned_efforts": ["low"],
+        "notes": "Roundtrip effort & domain test",
+    })
+    assert res_eff["ok"] is True and res_eff["prompt"]["default_effort"] == "high", res_eff
+    st_eff = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]
+    astra_eff = next(m for m in st_eff["models"] if m["key"] == "codex:gpt-6.3-astra")
+    assert astra_eff["personalization"]["default_effort_override"] == "high", astra_eff["personalization"]
+    assert "multimodal-pdf" in astra_eff["personalization"]["avoid_domains"], astra_eff["personalization"]
+    assert "low" in astra_eff["personalization"]["banned_efforts"], astra_eff["personalization"]
+    assert any(p["target"] == "codex:gpt-6.3-astra" and p["default_effort"] == "high" for p in astra_eff["personalization"]["matched_prompts"]), astra_eff["personalization"]
+
+    # Explicit clear of default_effort roundtrip
+    res_eff_clr = ui_post("/api/model-prompt", {
+        "id": res_eff["prompt"]["id"],
+        "target": "codex:gpt-6.3-astra",
+        "status": "active",
+        "ttl_days": 30,
+        "edit_prompt": "Prefer strict TypeScript narrowing over casts.",
+        "preferred_domains": ["ts-frontend"],
+        "avoid_domains": [],
+        "default_effort": "",
+        "banned_efforts": [],
+        "notes": "Cleared default_effort",
+    })
+    assert res_eff_clr["ok"] is True and res_eff_clr["prompt"]["default_effort"] == "", res_eff_clr
+    st_eff2 = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]
+    astra_eff2 = next(m for m in st_eff2["models"] if m["key"] == "codex:gpt-6.3-astra")
+    assert astra_eff2["personalization"]["default_effort_override"] == "", astra_eff2["personalization"]
+    ui_post("/api/model-prompt", {"delete": True, "id": res_eff["prompt"]["id"]})
+
+    # 6b. POST /api/quirk CSRF 403, validation 400, CRUD, toggle, comment preservation & quirks/*.toml dir mode
+    req_quirk_unauth = urllib.request.Request(
+        f"{url}/api/quirk",
+        data=json.dumps({"model": "gpt-6.3-astra", "rule": "Unauth test"}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req_quirk_unauth, timeout=5)
+        raise AssertionError("Expected 403 on unauthenticated /api/quirk!")
+    except urllib.error.HTTPError as herr:
+        assert herr.code == 403, herr.code
+
+    for invalid_q in (
+        {"model": "", "rule": "Missing model"},
+        {"model": "gpt-6.3-astra", "rule": ""},
+        {"model": "gpt-6.3-astra", "lever": "bogus", "rule": "Bad lever"},
+        {"model": "gpt-6.3-astra", "status": "bogus", "rule": "Bad status"},
+        {"model": "all", "lever": "gate", "status": "active", "rule": "[unclosed-regex"},
+        {"model": "gpt-6.3-astra", "lever": "brief", "status": "active", "rule": " ".join(["w"] * 125)},
+    ):
+        req_q_bad = urllib.request.Request(
+            f"{url}/api/quirk",
+            data=json.dumps(invalid_q).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-T3-Token": token},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_q_bad, timeout=5)
+            raise AssertionError(f"Expected 400 on invalid /api/quirk: {invalid_q}")
+        except urllib.error.HTTPError as herr:
+            assert herr.code == 400, (invalid_q, herr.code)
+
+    # Seed comment in quirks.toml to verify comment preservation
+    quirks_toml_path = os.path.join(h1, ".config", "t3-dispatch", "quirks.toml")
+    with open(quirks_toml_path, "r", encoding="utf-8") as qf:
+        orig_q_txt = qf.read()
+    with open(quirks_toml_path, "w", encoding="utf-8") as qf:
+        qf.write("# PRESERVED_QUIRK_HEADER_COMMENT\n" + orig_q_txt)
+
+    q_gate = ui_post("/api/quirk", {
+        "id": "ui-test-gate-rule",
+        "model": "all",
+        "domain": "all",
+        "lever": "gate",
+        "status": "active",
+        "ttl_days": 30,
+        "evidence": "UI test gate regex",
+        "rule": "SKIP_ASSERT_HACK|DUMMY_PASS",
+    })
+    assert q_gate["ok"] is True and q_gate["quirk"]["lever"] == "gate", q_gate
+
+    q_brief = ui_post("/api/quirk", {
+        "id": "ui-test-brief-rule",
+        "model": "gpt-6.3-astra",
+        "domain": "all",
+        "lever": "brief",
+        "status": "trial",
+        "ttl_days": 14,
+        "evidence": "UI test brief quirk",
+        "rule": "Run targeted unit tests before finishing edits.",
+    })
+    assert q_brief["ok"] is True and q_brief["quirk"]["id"] == "ui-test-brief-rule", q_brief
+
+    st_q1 = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]
+    astra_q1 = next(m for m in st_q1["models"] if m["key"] == "codex:gpt-6.3-astra")["personalization"]
+    assert "Run targeted unit tests before finishing edits." in astra_q1["edit_rules"], astra_q1["edit_rules"]
+    assert any(q["id"] == "ui-test-gate-rule" and q["word_count"] == 0 for q in astra_q1["matched_quirks"]), astra_q1["matched_quirks"]
+    assert any(q["id"] == "ui-test-brief-rule" and q["lever"] == "brief" for q in astra_q1["matched_quirks"]), astra_q1["matched_quirks"]
+
+    # Disable brief quirk -> preserved in quirks.toml but removed from active edit_rules
+    q_dis = ui_post("/api/quirk", {"id": "ui-test-brief-rule", "status": "disabled"})
+    assert q_dis["ok"] is True and q_dis["quirk"]["status"] == "disabled" and q_dis["quirk"]["model"] == "gpt-6.3-astra", q_dis
+    st_q2 = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]
+    astra_q2 = next(m for m in st_q2["models"] if m["key"] == "codex:gpt-6.3-astra")["personalization"]
+    assert "Run targeted unit tests before finishing edits." not in astra_q2["edit_rules"], astra_q2["edit_rules"]
+
+    # Verify header comment preserved
+    with open(quirks_toml_path, "r", encoding="utf-8") as qf:
+        assert "# PRESERVED_QUIRK_HEADER_COMMENT" in qf.read()
+
+    # Delete both test quirks
+    q_del1 = ui_post("/api/quirk", {"delete": True, "id": "ui-test-brief-rule"})
+    q_del2 = ui_post("/api/quirk", {"delete": True, "id": "ui-test-gate-rule"})
+    assert q_del1["ok"] is True and q_del2["ok"] is True
+    st_q3 = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]
+    assert not any(q["id"] in ("ui-test-brief-rule", "ui-test-gate-rule") for q in st_q3["quirks"]), st_q3["quirks"]
+
+    # Direct check of quirks/*.toml directory-aware persistence + 4-rule overflow validation
+    sys.path.insert(0, os.path.join(env["T3_DISPATCH_HOME"], "lib"))
+    import t3_dispatch_core as _core
+    import tempfile
+    with tempfile.TemporaryDirectory() as qtmp:
+        qdir = os.path.join(qtmp, "quirks")
+        os.makedirs(qdir, exist_ok=True)
+        base_qf = os.path.join(qdir, "base.toml")
+        with open(base_qf, "w", encoding="utf-8") as f:
+            f.write(
+                "# BASE_DIR_COMMENT\n\n"
+                "# KEEP_BLOCK_COMMENT\n"
+                "[[quirks]]\n"
+                'id = "dir-q1"\n'
+                'model = "gpt-6.3-astra"\n'
+                'domain = "all"\n'
+                'lever = "brief"\n'
+                'status = "active"\n'
+                'created_at = "2026-12-16"\n'
+                "ttl_days = 60\n"
+                'rule = "Rule one."\n'
+            )
+        # Update existing quirk -> writes back to base.toml and keeps comments
+        _core.upsert_quirk({"id": "dir-q1", "rule": "Rule one updated."}, state_dir=qtmp, runtime_dir=env["T3_DISPATCH_HOME"])
+        assert not os.path.exists(os.path.join(qtmp, "quirks.toml")), "Must not create top-level quirks.toml when quirks/ dir exists!"
+        with open(base_qf, "r", encoding="utf-8") as f:
+            base_txt = f.read()
+        assert "# BASE_DIR_COMMENT" in base_txt and "# KEEP_BLOCK_COMMENT" in base_txt and "Rule one updated." in base_txt, base_txt
+        # Insert new quirks -> writes to quirks/custom.toml; 5th active brief rule must fail 4-rule budget!
+        for idx in (2, 3, 4):
+            _core.upsert_quirk({"id": f"dir-q{idx}", "model": "gpt-6.3-astra", "lever": "brief", "status": "active", "rule": f"Rule number {idx}."}, state_dir=qtmp, runtime_dir=env["T3_DISPATCH_HOME"])
+        assert os.path.isfile(os.path.join(qdir, "custom.toml"))
+        try:
+            _core.upsert_quirk({"id": "dir-q5", "model": "gpt-6.3-astra", "lever": "brief", "status": "active", "rule": "Rule number 5 overflow."}, state_dir=qtmp, runtime_dir=env["T3_DISPATCH_HOME"])
+            raise AssertionError("Expected 4-rule budget overflow error on 5th brief quirk!")
+        except ValueError as ve:
+            assert "Budget overflow" in str(ve), ve
+        rem_dir = _core.delete_quirk("dir-q2", state_dir=qtmp, runtime_dir=env["T3_DISPATCH_HOME"])
+        assert rem_dir == 3, rem_dir
+        loaded_q = _core.load_state_configs(state_dir=qtmp, runtime_dir=env["T3_DISPATCH_HOME"])["quirks"]
+        assert sorted(q["id"] for q in loaded_q) == ["dir-q1", "dir-q3", "dir-q4"], loaded_q
 finally:
     ui_proc.terminate()
     ui_proc.wait(timeout=5)

@@ -783,9 +783,302 @@ dialog h2 { margin: 0; font-size: 16px; }
 }
 .label-echo { color: var(--ink); }
 .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+@media (max-width: 640px) {
+  .row2, .row3 { grid-template-columns: 1fr; }
+}
 .preset-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 .meter { height: 5px; border-radius: 99px; background: var(--surface); overflow: hidden; margin-top: 5px; }
 .meter-fill { height: 100%; width: 0%; background: var(--ok); transition: width 0.15s ease; }
+
+/* Model Capability Profile Dialog (3-tab) */
+dialog.dialog-wide { width: min(760px, calc(100vw - 28px)); }
+.tab-count {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-family: var(--mono);
+  background: var(--surface);
+  color: var(--muted);
+}
+.tab-count:empty { display: none; }
+
+/* Live Effective Profile Summary Card */
+.eff-summary {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.eff-summary-hd {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.eff-summary-title { font-size: 12px; font-weight: 650; color: var(--ink); }
+.eff-budgets {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+@media (max-width: 600px) { .eff-budgets { grid-template-columns: 1fr; } }
+.eff-budget-box {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 9px;
+}
+.eff-budget-box.is-over { border-color: var(--err); }
+.eff-budget-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+}
+.eff-budget-sub { font-size: 11px; color: var(--muted); margin-top: 4px; }
+.eff-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 11.5px;
+  flex-wrap: wrap;
+}
+.eff-row-label {
+  color: var(--muted);
+  font-weight: 550;
+  min-width: 62px;
+  padding-top: 2px;
+  flex-shrink: 0;
+}
+.eff-chips { display: flex; flex-wrap: wrap; gap: 4px; flex: 1; align-items: center; }
+.prov-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid transparent;
+}
+.prov-chip-base { background: var(--ok-soft); color: var(--ok); }
+.prov-chip-inherited { background: var(--accent-soft); color: var(--accent); }
+.prov-chip-current { background: var(--card); color: var(--accent); border-color: var(--accent); }
+.prov-chip-avoid { background: var(--err-soft); color: var(--err); }
+.prov-chip-eff { background: var(--warn-soft); color: var(--warn); }
+.prov-tag {
+  font-size: 9.5px;
+  opacity: 0.78;
+  font-family: var(--mono);
+}
+.eff-alert {
+  font-size: 11.5px;
+  color: var(--err);
+  background: var(--err-soft);
+  border-radius: 7px;
+  padding: 5px 8px;
+}
+
+/* Chip-Tag Domain Editor */
+.chip-editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  min-height: 36px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.chip-editor:focus-within {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.chip-list { display: contents; }
+.chip-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 5px 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-family: var(--mono);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.chip-editor-avoid .chip-tag {
+  background: var(--err-soft);
+  color: var(--err);
+}
+.chip-tag-rm {
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 0 3px;
+  font-size: 13px;
+  line-height: 1;
+  border-radius: 999px;
+  opacity: 0.75;
+}
+.chip-tag-rm:hover { opacity: 1; background: color-mix(in srgb, currentColor 14%, transparent); }
+.chip-input {
+  flex: 1 1 90px;
+  min-width: 80px;
+  border: none !important;
+  background: transparent !important;
+  padding: 2px 4px !important;
+  outline: none !important;
+  font-size: 12px !important;
+}
+.chip-suggest {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+.chip-suggest-btn {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: var(--mono);
+  background: var(--surface);
+  color: var(--muted);
+  border: 1px dashed var(--line);
+}
+.chip-suggest-btn:hover {
+  color: var(--ink);
+  border-style: solid;
+  border-color: var(--accent);
+  background: var(--card);
+}
+
+/* Banned Efforts Pill Toggles */
+.effort-pills-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.effort-pill {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink) !important;
+  font-family: var(--mono);
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  cursor: pointer;
+  user-select: none;
+  margin: 0 !important;
+}
+.effort-pill input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--err);
+  cursor: pointer;
+}
+.effort-pill:has(input:checked) {
+  background: var(--err-soft);
+  border-color: var(--err);
+  color: var(--err) !important;
+}
+.effort-pill.is-base-banned {
+  border-style: dashed;
+}
+.effort-pill-base-tag {
+  font-size: 10px;
+  color: var(--warn);
+}
+
+/* Progressive Accessible Switch Control (Modern Web Guidance) */
+.switch-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+input[type="checkbox"][switch] {
+  accent-color: var(--ok);
+  margin: 0;
+  cursor: pointer;
+}
+input[type="checkbox"][switch]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Quirks Editor & Cards inside Dialog Tab 2 */
+.quirk-form-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 11px 12px;
+  margin-bottom: 12px;
+}
+.quirk-form-hd {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+.quirk-form-ft { margin-top: 8px; }
+.quirk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.quirk-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.quirk-card.is-disabled { opacity: 0.62; }
+.quirk-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.quirk-card-meta { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
+.quirk-card-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.quirk-rule-txt { font-size: 12px; line-height: 1.4; word-break: break-word; }
+.quirk-evidence-txt { font-size: 11.5px; color: var(--muted); }
+.feedback-ok { color: var(--ok); }
+.feedback-warn { color: var(--warn); }
+.feedback-err { color: var(--err); }
+
+/* Tab 3 Catalog & Rules Profile Chips */
+.profile-cell { display: flex; flex-direction: column; gap: 4px; max-width: 300px; }
+.profile-chip-row { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; }
+.profile-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 11.5px;
+  color: var(--muted);
+}
 
 pre.report { margin: 0; padding: 14px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-x: auto; }
 .toast {

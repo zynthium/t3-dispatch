@@ -21,6 +21,7 @@
           <summary>更多 ▾</summary>
           <div class="more-pop">
             <button type="button" data-action="open-prompt-modal" data-target="">+ 新增提示词规则</button>
+            <button type="button" data-action="open-new-quirk-modal">+ 新增弱点规则 (Quirk)</button>
             <button type="button" data-action="open-inbox-modal">+ 记情报笔记 (Inbox)</button>
             <button type="button" data-action="run-pulse" data-mode="daily">运行日度脉冲</button>
             <button type="button" data-action="run-pulse" data-mode="weekly">生成周度胜率报告</button>
@@ -193,7 +194,7 @@
         <div id="subpanel-catalog" class="subpanel" role="tabpanel" aria-labelledby="subtab-catalog" hidden>
           <div class="card">
             <search class="filter-bar" aria-label="筛选模型目录">
-              <input type="text" id="q-search" class="search-input" placeholder="筛选模型、实例或领域..." aria-label="筛选模型、实例或领域" data-action="filter-catalog">
+              <input type="text" id="q-search" class="search-input" placeholder="筛选模型、实例、领域、弱点或备注..." aria-label="筛选模型、实例、领域、弱点或备注" data-action="filter-catalog">
               <select id="q-prov" aria-label="按实例筛选" data-action="filter-catalog"><option value="">全部实例</option></select>
               <select id="q-role" aria-label="按角色筛选" data-action="filter-catalog">
                 <option value="">全部角色</option>
@@ -219,7 +220,7 @@
                     <th>主控 / 子模型与水位</th>
                     <th>配额与档位</th>
                     <th>7 天胜率</th>
-                    <th>领域与提示词</th>
+                    <th>领域画像 · 提示与弱点</th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -242,12 +243,36 @@
                   <tr>
                     <th>匹配目标 / ID</th>
                     <th>状态与 TTL</th>
+                    <th>领域与档位</th>
                     <th>写代码提示</th>
                     <th>终验提示</th>
                     <th>操作</th>
                   </tr>
                 </thead>
                 <tbody id="tbody-rules"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-hd">
+              <div>
+                <span class="card-hd-title">已知弱点与 4-Lever 规则 (quirks.toml)</span>
+                <span class="card-hd-sub card-hd-sub-inline" id="quirks-table-sub"></span>
+              </div>
+              <button type="button" class="sm" data-action="open-new-quirk-modal">+ 新增弱点</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID · 模型与领域</th>
+                    <th>杠杆与状态</th>
+                    <th>规则与证据</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tbody-quirks"></tbody>
               </table>
             </div>
           </div>
@@ -270,8 +295,8 @@
 
   <!-- Native Modal Dialogs (closedby="any" + pointerdown/pointerup fallback in modals.js) -->
 
-  <!-- Unified Model Dialog: Prompt Rules + Per-Model Provider Priority -->
-  <dialog id="model-dialog" closedby="any" aria-labelledby="md-title">
+  <!-- Unified Model Dialog: Capability Profile & Prompts + Quirks + Per-Model Provider Priority -->
+  <dialog id="model-dialog" class="dialog-wide" closedby="any" aria-labelledby="md-title">
     <div class="dialog-hd">
       <div class="dialog-hd-main">
         <h2 id="md-title">模型配置</h2>
@@ -281,11 +306,15 @@
     </div>
 
     <div class="dialog-tabs" id="md-tabs" role="tablist" aria-label="模型配置视图">
-      <button type="button" role="tab" id="md-tab-prompt" aria-selected="true" tabindex="0" class="tab sm-tab" data-action="switch-model-dialog-tab" data-tab="prompt">个性化提示词</button>
+      <button type="button" role="tab" id="md-tab-prompt" aria-selected="true" tabindex="0" class="tab sm-tab" data-action="switch-model-dialog-tab" data-tab="prompt">能力画像与提示</button>
+      <button type="button" role="tab" id="md-tab-quirks" aria-selected="false" tabindex="-1" class="tab sm-tab" data-action="switch-model-dialog-tab" data-tab="quirks">已知弱点 <span class="tab-count" id="md-quirks-count"></span></button>
       <button type="button" role="tab" id="md-tab-providers" aria-selected="false" tabindex="-1" class="tab sm-tab" data-action="switch-model-dialog-tab" data-tab="providers">供应商优先级</button>
     </div>
 
+    <!-- Tab 1: Capability Profile & Prompts -->
     <div id="md-pane-prompt" role="tabpanel" aria-labelledby="md-tab-prompt">
+      <div class="eff-summary" id="md-effective-summary" aria-live="polite"></div>
+
       <div class="row2">
         <div class="field">
           <label for="pm-target"><span>匹配目标</span><span id="pm-target-label" class="label-echo"></span></label>
@@ -294,7 +323,7 @@
         <div class="field">
           <label for="pm-status"><span>状态与 TTL(天)</span></label>
           <div class="inline-pair">
-            <select id="pm-status" class="grow">
+            <select id="pm-status" class="grow" data-action="update-profile-preview">
               <option value="trial">trial (试用)</option>
               <option value="active">active (长期)</option>
               <option value="disabled">disabled (停用)</option>
@@ -303,22 +332,63 @@
           </div>
         </div>
       </div>
+
       <div class="field">
         <label for="pm-edit"><span>写代码提示 (edit_prompt)</span><span id="pm-edit-wc">0 / 120 词</span></label>
-        <textarea id="pm-edit" data-action="update-word-meters" placeholder="正向可观测约束，≤ 120 词"></textarea>
+        <textarea id="pm-edit" data-action="update-word-meters" placeholder="正向可观测约束，单条及合并均须 ≤ 120 词"></textarea>
         <div class="meter"><div class="meter-fill" id="pm-edit-bar"></div></div>
       </div>
+
       <div class="field">
         <label for="pm-rev"><span>终验提示 (review_prompt)</span><span id="pm-rev-wc">0 / 120 词</span></label>
-        <textarea id="pm-rev" data-action="update-word-meters"></textarea>
+        <textarea id="pm-rev" data-action="update-word-meters" placeholder="终验审查关注点，≤ 120 词"></textarea>
+        <div class="meter"><div class="meter-fill" id="pm-rev-bar"></div></div>
       </div>
+
       <div class="row2">
-        <div class="field"><label for="pm-pref-dom"><span>优先领域 (逗号分隔)</span></label><input type="text" id="pm-pref-dom" class="full-w"></div>
-        <div class="field"><label for="pm-avoid-dom"><span>规避领域 (逗号分隔)</span></label><input type="text" id="pm-avoid-dom" class="full-w"></div>
+        <div class="field">
+          <label for="pm-pref-input"><span>擅长 / 优先领域 (preferred_domains)</span></label>
+          <div class="chip-editor" data-chip-field="preferred">
+            <div class="chip-list" id="pm-pref-chips"></div>
+            <input type="text" id="pm-pref-input" class="chip-input" data-chip-input="preferred" placeholder="输入领域回车添加，或点选下方推荐" autocomplete="off">
+          </div>
+          <div class="chip-suggest" id="pm-pref-suggest" aria-label="推荐优先领域"></div>
+        </div>
+        <div class="field">
+          <label for="pm-avoid-input"><span>规避领域 (avoid_domains)</span></label>
+          <div class="chip-editor chip-editor-avoid" data-chip-field="avoid">
+            <div class="chip-list" id="pm-avoid-chips"></div>
+            <input type="text" id="pm-avoid-input" class="chip-input" data-chip-input="avoid" placeholder="输入规避领域回车添加" autocomplete="off">
+          </div>
+          <div class="chip-suggest" id="pm-avoid-suggest" aria-label="推荐规避领域"></div>
+        </div>
       </div>
+
       <div class="row2">
-        <div class="field"><label for="pm-ban-eff"><span>禁用档位</span></label><input type="text" id="pm-ban-eff" class="full-w" placeholder="low"></div>
-        <div class="field"><label for="pm-notes"><span>备忘说明</span></label><input type="text" id="pm-notes" class="full-w"></div>
+        <div class="field">
+          <label for="pm-def-eff"><span>默认推理档位 (default_effort)</span></label>
+          <select id="pm-def-eff" class="full-w" data-action="update-profile-preview">
+            <option value="">不覆盖（跟随角色默认）</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+          </select>
+        </div>
+        <div class="field">
+          <label><span>禁用档位 (banned_efforts)</span><span class="meta-muted" id="pm-ban-eff-hint"></span></label>
+          <div class="effort-pills-group" id="pm-ban-eff-group" role="group" aria-label="禁用推理档位">
+            <label class="effort-pill"><input type="checkbox" value="low" data-action="update-profile-preview"><span>low</span></label>
+            <label class="effort-pill"><input type="checkbox" value="medium" data-action="update-profile-preview"><span>medium</span></label>
+            <label class="effort-pill"><input type="checkbox" value="high" data-action="update-profile-preview"><span>high</span></label>
+            <label class="effort-pill"><input type="checkbox" value="xhigh" data-action="update-profile-preview"><span>xhigh</span></label>
+          </div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="pm-notes"><span>备忘说明 (notes)</span></label>
+        <input type="text" id="pm-notes" class="full-w" placeholder="规则来源、观测依据或备注">
       </div>
       <input type="hidden" id="pm-id">
       <div class="dialog-ft">
@@ -327,6 +397,77 @@
       </div>
     </div>
 
+    <!-- Tab 2: Known Quirks (quirks.toml CRUD) -->
+    <div id="md-pane-quirks" role="tabpanel" aria-labelledby="md-tab-quirks" hidden>
+      <div class="prov-pane-top">
+        <span class="meta-muted wrap-text" id="md-quirks-scope-note">管理作用于当前模型及全局 (all) 的已知弱点与 4-Lever 规则。</span>
+        <button type="button" class="sm primary" data-action="new-quirk">+ 新增弱点</button>
+      </div>
+
+      <div id="md-quirk-form-wrap" class="quirk-form-card" hidden>
+        <div class="quirk-form-hd">
+          <strong id="qm-form-title">新增弱点规则</strong>
+          <button type="button" class="ghost sm" data-action="cancel-quirk-edit">收起</button>
+        </div>
+        <div class="row2">
+          <div class="field">
+            <label for="qm-id"><span>规则 ID (可选，留空自动生成)</span></label>
+            <input type="text" id="qm-id" class="mono full-w" placeholder="如 neon-batch-reads">
+          </div>
+          <div class="field">
+            <label for="qm-model"><span>作用模型 (model)</span></label>
+            <input type="text" id="qm-model" class="mono full-w" list="qm-model-list" data-action="update-quirk-preview" placeholder="模型 ID 或 all">
+          </div>
+        </div>
+        <div class="row3">
+          <div class="field">
+            <label for="qm-lever"><span>杠杆类型 (lever)</span></label>
+            <select id="qm-lever" class="full-w" data-action="update-quirk-preview">
+              <option value="brief">brief (注入提示)</option>
+              <option value="gate">gate (正则拦截 · 0tok)</option>
+              <option value="routing">routing (路由 · 0tok)</option>
+              <option value="channel">channel (渠道 · 0tok)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="qm-domain"><span>领域 (domain)</span></label>
+            <input type="text" id="qm-domain" class="mono full-w" list="qm-domain-list" value="all" placeholder="all 或领域名">
+          </div>
+          <div class="field">
+            <label for="qm-status"><span>状态与 TTL(天)</span></label>
+            <div class="inline-pair">
+              <select id="qm-status" class="grow" data-action="update-quirk-preview">
+                <option value="trial">trial</option>
+                <option value="active">active</option>
+                <option value="disabled">disabled</option>
+              </select>
+              <input type="number" id="qm-ttl" value="14" min="1" max="3650" class="ttl-input" aria-label="弱点 TTL 天数">
+            </div>
+          </div>
+        </div>
+        <div class="field">
+          <label for="qm-rule"><span>规则内容 (rule)</span><span id="qm-rule-feedback" class="meta-muted"></span></label>
+          <textarea id="qm-rule" data-action="update-quirk-preview" placeholder="brief: 正向指令 (≤ 120 词) | gate: 正则表达式 (0 token)"></textarea>
+        </div>
+        <div class="field">
+          <label for="qm-evidence"><span>观测证据 / 原因 (evidence)</span></label>
+          <input type="text" id="qm-evidence" class="full-w" placeholder="触发该弱点规则的实测现象或数据依据">
+        </div>
+        <input type="hidden" id="qm-editing-id">
+        <div class="dialog-ft quirk-form-ft">
+          <button type="button" class="sm" data-action="cancel-quirk-edit">取消</button>
+          <button type="button" class="sm primary" data-action="save-quirk">保存弱点</button>
+        </div>
+      </div>
+
+      <div id="md-quirks-list" class="quirk-list"></div>
+
+      <div class="dialog-ft">
+        <button type="button" data-action="close-dialog" data-dialog="model-dialog">关闭</button>
+      </div>
+    </div>
+
+    <!-- Tab 3: Per-Model Provider Priority -->
     <div id="md-pane-providers" role="tabpanel" aria-labelledby="md-tab-providers" hidden>
       <div class="prov-pane-top">
         <span class="meta-muted wrap-text">仅对当前模型生效，覆盖全局供应商优先级；未自定义时跟随「供应商与配额」Tab 的顺序。</span>
@@ -337,6 +478,9 @@
         <button type="button" data-action="close-dialog" data-dialog="model-dialog">关闭</button>
       </div>
     </div>
+
+    <datalist id="qm-model-list"></datalist>
+    <datalist id="qm-domain-list"></datalist>
   </dialog>
 
   <!-- Quota Snooze Dialog -->

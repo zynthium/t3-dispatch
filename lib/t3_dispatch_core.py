@@ -2266,27 +2266,55 @@ def resolve_personalized_profile(instance_id, t3_provider, family, model_id, bas
 
     edit_rules = []
     review_rules = []
-    pref_domains = list(base_model_cfg.get("domain_strengths", []))
+    base_domain_strengths = [
+        str(d).strip()
+        for d in (base_model_cfg.get("domain_strengths", []) if isinstance(base_model_cfg.get("domain_strengths"), list) else [])
+        if str(d).strip()
+    ]
+    base_banned_efforts = sorted({
+        str(e).strip().lower()
+        for e in (base_model_cfg.get("banned_efforts", []) if isinstance(base_model_cfg.get("banned_efforts"), list) else [])
+        if str(e).strip()
+    })
+    pref_domains = list(base_domain_strengths)
     avoid_domains = []
-    banned_efforts = set(str(e).lower() for e in base_model_cfg.get("banned_efforts", []))
+    banned_efforts = set(base_banned_efforts)
     default_effort_override = ""
     matched_ids = []
+    matched_prompts = []
+    matched_quirks = []
 
     for q in quirks_list:
         qst = str(q.get("status") or "trial").lower()
-        if qst in ("expired", "rejected", "disabled") or str(q.get("lever") or "brief").lower() != "brief":
+        if qst in ("expired", "rejected", "disabled"):
             continue
         expired, _ = is_entry_expired(q, now_dt)
         if expired:
             continue
         qm = str(q.get("model") or "").strip()
         if qm == "all" or qm.lower() == model_id.lower():
+            qlever = str(q.get("lever") or "brief").lower()
+            qid = str(q.get("id") or "unnamed")
             rtxt = str(q.get("rule") or "").strip()
-            if rtxt and rtxt not in edit_rules:
+            in_brief = False
+            if qlever == "brief" and rtxt and rtxt not in edit_rules:
                 edit_rules.append(rtxt)
-                matched_ids.append(f"quirk:{q.get('id', 'unnamed')}")
+                matched_ids.append(f"quirk:{qid}")
+                in_brief = True
+            if (qlever == "brief" and rtxt) or qlever != "brief":
+                matched_quirks.append({
+                    "id": qid,
+                    "model": qm,
+                    "domain": str(q.get("domain") or "all"),
+                    "lever": qlever,
+                    "status": qst,
+                    "rule": rtxt,
+                    "in_brief": in_brief,
+                    "word_count": len(rtxt.split()) if (qlever == "brief" and rtxt) else 0,
+                    "evidence": str(q.get("evidence") or ""),
+                })
 
-    for _score, p, _exp_dt in matched:
+    for score, p, _exp_dt in matched:
         pid = str(p.get("id") or p.get("target") or "prompt")
         matched_ids.append(pid)
         ep = str(p.get("edit_prompt") or "").strip()
@@ -2295,16 +2323,46 @@ def resolve_personalized_profile(instance_id, t3_provider, family, model_id, bas
             edit_rules.append(ep)
         if rp and rp not in review_rules:
             review_rules.append(rp)
-        for d in p.get("preferred_domains", []) if isinstance(p.get("preferred_domains"), list) else []:
+        p_pref = [
+            str(d).strip()
+            for d in (p.get("preferred_domains", []) if isinstance(p.get("preferred_domains"), list) else [])
+            if str(d).strip()
+        ]
+        p_avoid = [
+            str(d).strip()
+            for d in (p.get("avoid_domains", []) if isinstance(p.get("avoid_domains"), list) else [])
+            if str(d).strip()
+        ]
+        p_banned = [
+            str(be).strip().lower()
+            for be in (p.get("banned_efforts", []) if isinstance(p.get("banned_efforts"), list) else [])
+            if str(be).strip()
+        ]
+        p_def_eff = str(p.get("default_effort") or "").strip().lower()
+        for d in p_pref:
             if d not in pref_domains:
                 pref_domains.append(d)
-        for d in p.get("avoid_domains", []) if isinstance(p.get("avoid_domains"), list) else []:
+        for d in p_avoid:
             if d not in avoid_domains:
                 avoid_domains.append(d)
-        for be in p.get("banned_efforts", []) if isinstance(p.get("banned_efforts"), list) else []:
-            banned_efforts.add(str(be).lower())
-        if p.get("default_effort"):
-            default_effort_override = str(p["default_effort"]).strip()
+        for be in p_banned:
+            banned_efforts.add(be)
+        if p_def_eff:
+            default_effort_override = p_def_eff
+        matched_prompts.append({
+            "id": pid,
+            "target": str(p.get("target") or ""),
+            "status": str(p.get("status") or "active").lower(),
+            "specificity": score,
+            "edit_prompt": ep,
+            "review_prompt": rp,
+            "edit_word_count": len(ep.split()) if ep else 0,
+            "review_word_count": len(rp.split()) if rp else 0,
+            "preferred_domains": p_pref,
+            "avoid_domains": p_avoid,
+            "banned_efforts": p_banned,
+            "default_effort": p_def_eff,
+        })
 
     edit_words = sum(len(r.split()) for r in edit_rules)
     review_words = sum(len(r.split()) for r in review_rules)
@@ -2320,6 +2378,10 @@ def resolve_personalized_profile(instance_id, t3_provider, family, model_id, bas
         "avoid_domains": avoid_domains,
         "banned_efforts": sorted(banned_efforts),
         "default_effort_override": default_effort_override,
+        "base_domain_strengths": base_domain_strengths,
+        "base_banned_efforts": base_banned_efforts,
+        "matched_prompts": matched_prompts,
+        "matched_quirks": matched_quirks,
     }
 
 
@@ -5046,29 +5108,52 @@ def upsert_model_prompt(entry, state_dir=None, runtime_dir=None):
         if len(ep.split()) > 120 or len(rp.split()) > 120:
             raise ValueError(f"Prompt exceeds 120-word budget (edit={len(ep.split())}w, review={len(rp.split())}w).")
 
+        existing_match = None
+        existing_idx = -1
+        for i, existing in enumerate(prompts):
+            if existing.get("id") == pid or existing.get("target") == target:
+                existing_match = existing
+                existing_idx = i
+                break
+
+        raw_def_eff = entry.get("default_effort") if "default_effort" in entry else (
+            existing_match.get("default_effort", "") if existing_match else ""
+        )
+        def_eff = str(raw_def_eff or "").strip().lower()
+        if def_eff and def_eff not in VALID_EFFORTS:
+            raise ValueError(f"Invalid default_effort '{def_eff}' (valid: {', '.join(VALID_EFFORTS)}, or empty).")
+
+        banned_effs = []
+        for x in (entry.get("banned_efforts", []) if isinstance(entry.get("banned_efforts", []), list) else []):
+            xv = str(x).strip().lower()
+            if xv and xv not in banned_effs:
+                if xv not in VALID_EFFORTS:
+                    raise ValueError(f"Invalid banned_effort '{xv}' (valid: {', '.join(VALID_EFFORTS)}).")
+                banned_effs.append(xv)
+
+        status_val = str(entry.get("status") or "active").strip().lower()
         clean_obj = {
-            "id": pid,
+            "id": (existing_match.get("id") if existing_match else None) or pid,
             "target": target,
-            "status": str(entry.get("status") or "active").lower(),
-            "ttl_days": int(entry.get("ttl_days") or (14 if str(entry.get("status", "")).lower() == "trial" else 90)),
-            "created_at": str(entry.get("created_at") or utc_now().strftime("%Y-%m-%d")),
+            "status": status_val,
+            "ttl_days": int(entry.get("ttl_days") or (14 if status_val == "trial" else 90)),
+            "created_at": str(
+                entry.get("created_at")
+                or (existing_match.get("created_at") if existing_match else "")
+                or utc_now().strftime("%Y-%m-%d")
+            ),
             "edit_prompt": ep,
             "review_prompt": rp,
             "preferred_domains": [str(x).strip() for x in entry.get("preferred_domains", []) if str(x).strip()],
             "avoid_domains": [str(x).strip() for x in entry.get("avoid_domains", []) if str(x).strip()],
-            "default_effort": str(entry.get("default_effort") or "").strip(),
-            "banned_efforts": [str(x).strip().lower() for x in entry.get("banned_efforts", []) if str(x).strip()],
+            "default_effort": def_eff,
+            "banned_efforts": banned_effs,
             "notes": str(entry.get("notes") or "").strip(),
         }
 
-        replaced = False
-        for i, existing in enumerate(prompts):
-            if existing.get("id") == pid or existing.get("target") == target:
-                clean_obj["id"] = existing.get("id") or pid
-                prompts[i] = clean_obj
-                replaced = True
-                break
-        if not replaced:
+        if existing_idx >= 0:
+            prompts[existing_idx] = clean_obj
+        else:
             prompts.append(clean_obj)
 
         for m in cfgs["routing_doc"].get("models", []):
@@ -5121,6 +5206,229 @@ def _write_prompts_toml(path, prompts):
             lines.append(f"{k} = {toml_quote(v)}")
         lines.append("")
     atomic_write_text(path, "\n".join(lines))
+
+
+VALID_QUIRK_LEVERS = ("brief", "gate", "routing", "channel")
+VALID_QUIRK_STATUSES = ("trial", "active", "disabled", "expired", "rejected")
+
+
+def _write_quirks_toml(path, quirks):
+    preamble, block_comments = _extract_toml_comments(path, "quirks")
+    lines = list(preamble) if preamble else [
+        "# Empirical Model Quirks, Anti-Drift Guardrails & 4-Lever Control Rules (Managed by t3-dispatch)"
+    ]
+    lines.append("")
+    fields = (
+        "id", "model", "domain", "lever", "status",
+        "created_at", "ttl_days", "expires_at", "evidence", "rule",
+    )
+    for q in quirks:
+        for c_ln in block_comments.get(str(q.get("id") or ""), []):
+            lines.append(c_ln)
+        lines.append("[[quirks]]")
+        for k in fields:
+            v = q.get(k)
+            if v is None or v == "" or v == []:
+                if k in ("id", "model", "domain", "lever", "status", "rule"):
+                    v = ""
+                else:
+                    continue
+            lines.append(f"{k} = {toml_quote(v)}")
+        lines.append("")
+    atomic_write_text(path, "\n".join(lines))
+
+
+def upsert_quirk(entry, state_dir=None, runtime_dir=None):
+    if not isinstance(entry, dict):
+        raise ValueError("Quirk payload must be a JSON object.")
+    sdir = state_dir or get_state_dir()
+    with state_lock(sdir):
+        cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
+        qdir = os.path.join(sdir, "quirks")
+        use_dir = os.path.isdir(qdir)
+
+        raw_id = str(entry.get("id") or "").strip()
+        file_buckets = []  # list of (path, list_of_quirks)
+        existing_match = None
+        target_bucket_idx = -1
+        target_entry_idx = -1
+
+        if use_dir:
+            qfiles = sorted(glob.glob(os.path.join(qdir, "*.toml")))
+            for b_idx, qf in enumerate(qfiles):
+                qlist = list(load_toml_file(qf).get("quirks", []))
+                file_buckets.append((qf, qlist))
+                if raw_id and existing_match is None:
+                    for e_idx, q in enumerate(qlist):
+                        if str(q.get("id") or "").strip() == raw_id:
+                            existing_match = q
+                            target_bucket_idx = b_idx
+                            target_entry_idx = e_idx
+                            break
+        else:
+            q_path = os.path.join(sdir, "quirks.toml")
+            qlist = list(cfgs["quirks"])
+            file_buckets.append((q_path, qlist))
+            if raw_id:
+                for e_idx, q in enumerate(qlist):
+                    if str(q.get("id") or "").strip() == raw_id:
+                        existing_match = q
+                        target_bucket_idx = 0
+                        target_entry_idx = e_idx
+                        break
+
+        all_existing_ids = {
+            str(q.get("id") or "").strip()
+            for _, qlist in file_buckets
+            for q in qlist
+            if str(q.get("id") or "").strip()
+        }
+
+        def _field(name, default=""):
+            if name in entry and entry[name] is not None:
+                return entry[name]
+            if existing_match is not None and name in existing_match and existing_match[name] is not None:
+                return existing_match[name]
+            return default
+
+        model = str(_field("model", "")).strip()
+        if not model:
+            raise ValueError("Quirk 'model' (e.g. 'gemini-4-neon' or 'all') is required.")
+
+        rule = str(_field("rule", "")).strip()
+        if not rule:
+            raise ValueError("Quirk 'rule' is required.")
+
+        lever = str(_field("lever", "brief")).strip().lower()
+        if lever not in VALID_QUIRK_LEVERS:
+            raise ValueError(f"Invalid quirk lever '{lever}' (valid: {', '.join(VALID_QUIRK_LEVERS)}).")
+
+        status_val = str(_field("status", "trial")).strip().lower()
+        if status_val not in VALID_QUIRK_STATUSES:
+            raise ValueError(f"Invalid quirk status '{status_val}' (valid: {', '.join(VALID_QUIRK_STATUSES)}).")
+
+        domain = str(_field("domain", "all")).strip() or "all"
+        evidence = str(_field("evidence", "")).strip()
+        created_at = str(_field("created_at", "")).strip() or utc_now().strftime("%Y-%m-%d")
+        expires_at = str(_field("expires_at", "")).strip()
+
+        raw_ttl = _field("ttl_days", 14 if status_val == "trial" else 60)
+        try:
+            ttl_days = int(raw_ttl)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid ttl_days '{raw_ttl}': must be a positive integer.") from exc
+        if ttl_days < 1 or ttl_days > 3650:
+            raise ValueError(f"Invalid ttl_days {ttl_days}: must be between 1 and 3650.")
+
+        if raw_id:
+            qid = raw_id
+        else:
+            rule_slug = "-".join(rule.split()[:4])
+            base_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", f"{model}-{lever}-{rule_slug}".lower()).strip("-")[:48]
+            base_slug = base_slug or f"quirk-{lever}"
+            qid = base_slug
+            suffix = 2
+            while qid in all_existing_ids:
+                qid = f"{base_slug}-{suffix}"
+                suffix += 1
+
+        if lever == "gate":
+            try:
+                re.compile(rule)
+                re.compile(f"({rule})")
+            except re.error as exc:
+                raise ValueError(f"Invalid regex in gate quirk '{qid}': {exc}") from exc
+
+        if lever == "brief" and status_val in ("active", "trial"):
+            rule_words = len(rule.split())
+            if rule_words > 120:
+                raise ValueError(f"Quirk '{qid}' exceeds 120-word budget ({rule_words}w).")
+
+        clean_obj = {
+            "id": qid,
+            "model": model,
+            "domain": domain,
+            "lever": lever,
+            "status": status_val,
+            "created_at": created_at,
+            "ttl_days": ttl_days,
+            "evidence": evidence,
+            "rule": rule,
+        }
+        if expires_at:
+            clean_obj["expires_at"] = expires_at
+
+        if existing_match is not None:
+            file_buckets[target_bucket_idx][1][target_entry_idx] = clean_obj
+            write_path, write_quirks = file_buckets[target_bucket_idx]
+        elif use_dir:
+            custom_path = os.path.join(qdir, "custom.toml")
+            found_custom = -1
+            for b_idx, (qf, _) in enumerate(file_buckets):
+                if os.path.abspath(qf) == os.path.abspath(custom_path):
+                    found_custom = b_idx
+                    break
+            if found_custom >= 0:
+                file_buckets[found_custom][1].append(clean_obj)
+                write_path, write_quirks = file_buckets[found_custom]
+            else:
+                file_buckets.append((custom_path, [clean_obj]))
+                write_path, write_quirks = file_buckets[-1]
+        else:
+            file_buckets[0][1].append(clean_obj)
+            write_path, write_quirks = file_buckets[0]
+
+        if lever == "brief" and status_val in ("active", "trial"):
+            combined_quirks = [q for _, qlist in file_buckets for q in qlist]
+            prompts = list(cfgs["prompts_doc"].get("prompts", []))
+            checked_models = set()
+            for m in cfgs["routing_doc"].get("models", []):
+                mid = str(m.get("id") or "")
+                if not mid:
+                    continue
+                checked_models.add(mid.lower())
+                t3p = normalize_driver(m.get("t3_provider") or "codex")
+                fam = str(m.get("family") or infer_family(mid, t3p))
+                prof = resolve_personalized_profile(t3p, t3p, fam, mid, m, prompts, combined_quirks)
+                if not prof["budget_ok"]:
+                    raise ValueError(
+                        f"Budget overflow on model '{mid}': edit={len(prof['edit_rules'])}/4 rules ({prof['edit_word_count']}/120w), "
+                        f"review={len(prof['review_rules'])}/4 rules ({prof['review_word_count']}/120w)."
+                    )
+            if model.lower() != "all" and model.lower() not in checked_models:
+                fam = infer_family(model, "codex")
+                prof = resolve_personalized_profile("codex", "codex", fam, model, {}, prompts, combined_quirks)
+                if not prof["budget_ok"]:
+                    raise ValueError(
+                        f"Budget overflow on model '{model}': edit={len(prof['edit_rules'])}/4 rules ({prof['edit_word_count']}/120w), "
+                        f"review={len(prof['review_rules'])}/4 rules ({prof['review_word_count']}/120w)."
+                    )
+
+        _write_quirks_toml(write_path, write_quirks)
+    return clean_obj
+
+
+def delete_quirk(quirk_id, state_dir=None, runtime_dir=None):
+    qid = str(quirk_id or "").strip()
+    if not qid:
+        raise ValueError("Quirk 'id' is required.")
+    sdir = state_dir or get_state_dir()
+    with state_lock(sdir):
+        qdir = os.path.join(sdir, "quirks")
+        if os.path.isdir(qdir):
+            total_rem = 0
+            for qf in sorted(glob.glob(os.path.join(qdir, "*.toml"))):
+                qlist = list(load_toml_file(qf).get("quirks", []))
+                filtered = [q for q in qlist if str(q.get("id") or "").strip() != qid]
+                if len(filtered) != len(qlist):
+                    _write_quirks_toml(qf, filtered)
+                total_rem += len(filtered)
+            return total_rem
+
+        cfgs = load_state_configs(state_dir=sdir, runtime_dir=runtime_dir)
+        quirks = [q for q in cfgs["quirks"] if str(q.get("id") or "").strip() != qid]
+        _write_quirks_toml(os.path.join(sdir, "quirks.toml"), quirks)
+    return len(quirks)
 
 
 def upsert_channel(entry, state_dir=None, runtime_dir=None):
