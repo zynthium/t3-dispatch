@@ -692,11 +692,40 @@ try:
     rp_rst = ui_post("/api/role-policy", {"target": "claudex:deepseek-v4.1", "reset_default": True})
     assert rp_rst["ok"] is True and not os.path.exists(claude_link), rp_rst
 
-    gp_res = ui_post("/api/role-policy", {"global": {"max_critics": 2, "allow_native_readonly_scouts": False}})
+    gp_res = ui_post("/api/role-policy", {
+        "global": {
+            "max_critics": 2,
+            "allow_native_readonly_scouts": False,
+            "review_mode": "sampled",
+            "strict_turn_budgets": False,
+            "warm_cache_ttl_s": 600,
+            "warm_ctx_cap_k": 200,
+        }
+    })
     assert gp_res["ok"] is True
     gp_state = json.loads(urllib.request.urlopen(f"{url}/api/state", timeout=5).read().decode())["data"]["role_policy_global"]
-    assert gp_state["max_critics"] == 2 and gp_state["allow_native_readonly_scouts"] is False, gp_state
-    assert "pol-native-scouts" in html and "pol-max-critics" in html
+    assert (
+        gp_state["max_critics"] == 2
+        and gp_state["allow_native_readonly_scouts"] is False
+        and gp_state["review_mode"] == "sampled"
+        and gp_state["strict_turn_budgets"] is False
+        and gp_state["warm_cache_ttl_s"] == 600
+        and gp_state["warm_ctx_cap_k"] == 200
+    ), gp_state
+    for dom_id in ("pol-native-scouts", "pol-max-critics", "pol-review-mode", "pol-strict-turn-budgets", "pol-warm-ttl", "pol-warm-ctx-cap", 'value="auto"'):
+        assert dom_id in html, f"missing UI control {dom_id}"
+    # Restore defaults for subsequent suites
+    ui_post("/api/role-policy", {
+        "global": {
+            "review_mode": "risk_gated",
+            "strict_turn_budgets": True,
+            "warm_cache_ttl_s": 300,
+            "warm_ctx_cap_k": 0,
+        }
+    })
+    rp_auto = ui_post("/api/role-priorities", {"slot": "BUILDER", "default_effort": "auto"})
+    assert rp_auto["ok"] is True and rp_auto["default_effort"] == "auto", rp_auto
+    ui_post("/api/role-priorities", {"slot": "BUILDER", "reset_default": True})
 
     # 6. Valid authenticated POST /api/model-prompt + default_effort roundtrip
     req_bad_eff = urllib.request.Request(
