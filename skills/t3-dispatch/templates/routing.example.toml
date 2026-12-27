@@ -120,6 +120,7 @@ purpose = ">250K repo mapping, multimodal/PDF specs, pre-slicing context for bui
 [[roles]]
 slot = "BUILDER"
 primary = "gpt-6.3-astra"
+min_tier = 2
 initial_effort = "medium"
 escalation_effort = "high"
 default_effort = "medium"
@@ -130,6 +131,7 @@ purpose = "Bounded production TDD, frontend/backend implementation, test-fix loo
 [[roles]]
 slot = "DEEP_RCA"
 primary = "gemini-4-carbon"
+min_tier = 2
 default_effort = "medium"
 fallback = "gpt-6.3-astra"
 worktree = false

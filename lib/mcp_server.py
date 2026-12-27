@@ -64,11 +64,13 @@ TOOLS_MANIFEST = [
                         "isolation": {"type": "string", "enum": ["worktree", "shared"]},
                         "reason": {"type": "string"},
                         "options": {"type": "object"},
+                        "allow_scope_conflict": {"type": "boolean"},
                     },
                 },
                 "tasks": {"type": "array", "description": "Batch fan-out (max 20).", "items": {"type": "object"}},
                 "shared_decisions": {"type": "array", "items": {"type": "string"}},
                 "est_ctx_k": {"type": "integer"},
+                "cross_family": {"type": "boolean"},
                 "supersedes": {"type": "string"},
                 "repo_path": {"type": "string"},
                 "retry_of": {"type": "string"},
@@ -149,7 +151,7 @@ CUSTOMIZE_ACTION_SCHEMAS = {
             "max_critics?": "int 1..3 (default 1)",
             "review_mode?": "risk_gated|sampled|on_demand (default risk_gated)",
             "allow_native_readonly_scouts?": "bool",
-            "strict_turn_budgets?": "bool (default true; false omits soft round caps)",
+            "strict_turn_budgets?": "bool (default false; true injects soft round caps)",
             "warm_cache_ttl_s?": "int 0..3600 (default 300; 0 disables)",
             "warm_cache_ttl_by_family?": "object {family: int 0..3600}",
             "warm_ctx_cap_k?": "int 0 (auto) or 32..1000",
@@ -443,6 +445,7 @@ def _plan_kwargs(args):
         parent_thread_id=str(args.get("parent_thread_id") or ""),
         shared_decisions=args.get("shared_decisions") or [],
         est_ctx_k=int(args.get("est_ctx_k") or 0),
+        cross_family=bool(args.get("cross_family", False)),
         user_directive=args.get("user_directive") or None,
     )
 
@@ -457,6 +460,19 @@ def _handle_plan(args):
         kw_list = []
         for t in tasks:
             merged = {**shared, **t}
+            # Union safety lists so child entries can never accidentally drop batch-level frozen/deny/shared constraints.
+            for lkey in ("frozen_globs", "deny_globs", "shared_decisions"):
+                s_list = shared.get(lkey) if isinstance(shared.get(lkey), list) else []
+                c_list = t.get(lkey) if isinstance(t.get(lkey), list) else []
+                if s_list or c_list:
+                    seen_u = []
+                    for item in list(s_list) + list(c_list):
+                        if item not in seen_u:
+                            seen_u.append(item)
+                    merged[lkey] = seen_u
+            # Merge user_directive dicts without letting routine shared preferences swallow child-specific keys.
+            if isinstance(shared.get("user_directive"), dict) and isinstance(t.get("user_directive"), dict):
+                merged["user_directive"] = {**shared["user_directive"], **t["user_directive"]}
             if not str(merged.get("goal") or "").strip():
                 raise ValueError("every batch task needs a goal")
             if "parallel" not in t and "parallel" not in shared:

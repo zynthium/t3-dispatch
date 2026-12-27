@@ -272,6 +272,7 @@ HIGH_RISK="false"
 RISK_REASONS="none"
 REVIEW_SUPPRESSED_REASON=""
 CMD_EXEC_COUNT=0
+CUSTOM_GATE_RAN=0
 
 json_escape() {
   printf '%s' "$1" | awk '
@@ -463,7 +464,7 @@ is_protected_config_path() {
   local base
   base="$(basename "$p")"
   case "$p" in
-    .git/*|.github/workflows/*|.husky/*|scripts/verify-diff.sh) return 0 ;;
+    .git/*|.github/workflows/*|.husky/*|.t3-dispatch/*|scripts/verify-diff.sh) return 0 ;;
   esac
   case "$base" in
     .eslintrc|.eslintrc.*|eslint.config.*|biome.json|biome.jsonc|\
@@ -665,13 +666,13 @@ run_with_timeout() {
   local log_out="$3"
 
   if command -v timeout >/dev/null 2>&1; then
-    env -u BASH_ENV timeout "$secs" bash --noprofile --norc -c "cd \"$REPO_ROOT\" && $cmd_str" >"$log_out" 2>&1
+    env -u BASH_ENV timeout "$secs" bash --noprofile --norc -c 'cd "$1" && eval "$2"' _ "$REPO_ROOT" "$cmd_str" >"$log_out" 2>&1
     return $?
   elif command -v gtimeout >/dev/null 2>&1; then
-    env -u BASH_ENV gtimeout "$secs" bash --noprofile --norc -c "cd \"$REPO_ROOT\" && $cmd_str" >"$log_out" 2>&1
+    env -u BASH_ENV gtimeout "$secs" bash --noprofile --norc -c 'cd "$1" && eval "$2"' _ "$REPO_ROOT" "$cmd_str" >"$log_out" 2>&1
     return $?
   else
-    env -u BASH_ENV bash --noprofile --norc -c "cd \"$REPO_ROOT\" && $cmd_str" >"$log_out" 2>&1 &
+    env -u BASH_ENV bash --noprofile --norc -c 'cd "$1" && eval "$2"' _ "$REPO_ROOT" "$cmd_str" >"$log_out" 2>&1 &
     local pid=$!
     local waited=0
     while kill -0 "$pid" 2>/dev/null; do
@@ -738,12 +739,12 @@ if [[ "$NO_CUSTOM_GATE" -eq 0 && -x "$CUSTOM_GATE_HOOK" ]]; then
   T3_DISPATCH_MODE="edit" \
   T3_DISPATCH_TOUCHED_FILES="$cg_touched_csv" \
   T3_DISPATCH_TOUCHED_FILES_FILE="$ALL_TOUCHED" \
-  run_with_timeout "$CMD_TIMEOUT_SEC" "$CUSTOM_GATE_HOOK" "$cg_log"
+  run_with_timeout "$CMD_TIMEOUT_SEC" "./.t3-dispatch/custom-gate.sh" "$cg_log"
   cg_rc=$?
   set -e
   cg_end="$(date +%s)"
   cg_dur=$(( cg_end - cg_start ))
-  CMD_EXEC_COUNT=$(( CMD_EXEC_COUNT + 1 ))
+  CUSTOM_GATE_RAN=1
   if [[ "$cg_rc" -ne 0 ]]; then
     if [[ -n "$FAIL_LOG_OUT" ]]; then
       mkdir -p "$(dirname "$FAIL_LOG_OUT")"
@@ -791,9 +792,9 @@ while IFS= read -r path; do
     else
       CODE_FILE_TOUCHED=1
     fi
-  fi
-  if printf '%s\n' "$path" | grep -Eiq '(auth|crypto|token|secret|perm|rbac|acl|migrat|schema|sql|lock|mutex|atomic|concurrent|async|state[_-]?machine|payment|billing|security)'; then
-    SENSITIVE_TOUCHED=1
+    if printf '%s\n' "$path" | grep -Eiq '(^|[/_.-])(auth|crypto|token|secret|perm|rbac|acl|migrat[a-z]*|schema|sql|lock|mutex|atomic|concurrent|async|state[_-]?machine|payment|billing|security)([0-9]*[/_.-]|$)'; then
+      SENSITIVE_TOUCHED=1
+    fi
   fi
 done < "$ALL_TOUCHED"
 
@@ -804,7 +805,9 @@ if [[ "$SENSITIVE_TOUCHED" -eq 1 ]]; then
 fi
 if [[ "$CODE_FILE_TOUCHED" -eq 1 && "$TEST_FILE_TOUCHED" -eq 0 && "$TOTAL_CHURN" -ge 25 ]]; then
   RISK_LIST+=("untested_code_churn")
-  NON_VOLUME_COUNT=$(( NON_VOLUME_COUNT + 1 ))
+  if [[ "$CMD_EXEC_COUNT" -eq 0 ]]; then
+    NON_VOLUME_COUNT=$(( NON_VOLUME_COUNT + 1 ))
+  fi
 fi
 if [[ "$CODE_FILE_TOUCHED" -eq 1 && "$CMD_EXEC_COUNT" -eq 0 ]]; then
   RISK_LIST+=("unverified_code_edit")
@@ -812,7 +815,7 @@ if [[ "$CODE_FILE_TOUCHED" -eq 1 && "$CMD_EXEC_COUNT" -eq 0 ]]; then
   NON_VOLUME_COUNT=$(( NON_VOLUME_COUNT + 1 ))
 fi
 
-if grep -Eiq '^\+.*(\bunsafe\b|std::sync|tokio::spawn|pthread_|SELECT .* FOR UPDATE|ALTER TABLE|DROP COLUMN|jwt|bcrypt|argon2|eval\(|exec\()' "$SCAN_DIFF"; then
+if grep -E '^\+' "$SCAN_DIFF" | grep -Ev '^\+\+\+|^\+[[:space:]]*(#|//|/\*|\*)' | grep -Eiq '(\bunsafe\b|std::sync|tokio::spawn|pthread_|SELECT .* FOR UPDATE|ALTER TABLE|DROP COLUMN|jwt|bcrypt|argon2|\beval\(|\bexec\()'; then
   RISK_LIST+=("high_risk_primitive_in_diff")
   SEMANTIC_HIGH_RISK=1
   NON_VOLUME_COUNT=$(( NON_VOLUME_COUNT + 1 ))
@@ -826,14 +829,14 @@ if [[ "${#RISK_LIST[@]}" -gt 0 ]]; then
   RISK_REASONS="$(IFS=,; echo "${RISK_LIST[*]}")"
   if [[ "$HIGH_RISK" == "true" ]]; then
     NEEDS_ALT_REVIEW="true"
+  elif [[ "$CODE_FILE_TOUCHED" -eq 0 && "$TEST_FILE_TOUCHED" -eq 0 ]]; then
+    # Pure documentation/non-code edits without semantic high-risk never pay routine alt-review tax.
+    NEEDS_ALT_REVIEW="false"
+    REVIEW_SUPPRESSED_REASON="docs_only_non_sensitive"
   elif [[ "$REVIEW_MODE" == "on_demand" ]]; then
     NEEDS_ALT_REVIEW="false"
     REVIEW_SUPPRESSED_REASON="on_demand_skip"
-  elif [[ "$NON_VOLUME_COUNT" -eq 0 && "$VOLUME_ONLY_COUNT" -gt 0 && "$CMD_EXEC_COUNT" -gt 0 ]]; then
-    # Recalibrated gate: verified non-sensitive volume-only edits do not pay routine alt-review tax.
-    NEEDS_ALT_REVIEW="false"
-    REVIEW_SUPPRESSED_REASON="verified_non_sensitive_volume_only"
-  elif [[ "$REVIEW_MODE" == "sampled" && "$UNVERIFIED_CODE" -eq 0 ]]; then
+  elif [[ "$REVIEW_MODE" == "sampled" && "$UNVERIFIED_CODE" -eq 0 && "$CMD_EXEC_COUNT" -gt 0 ]]; then
     sample_hash="$(printf '%s' "$TASK_ID" | cksum | awk '{print $1}')"
     if [[ $(( sample_hash % 4 )) -eq 0 ]]; then
       NEEDS_ALT_REVIEW="true"
@@ -841,6 +844,10 @@ if [[ "${#RISK_LIST[@]}" -gt 0 ]]; then
       NEEDS_ALT_REVIEW="false"
       REVIEW_SUPPRESSED_REASON="sampled_skip"
     fi
+  elif [[ "$NON_VOLUME_COUNT" -eq 0 && "$CMD_EXEC_COUNT" -gt 0 ]]; then
+    # Recalibrated risk_gated mode: verified non-sensitive volume/churn edits skip routine alt-review tax.
+    NEEDS_ALT_REVIEW="false"
+    REVIEW_SUPPRESSED_REASON="verified_non_sensitive_volume_only"
   else
     NEEDS_ALT_REVIEW="true"
   fi
@@ -900,7 +907,7 @@ if [[ "$SHOULD_EMIT_BUNDLE" -eq 1 ]]; then
     printf '2. **Semantic Correctness**: Catch state-machine, concurrency, lock/ordering, error-propagation, or transaction rollback flaws.\n'
     printf '3. **Contract & Security**: Catch silent API/type breaks, unhandled boundary inputs, or authorization bypasses.\n'
     printf '4. **Behavioral Invariants**: Flag missing regression tests for newly introduced branches.\n'
-    printf 'Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence.\n\n'
+    printf 'Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence (<= 15 lines; if longer, write details to a file and cite `report_path`).\n\n'
 
     printf '## 3. Touched Files Manifest\n```text\n'
     cat "$ALL_TOUCHED"

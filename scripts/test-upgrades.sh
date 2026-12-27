@@ -377,7 +377,7 @@ try:
     e_w1 = v_w1["escalation_plan"]
     assert e_w1["action"] == "warm_followup" and e_w1["warm_round"] == 1 and e_w1["reuse_eligible"] is True, e_w1
     assert e_w1["t3_thread_send_args"]["threadId"] == "child-th-1" and e_w1["t3_thread_send_args"]["mode"] == "auto", e_w1
-    assert "fallback_plan_args" in e_w1 and e_w1["cache_expires_at"] == "2026-12-23T10:05:00Z", e_w1
+    assert "fallback_plan_args" in e_w1 and e_w1["remaining_ttl_s"] == 255 and e_w1["cache_expires_at"] == "2026-12-23T10:04:15Z", e_w1
     assert any("fork" in g.lower() for g in e_w1["warm_reuse_guards"]), e_w1
 
     # Warm round 1 fixes ERR_SYNTAX_A and hits a NEW distinct error ERR_EDGE_B -> normal iteration allowed (warm round 2)!

@@ -766,7 +766,7 @@ DEFAULT_ROLE_POLICY_GLOBAL = {
     "max_critics": 1,
     "review_mode": "risk_gated",
     "allow_native_readonly_scouts": True,
-    "strict_turn_budgets": True,
+    "strict_turn_budgets": False,
     "warm_cache_ttl_s": 300,
     "warm_cache_ttl_by_family": {},
     "warm_ctx_cap_k": 0,
@@ -961,7 +961,7 @@ def _save_role_policy_raw(rpath, glob_cfg, models_cfg, role_priorities=None, rol
     allow_scouts = glob_cfg.get("allow_native_readonly_scouts", True)
     if not isinstance(allow_scouts, bool):
         raise ValueError("allow_native_readonly_scouts must be a boolean")
-    strict_turns = glob_cfg.get("strict_turn_budgets", True)
+    strict_turns = glob_cfg.get("strict_turn_budgets", False)
     if not isinstance(strict_turns, bool):
         raise ValueError("strict_turn_budgets must be a boolean")
     warm_ttl = glob_cfg.get("warm_cache_ttl_s", 300)
@@ -1095,16 +1095,16 @@ def build_global_rule_block(provider=""):
         f"{RULE_BLOCK_START}\n"
         "## T3 Dispatch Pre-Flight Triage (Top-Level T3 Orchestrator Only)\n"
         "When T3 `delegate_task` is available and you are the top-level thread (NEVER inside a delegated subagent/worker): "
-        "triage BEFORE your first search/edit or subagent call. Unless the user asked for in-thread work or a native subagent, "
-        f"load `t3-dispatch` (`dispatch_plan` -> `delegate_task` -> `dispatch_verify`){oc_note} instead of in-thread grinding "
-        "or raw native subagents (`invoke_subagent`/`spawn_agent`/`Agent`/`Task`) when ANY trigger holds:\n"
-        "- **Delegate**: (1) `SCANNER`: >=3 web/doc searches/fetches, repo-wide scans, or >=3-file mechanical edits; "
+        "triage BEFORE delegating. Keep Q&A, planning, 1-2 file edits (<=3 rounds), and same-provider lightweight lookups "
+        "or native fork subagents (`Agent`/`spawn_agent`/`invoke_subagent`) native. Load `t3-dispatch` "
+        f"(`dispatch_plan` -> `delegate_task` -> `dispatch_verify`){oc_note} when needing cross-provider/cross-family routing, "
+        "worktree isolation, quota safety, or Stage-1 diff gates:\n"
+        "- **Delegate via `t3-dispatch`**: (1) `SCANNER`: cross-provider bulk web/doc/repo scans or >=3-file mechanical edits; "
         "(2) `MAPPER`: unfamiliar multi-module/architecture/PDF/spec mapping; "
         "(3) `BUILDER`: >=3-file or cross-layer builds/refactors, TDD loops, or >=2 parallel tasks (`tasks:[...]`); "
-        "(4) `DEEP_RCA`: hard/flaky/race/perf bugs, security/arch audits, or **mid-flight escalation** if an in-thread fix fails or exceeds 3 rounds; "
+        "(4) `DEEP_RCA`: hard/flaky/race/perf bugs, security/arch/pre-code audits (`cross_family=true`), or >3-round stall; "
         "(5) `VISUAL_DATA`: UI/screenshot/GUI checks or CSV/plot scripts; "
-        "(6) **Reviews & Skill Subagents**: PR/branch/diff reviews, or ANY subagent/background-agent requested by another skill (`code-review`, `research`, etc.).\n"
-        "- **Stay In-Thread**: Q&A, planning/grilling, 1-2 quick lookups, or localized 1-2 file edits (<=3 rounds) with known anchors.\n"
+        "(6) **Cross-Family Reviews**: PR/branch/diff reviews.\n"
         f"{RULE_BLOCK_END}"
     )
 
@@ -1606,40 +1606,52 @@ def pick_effort_option(options):
 
 
 def nearest_legal_effort(want, legal):
-    """Pick `want` if legal, else the closest legal effort (ties resolve to the cheaper one).
-    'auto' / 'omit' pass through so adaptive-reasoning models/harnesses choose natively.
+    """Pick `want` if legal, else the closest legal discrete effort (ties resolve to the cheaper one).
+    'auto' / 'omit' preserve adaptive-reasoning intent instead of forcing a discrete tier.
     """
     want = str(want or "medium").strip().lower()
-    if want in AUTO_EFFORTS:
+    if want == "omit":
+        return "omit"
+    if want == "auto":
         return "auto"
     if want in legal or not legal:
         return want
+    discrete_legal = [e for e in legal if str(e).strip().lower() not in AUTO_EFFORTS]
+    pool = discrete_legal or legal
 
     def rank(e):
         return EFFORT_ORDER.index(e) if e in EFFORT_ORDER else EFFORT_ORDER.index("medium")
 
     w = rank(want)
-    return min(legal, key=lambda e: (abs(rank(e) - w), rank(e)))
+    return min(pool, key=lambda e: (abs(rank(e) - w), rank(e)))
 
 
 def _escalate_effort_step(cur_effort, target_effort, legal):
-    """Step effort up one legal notch toward `target_effort` after a correctness failure."""
+    """Step effort up one legal notch toward `target_effort` after a correctness failure.
+    Both baseline and target are clamped to the destination model's `legal` efforts so a
+    cross-model retry can never emit an unsupported or banned effort (including auto/omit).
+    """
     cur_l = str(cur_effort or "medium").strip().lower()
     tgt_l = str(target_effort or "high").strip().lower()
-    if cur_l in AUTO_EFFORTS or tgt_l in AUTO_EFFORTS:
-        return cur_l
     if not legal:
         return cur_l
+    if cur_l in AUTO_EFFORTS:
+        if cur_l in legal:
+            return cur_l
+        return nearest_legal_effort(tgt_l if tgt_l not in AUTO_EFFORTS else "medium", legal)
+    if tgt_l in AUTO_EFFORTS:
+        return nearest_legal_effort(cur_l, legal)
 
     def rank(e):
         return EFFORT_ORDER.index(e) if e in EFFORT_ORDER else EFFORT_ORDER.index("medium")
 
+    cur_clamped = nearest_legal_effort(cur_l, legal)
     tgt = nearest_legal_effort(tgt_l, legal)
-    cur_r = rank(cur_l)
+    cur_r = rank(cur_clamped)
     tgt_r = rank(tgt)
     if cur_r >= tgt_r:
-        return cur_l
-    higher = sorted((e for e in legal if cur_r < rank(e) <= tgt_r), key=rank)
+        return cur_clamped
+    higher = sorted((e for e in legal if str(e).strip().lower() not in AUTO_EFFORTS and cur_r < rank(e) <= tgt_r), key=rank)
     return higher[0] if higher else tgt
 
 
@@ -1652,13 +1664,25 @@ def build_delegate_task_args(
     if oid is None:  # not described by a live capabilities snapshot
         oid = DEFAULT_EFFORT_OPTION_BY_PROVIDER.get(str(entry.get("t3_provider") or ""), "")
     eff_l = str(effort or "").strip().lower()
+    allowed_l = {str(e).strip().lower() for e in (entry.get("allowed_efforts") or [])}
     opts = {}
-    if oid and eff_l and eff_l not in AUTO_EFFORTS:
-        opts[oid] = eff_l
+    if oid and eff_l:
+        if eff_l == "omit":
+            pass  # intentionally omit effort key
+        elif eff_l == "auto":
+            if "auto" in allowed_l:
+                opts[oid] = "auto"  # driver explicitly exposes native 'auto' distinct from default
+        else:
+            opts[oid] = eff_l
     if isinstance(extra_options, dict):
         for ok, ov in extra_options.items():
-            if ok and ov is not None:
-                opts[str(ok)] = ov
+            ok_s = str(ok or "").strip()
+            if not ok_s or ov is None:
+                continue
+            # Reserve the model's effort key for policy-resolved `effort` so ticket & wire payload never drift.
+            if oid and ok_s == oid:
+                continue
+            opts[ok_s] = ov
     if opts:
         target["options"] = opts
     args = {
@@ -1883,7 +1907,7 @@ def build_review_pointer_task(bundle_path, full_diff_path=""):
         "It contains the locked task contract (spec compliance), the Stage-1 gate certificate (already verified, "
         "do not re-run), the semantic audit mandate, any personalized reviewer guardrails, the touched-files "
         "manifest and the U15 diff. Follow its mandate.\n\n"
-        "Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence."
+        "Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence (<= 15 lines; if longer, write detailed notes to a file and cite `report_path`)."
     )
 
 
@@ -2264,15 +2288,17 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
     by_channel = defaultdict(lambda: {"runs": 0, "passes": 0, "429_total": 0, "quota_events": 0})
     by_effort = defaultdict(lambda: {
         "runs": 0, "passes": 0, "worker_elapsed_sum": 0, "worker_elapsed_cnt": 0,
-        "tokens_total": 0, "cost_usd_total": 0.0, "usage_runs": 0,
+        "tokens_total": 0, "cost_usd_total": 0.0, "token_runs": 0, "cost_runs": 0,
     })
     by_role = defaultdict(lambda: {"runs": 0, "passes": 0, "worker_elapsed_sum": 0, "worker_elapsed_cnt": 0})
+    all_root_attempts = defaultdict(int)
     tax = {
         "edit_runs": 0, "edit_passes": 0, "alt_review_triggered": 0, "high_risk_count": 0,
         "cmd0_edit_count": 0, "verify_duration_sum": 0, "verify_duration_cnt": 0,
         "worker_elapsed_sum": 0, "worker_elapsed_cnt": 0, "warm_reused_runs": 0,
         "brief_bytes_sum": 0, "brief_bytes_cnt": 0,
-        "usage_reported_runs": 0, "input_tokens_total": 0, "output_tokens_total": 0,
+        "usage_reported_runs": 0, "token_reported_runs": 0, "cost_reported_runs": 0, "cost_reported_passes": 0,
+        "input_tokens_total": 0, "output_tokens_total": 0,
         "cached_tokens_total": 0, "reasoning_tokens_total": 0, "cost_usd_total": 0.0,
     }
     total_quality_runs = 0
@@ -2351,23 +2377,33 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
                 out_tok = rec.get("output_tokens")
                 cache_tok = rec.get("cached_tokens")
                 reas_tok = rec.get("reasoning_tokens")
-                cost_v = rec.get("cost_usd_est")
-                has_usage = any(v is not None for v in (in_tok, out_tok, cache_tok, reas_tok, cost_v))
-                if has_usage:
+                cost_v = rec.get("cost_usd_est") if rec.get("cost_usd_est") is not None else rec.get("cost_usd")
+                has_tokens = any(v is not None for v in (in_tok, out_tok, cache_tok, reas_tok))
+                has_cost = cost_v is not None
+                if has_tokens or has_cost:
                     tax["usage_reported_runs"] += 1
-                    be["usage_runs"] += 1
+                if has_tokens:
+                    tax["token_reported_runs"] += 1
+                    be["token_runs"] += 1
                     it = int(in_tok or 0)
                     ot = int(out_tok or 0)
                     ct = int(cache_tok or 0)
                     rt = int(reas_tok or 0)
-                    cv = float(cost_v or 0.0)
                     tax["input_tokens_total"] += it
                     tax["output_tokens_total"] += ot
                     tax["cached_tokens_total"] += ct
                     tax["reasoning_tokens_total"] += rt
-                    tax["cost_usd_total"] += cv
                     be["tokens_total"] += it + ot
+                if has_cost:
+                    tax["cost_reported_runs"] += 1
+                    be["cost_runs"] += 1
+                    cv = float(cost_v)
+                    tax["cost_usd_total"] += cv
                     be["cost_usd_total"] += cv
+                    if st == "PASS":
+                        tax["cost_reported_passes"] += 1
+                if root_id:
+                    all_root_attempts[root_id] += 1
 
                 if mode_k == "edit":
                     tax["edit_runs"] += 1
@@ -2498,8 +2534,8 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
             "passes": ev["passes"],
             "win_rate_pct": round((ev["passes"] / ev["runs"]) * 100.0, 1) if ev["runs"] else None,
             "avg_worker_elapsed_s": round(ev["worker_elapsed_sum"] / ev["worker_elapsed_cnt"], 1) if ev["worker_elapsed_cnt"] else None,
-            "tokens_total": ev["tokens_total"] if ev["usage_runs"] else None,
-            "cost_usd_total": round(ev["cost_usd_total"], 4) if ev["usage_runs"] else None,
+            "tokens_total": ev["tokens_total"] if ev["token_runs"] else None,
+            "cost_usd_total": round(ev["cost_usd_total"], 4) if ev["cost_runs"] else None,
         }
         for ek, ev in sorted(by_effort.items())
     }
@@ -2531,12 +2567,15 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
         "warm_reused_runs": tax["warm_reused_runs"],
         "brief_bytes_avg": round(tax["brief_bytes_sum"] / tax["brief_bytes_cnt"], 1) if tax["brief_bytes_cnt"] else None,
         "usage_reported_runs": tax["usage_reported_runs"],
-        "input_tokens_total": tax["input_tokens_total"] if tax["usage_reported_runs"] else None,
-        "output_tokens_total": tax["output_tokens_total"] if tax["usage_reported_runs"] else None,
-        "cached_tokens_total": tax["cached_tokens_total"] if tax["usage_reported_runs"] else None,
-        "reasoning_tokens_total": tax["reasoning_tokens_total"] if tax["usage_reported_runs"] else None,
-        "cost_usd_total": round(tax["cost_usd_total"], 4) if tax["usage_reported_runs"] else None,
-        "cost_per_pass_usd": round(tax["cost_usd_total"] / total_passes, 4) if (tax["usage_reported_runs"] and total_passes) else None,
+        "token_reported_runs": tax["token_reported_runs"],
+        "cost_reported_runs": tax["cost_reported_runs"],
+        "retry_amplification": round(sum(all_root_attempts.values()) / len(all_root_attempts), 2) if all_root_attempts else None,
+        "input_tokens_total": tax["input_tokens_total"] if tax["token_reported_runs"] else None,
+        "output_tokens_total": tax["output_tokens_total"] if tax["token_reported_runs"] else None,
+        "cached_tokens_total": tax["cached_tokens_total"] if tax["token_reported_runs"] else None,
+        "reasoning_tokens_total": tax["reasoning_tokens_total"] if tax["token_reported_runs"] else None,
+        "cost_usd_total": round(tax["cost_usd_total"], 4) if tax["cost_reported_runs"] else None,
+        "cost_per_pass_usd": round(tax["cost_usd_total"] / tax["cost_reported_passes"], 4) if tax["cost_reported_passes"] else None,
     }
     return {
         "total_runs": total_quality_runs,
@@ -3430,7 +3469,7 @@ MAX_ATTEMPT_HISTORY = 8
 REPLAN_KEYS = (
     "goal", "caller_model", "mode", "domain", "anchors", "allow_globs", "deny_globs",
     "frozen_globs", "acceptance_criteria", "non_goals", "verify_cmds", "parallel", "user_directive",
-    "parent_thread_id",
+    "parent_thread_id", "cross_family", "est_ctx_k", "shared_decisions",
 )
 EDIT_TURN_BUDGET_BY_ROLE = {"SCANNER": 8, "BUILDER": 20, "VISUAL_DATA": 15, "MAPPER": 12, "DEEP_RCA": 12}
 
@@ -3688,27 +3727,36 @@ def _suggest_verify_cmds(repo_root):
     return out[:2]
 
 
-def _cap_failure_summary(summary, max_lines=12, max_chars=1200):
-    """Keep MCP failure summary concise (<=12 lines / <=1200 chars) while preserving the verdict line and error tail."""
+def _cap_failure_summary(summary, max_lines=12, max_bytes=1200):
+    """Keep MCP failure summary concise (<=12 lines / <=1200 UTF-8 bytes including verdict)."""
     txt = str(summary or "").strip()
     if not txt:
         return ""
     lines = txt.splitlines()
-    if len(lines) <= max_lines and len(txt) <= max_chars:
+    if len(lines) <= max_lines and len(txt.encode("utf-8")) <= max_bytes:
         return txt
     verdict_lines = [ln for ln in lines if ln.startswith("[VERIFY-DIFF:")]
     body_lines = [ln for ln in lines if not ln.startswith("[VERIFY-DIFF:")]
     verdict = verdict_lines[-1] if verdict_lines else ""
+    if len(verdict.encode("utf-8")) > max_bytes:
+        verdict = verdict.encode("utf-8")[: max(32, max_bytes - 3)].decode("utf-8", errors="ignore") + "..."
     keep_body = max(1, max_lines - (1 if verdict else 0))
     tail_lines = body_lines[-keep_body:]
     if len(body_lines) > keep_body:
         tail_lines = ["...(truncated; inspect fail_log_path)"] + tail_lines[-(keep_body - 1):] if keep_body > 1 else tail_lines
     joined = ("\n".join(tail_lines) + ("\n" + verdict if verdict else "")).strip()
-    if len(joined) <= max_chars:
+    if len(joined.encode("utf-8")) <= max_bytes:
         return joined
-    budget = max(160, max_chars - len(verdict) - 4)
-    body_txt = "\n".join(tail_lines)
-    clipped = ("..." + body_txt[-(budget - 3):]) if len(body_txt) > budget else body_txt
+    verdict_b = len(verdict.encode("utf-8")) + (1 if verdict else 0)
+    budget_b = max(0, max_bytes - verdict_b)
+    if budget_b < 24:
+        return verdict
+    body_bytes = "\n".join(tail_lines).encode("utf-8")
+    if len(body_bytes) > budget_b:
+        clipped_b = body_bytes[-(budget_b - 3):]
+        clipped = "..." + clipped_b.decode("utf-8", errors="ignore")
+    else:
+        clipped = body_bytes.decode("utf-8", errors="ignore")
     return f"{clipped}\n{verdict}".strip() if verdict else clipped
 
 
@@ -3888,7 +3936,8 @@ def build_escalation_plan(
 
     if attempt == 1 and warm_ok:
         ttl = int(warm_cache_ttl_s if warm_cache_ttl_s is not None else DEFAULT_WARM_CACHE_TTL_S)
-        expires_at = (now_dt + datetime.timedelta(seconds=ttl)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        remaining_ttl = max(0, ttl - int(idle_s)) if idle_s is not None else ttl
+        expires_at = (now_dt + datetime.timedelta(seconds=remaining_ttl)).strftime("%Y-%m-%dT%H:%M:%SZ")
         fallback_args = _replan_args(
             ticket,
             goal=f"{base_goal}\n\nPrevious attempt failed ({why}). {guidance}{log_hint}",
@@ -3900,6 +3949,7 @@ def build_escalation_plan(
             "reuse_eligible": True,
             "healthy_ctx_cap_k": healthy_cap,
             "cache_ttl_s": ttl,
+            "remaining_ttl_s": remaining_ttl,
             "cache_expires_at": expires_at,
             "message": (
                 f"Warm reuse eligible (round {warm_rounds + 1}/{MAX_WARM_ROUNDS}, ctx cap <= {healthy_cap}K, cache warm until {expires_at}): "
@@ -4308,10 +4358,7 @@ def plan_batch(task_kwargs_list, sync_capabilities=None, state_dir=None, t3_sett
     for idx, raw_kw in enumerate(task_kwargs_list):
         kw = {k: v for k, v in raw_kw.items() if k not in ("sync_capabilities", "supersedes")}
         raw_ud = kw.get("user_directive")
-        has_ud_escape = bool(
-            normalize_user_directive(raw_ud)
-            or (isinstance(raw_ud, dict) and str(raw_ud.get("reason") or "").strip())
-        )
+        has_ud_escape = bool(isinstance(raw_ud, dict) and raw_ud.get("allow_scope_conflict") is True)
         if idx in conflicts_by_idx and not has_ud_escape:
             c_list = conflicts_by_idx[idx]
             plans.append({
@@ -4324,7 +4371,7 @@ def plan_batch(task_kwargs_list, sync_capabilities=None, state_dir=None, t3_sett
                 "message": (
                     f"Parallel edit task[{idx}] blocked due to scope conflict ({', '.join(c['type'] for c in c_list)}). "
                     "Pin disjoint allow_globs, freeze shared interfaces via frozen_globs, serialize the tasks, "
-                    "or pass explicit user_directive to override."
+                    "or explicitly acknowledge via user_directive.allow_scope_conflict=true."
                 ),
             })
             continue
@@ -4386,7 +4433,7 @@ def mark_ticket_superseded(sdir, old_task_id, new_task_id):
 
 
 def normalize_user_directive(raw):
-    """Validate an explicit in-chat user instruction ({model, effort, isolation, reason, options}); {} when absent."""
+    """Validate an explicit in-chat user instruction ({model, effort, isolation, reason, options, allow_scope_conflict}); {} when absent."""
     if not isinstance(raw, dict):
         return {}
     out = {k: str(raw.get(k) or "").strip() for k in ("model", "effort", "isolation", "reason")}
@@ -4400,7 +4447,9 @@ def normalize_user_directive(raw):
     raw_opts = raw.get("options")
     if isinstance(raw_opts, dict) and raw_opts:
         out["options"] = {str(k): v for k, v in raw_opts.items() if str(k).strip() and v is not None}
-    return out if any(k in out for k in ("model", "effort", "isolation", "options")) else {}
+    if raw.get("allow_scope_conflict") is True:
+        out["allow_scope_conflict"] = True
+    return out if any(k in out for k in ("model", "effort", "isolation", "options", "allow_scope_conflict")) else {}
 
 
 def _resolve_user_pinned_model(raw, models_list):
@@ -4501,6 +4550,7 @@ def _plan_and_lock_task_impl(
     parent_thread_id="",
     shared_decisions=None,
     est_ctx_k=0,
+    cross_family=False,
     batch_id="",
     batch_index=0,
     state_dir=None,
@@ -4627,14 +4677,32 @@ def _plan_and_lock_task_impl(
                 "message": "Delegation blocked: zero worker models currently have 'can_delegate' enabled in t3-dispatch ui.",
             }
 
+        # Optional Gate 2b: Generic cross-family filter (e.g. independent pre-code or architecture audit)
+        if cross_family and caller_entry is not None and str(caller_entry.get("family") or "").strip():
+            cf_caller_fam = str(caller_entry["family"]).strip().lower()
+            cf_pool = [m for m in base_pool if str(m.get("family") or "").strip().lower() != cf_caller_fam]
+            if not cf_pool:
+                return {
+                    "delegation_blocked": True,
+                    "block_reason": "NO_CROSS_FAMILY_WORKER",
+                    "caller_model": caller_entry["key"],
+                    "caller_family": cf_caller_fam,
+                    "recommended_action": "ask_user",
+                    "message": (
+                        f"Delegation blocked: cross_family=true requested from '{cf_caller_fam}' caller "
+                        f"'{caller_entry['key']}', but zero enabled workers from another model family are available."
+                    ),
+                }
+            base_pool = cf_pool
+
         # Gate 3: Anti-Uphill Capability Tier Lock (worker_tier <= caller_tier for edit tasks,
-        # with optional read-only DEEP_RCA consultation exception for T2 -> T3)
+        # with optional read-only DEEP_RCA (or cross-family MAPPER) consultation exception for T2 -> T3)
         skipped_uphill = []
         if caller_entry is not None and pol_global.get("forbid_uphill_edit", True):
             c_tier = caller_entry["capability_tier"]
             readonly_t2_consult = (
                 mode == "read_only"
-                and slot == "DEEP_RCA"
+                and (slot == "DEEP_RCA" or (cross_family and slot == "MAPPER"))
                 and c_tier >= 2
                 and pol_global.get("allow_t2_readonly_t3", True)
             )
@@ -4801,12 +4869,26 @@ def _plan_and_lock_task_impl(
         def _slot_rank(m):
             return slot_rank_map.get(m["model_id"], len(slot_queue) + 1000)
 
+        def _exceeds_window(m):
+            est_k = int(est_ctx_k or 0)
+            return est_k > 0 and int(m.get("max_input_k") or 200) < est_k
+
+        def _below_min_tier(m):
+            if not role_cfg or role_cfg.get("min_tier") is None:
+                return False
+            try:
+                return int(m.get("capability_tier") or 2) < int(role_cfg["min_tier"])
+            except (TypeError, ValueError):
+                return False
+
         def _layer1_instance_key(m):
             return (
                 -_pref_match(m),
                 0 if _channel_health_rank(m) > 0 else 1,
+                1 if _exceeds_window(m) else 0,
                 avoid_counts.get(m["key"], 0),
                 1 if _is_conserved_minimal(m) else 0,
+                1 if _below_min_tier(m) else 0,
                 (1 if _is_domain_avoided(m) else 0) if slot_priority_strict else 0,
                 _slot_rank(m) if slot_priority_strict else 0,
                 -_score_model_pure(m),
@@ -4869,7 +4951,12 @@ def _plan_and_lock_task_impl(
         if not pinned["can_delegate"]:
             bypassed.append("worker_allowlist")
         if caller_entry is not None and pol_global.get("forbid_uphill_edit", True):
-            ro_consult = mode == "read_only" and slot == "DEEP_RCA" and caller_entry["capability_tier"] >= 2 and pol_global.get("allow_t2_readonly_t3", True)
+            ro_consult = (
+                mode == "read_only"
+                and (slot == "DEEP_RCA" or (cross_family and slot == "MAPPER"))
+                and caller_entry["capability_tier"] >= 2
+                and pol_global.get("allow_t2_readonly_t3", True)
+            )
             if pinned["capability_tier"] > (3 if ro_consult else caller_entry["capability_tier"]):
                 bypassed.append("uphill_gate")
         if pinned["quota_snoozed"]:
@@ -4900,7 +4987,9 @@ def _plan_and_lock_task_impl(
         legal_effs = [e for e in allowed_effs if e not in banned_effs] or allowed_effs or ["medium"]
         effort = nearest_legal_effort(want_eff, legal_effs)
         if chain.get("escalate_effort") and mode == "edit" and effort not in AUTO_EFFORTS:
-            laddered = _escalate_effort_step(chain.get("prior_effort") or effort, slot_escalation_effort, legal_effs)
+            prior_eff = str(chain.get("prior_effort") or "").strip().lower()
+            base_eff = prior_eff if (prior_eff and prior_eff not in AUTO_EFFORTS) else effort
+            laddered = _escalate_effort_step(base_eff, slot_escalation_effort, legal_effs)
             if laddered != effort:
                 effort = laddered
                 effort_escalated = True
@@ -4946,7 +5035,7 @@ def _plan_and_lock_task_impl(
     )
     artifact_path = allocate_artifact_path(repo_path or ".", task_id) if (want_artifact or want_overflow_artifact) else ""
     shared_decisions_list = [str(x).strip() for x in (shared_decisions or []) if str(x).strip()]
-    strict_turn_budgets = bool(pol_global.get("strict_turn_budgets", True))
+    strict_turn_budgets = bool(pol_global.get("strict_turn_budgets", False))
 
     native_scouts = bool(pol_global.get("allow_native_readonly_scouts", True) and slot in ("BUILDER", "DEEP_RCA"))
     if mode == "read_only":
@@ -5074,7 +5163,10 @@ def _plan_and_lock_task_impl(
         if frozen_globs:
             recite.append(f"Do NOT edit frozen: `{', '.join(frozen_globs[:4])}`")
         if verify_cmds:
-            recite.append(f"Verify: `{' && '.join(verify_cmds[:3])}`")
+            v_str = " && ".join(verify_cmds[:3])
+            if len(v_str) > 120:
+                v_str = v_str[:117].rstrip() + "..."
+            recite.append(f"Verify: `{v_str}`")
         elif mode == "read_only":
             recite.append("Read-only: modify ZERO files")
         if recite:
@@ -5086,6 +5178,14 @@ def _plan_and_lock_task_impl(
         user_override["isolation"] = ud["isolation"]
     else:
         use_worktree = bool(mode == "edit" and parallel)
+    chosen_oid = chosen.get("effort_option_id")
+    if chosen_oid is None:
+        chosen_oid = DEFAULT_EFFORT_OPTION_BY_PROVIDER.get(str(chosen.get("t3_provider") or ""), "")
+    if chosen_oid and isinstance(ud.get("options"), dict) and chosen_oid in ud["options"]:
+        user_override = user_override or {"bypassed": [], "warnings": []}
+        user_override["warnings"].append(
+            f"Ignored effort key '{chosen_oid}' in user_directive.options; use user_directive.effort to override reasoning effort."
+        )
     goal_head = (goal.strip().splitlines() or ["task"])[0]
     delegate_args = build_delegate_task_args(
         chosen,
@@ -5130,6 +5230,9 @@ def _plan_and_lock_task_impl(
         "mode": mode,
         "role": slot,
         "domain": domain,
+        "cross_family": bool(cross_family),
+        "est_ctx_k": int(est_ctx_k or 0),
+        "shared_decisions": shared_decisions_list,
         "anchors": anchors,
         "parallel": bool(parallel),
         "instance_id": chosen["instance_id"],
@@ -5385,14 +5488,23 @@ def verify_locked_task(
                 raise ValueError("each critic_verdicts entry requires 'verdict' to be 'approve' or 'reject'")
             notes_txt = str(c.get("notes") or "")
             rep_p = str(c.get("report_path") or "").strip()
-            if rep_p and os.path.isfile(rep_p):
-                try:
-                    with open(rep_p, "r", encoding="utf-8", errors="replace") as rf:
-                        file_notes = rf.read(16384).strip()
-                    if file_notes:
-                        notes_txt = (f"{notes_txt}\n{file_notes}".strip() if notes_txt else file_notes)
-                except OSError:
-                    pass
+            if rep_p:
+                if os.path.isfile(rep_p):
+                    try:
+                        with open(rep_p, "r", encoding="utf-8", errors="replace") as rf:
+                            file_notes = rf.read(32769)
+                        if len(file_notes) > 32768:
+                            file_notes = file_notes[:32768].rstrip() + f"\n...(truncated at 32KB; full report at `{rep_p}`)"
+                        else:
+                            file_notes = file_notes.strip()
+                        if file_notes:
+                            notes_txt = (f"{notes_txt}\n{file_notes}".strip() if notes_txt else file_notes)
+                    except OSError as exc:
+                        warn_txt = f"[WARN: failed to read report_path `{rep_p}`: {exc}]"
+                        notes_txt = (f"{notes_txt}\n{warn_txt}".strip() if notes_txt else warn_txt)
+                else:
+                    warn_txt = f"[WARN: report_path not found `{rep_p}`]"
+                    notes_txt = (f"{notes_txt}\n{warn_txt}".strip() if notes_txt else warn_txt)
             norm_critics.append({
                 "reviewer": rev_raw.strip(),
                 "verdict": ver_raw.strip().lower(),
@@ -5574,6 +5686,10 @@ def verify_locked_task(
             verify_cmds=ticket.get("verify_cmds") or [],
             gate_exemptions=ticket.get("gate_exemptions") or None,
             parallel=bool(ticket.get("parallel", False)),
+            cross_family=bool(ticket.get("cross_family", False)),
+            est_ctx_k=int(ticket.get("est_ctx_k") or 0),
+            shared_decisions=ticket.get("shared_decisions") or [],
+            parent_thread_id=ticket.get("parent_thread_id") or "",
             baseline={
                 "repo_root": ticket.get("repo_root", ""),
                 "base_sha": ticket.get("base_sha", ""),
@@ -5630,7 +5746,7 @@ def verify_locked_task(
     os.makedirs(bundle_dir, exist_ok=True)
     bundle_path = os.path.join(bundle_dir, f"review-{task_id}.md")
     fail_log_tmp = os.path.join(bundle_dir, f"fail-{task_id}.log")
-    full_diff_out = "" if inline_bundle else allocate_full_diff_path(repo_path, task_id)
+    full_diff_out = allocate_full_diff_path(repo_path, task_id)
     for p in (bundle_path, fail_log_tmp, full_diff_out):
         if p and os.path.exists(p):
             os.unlink(p)
@@ -5824,9 +5940,23 @@ def verify_locked_task(
                 allow_readonly_followup=True,
                 cap_override_k=warm_ctx_cap_override_k,
             )
-            ro_info = {"eligible": ro_ok, "reason": ro_reason, "healthy_ctx_cap_k": ro_cap, "cache_ttl_s": warm_cache_ttl_s}
+            ro_remaining = max(0, warm_cache_ttl_s - int(idle_s)) if idle_s is not None else warm_cache_ttl_s
+            ro_unknown = []
+            if idle_s is None:
+                ro_unknown.append("idle_s")
+            if int(eff_ctx_k or 0) <= 0:
+                ro_unknown.append("ctx_k")
+            ro_info = {
+                "eligible": ro_ok,
+                "reason": ro_reason,
+                "healthy_ctx_cap_k": ro_cap,
+                "cache_ttl_s": warm_cache_ttl_s,
+                "remaining_ttl_s": ro_remaining,
+            }
+            if ro_unknown:
+                ro_info["metrics_unknown"] = ro_unknown
             if ro_ok:
-                ro_info["cache_expires_at"] = (now_dt + datetime.timedelta(seconds=warm_cache_ttl_s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                ro_info["cache_expires_at"] = (now_dt + datetime.timedelta(seconds=ro_remaining)).strftime("%Y-%m-%dT%H:%M:%SZ")
                 ro_info["child_thread_id"] = eff_child_tid
             resp["readonly_warm_followup"] = ro_info
         if ticket.get("mode") == "read_only" and ticket.get("resume_edit"):
@@ -5986,10 +6116,13 @@ def verify_locked_task(
             if has_full_diff:
                 resp["full_diff_path"] = full_diff_out
             review_task = bundle_md if not published else build_review_pointer_task(published, full_diff_path=(full_diff_out if has_full_diff else ""))
-            dedup_inline = bool((not published) and len(selected) > 1)
+            dedup_inline = bool(not published)
+            is_truncated = "> NOTE: Unified diff truncated" in bundle_md
             if dedup_inline:
                 resp["inline_review_bundle"] = bundle_md
                 resp["inline_bundle_deduplicated"] = True
+                if is_truncated:
+                    resp["inline_bundle_truncated"] = True
 
             lenses = ["spec_and_edges", "concurrency_and_security", "architecture_and_contracts"]
             critics = []
@@ -5999,11 +6132,15 @@ def verify_locked_task(
                 eff = nearest_legal_effort(base_rev_eff, legal)
                 is_same_fam_fb = bool(critic_model.get("_same_family_fallback", False))
                 is_below_floor = bool(critic_model.get("_below_tier_floor", False))
+                trunc_warn = (
+                    "\nNOTE: The inline diff is truncated; explicitly flag any uninspected regions rather than silently approving."
+                    if (dedup_inline and is_truncated) else ""
+                )
                 body_task = (
-                    f"[Attach `inline_review_bundle` from this dispatch_verify response above]\n\n"
-                    f"Focus your independent review lens on: `{lenses[idx]}`. Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence."
+                    f"[Attach `inline_review_bundle` from this dispatch_verify response above]{trunc_warn}\n\n"
+                    f"Focus your independent review lens on: `{lenses[idx]}`. Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence (<= 15 lines; if longer, write detailed notes to a file and cite `report_path`)."
                     if dedup_inline
-                    else f"{review_task}\n\nFocus your independent review lens on: `{lenses[idx]}`. Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence."
+                    else f"{review_task}\n\nFocus your independent review lens on: `{lenses[idx]}`. Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence (<= 15 lines; if longer, write detailed notes to a file and cite `report_path`)."
                 )
                 pointer = body_task
                 if is_same_fam_fb:

@@ -673,7 +673,7 @@ mde_stats = defaultdict(lambda: {
 me_stats = defaultdict(lambda: {"runs": 0, "passes": 0, "first_pass_runs": 0, "first_pass_passes": 0})
 weekly_tax = {
     "edit_runs": 0, "edit_passes": 0, "edit_alt_rev": 0, "edit_high_risk": 0,
-    "edit_cmd0": 0, "usage_runs": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
+    "edit_cmd0": 0, "token_runs": 0, "cost_runs": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
 }
 
 # Per-model chain unit economics (root_task_id -> attempts/passed)
@@ -732,15 +732,16 @@ for rec in records_in_window:
     # Usage telemetry (optional, P0 #4)
     _in_tok = rec.get("input_tokens")
     _out_tok = rec.get("output_tokens")
-    _cost_usd = rec.get("cost_usd")
-    if _in_tok is not None or _out_tok is not None or _cost_usd is not None:
-        weekly_tax["usage_runs"] += 1
+    _cost_usd = rec.get("cost_usd_est") if rec.get("cost_usd_est") is not None else rec.get("cost_usd")
+    if isinstance(_in_tok, (int, float)) or isinstance(_out_tok, (int, float)):
+        weekly_tax["token_runs"] += 1
         if isinstance(_in_tok, (int, float)):
             weekly_tax["input_tokens"] += int(_in_tok)
         if isinstance(_out_tok, (int, float)):
             weekly_tax["output_tokens"] += int(_out_tok)
-        if isinstance(_cost_usd, (int, float)):
-            weekly_tax["cost_usd"] += float(_cost_usd)
+    if isinstance(_cost_usd, (int, float)):
+        weekly_tax["cost_runs"] += 1
+        weekly_tax["cost_usd"] += float(_cost_usd)
 
     # Edit tasks populate the engineering win-rate matrix
     if rec.get("mode", "edit") == "edit":
@@ -995,14 +996,19 @@ else:
         ))
     if weekly_tax["edit_runs"] > 0:
         er = weekly_tax["edit_runs"]
+        ep = max(1, weekly_tax["edit_passes"])
         tax_bits = [
-            f"alt-review {round((weekly_tax['edit_alt_rev'] / er) * 100.0)}% ({weekly_tax['edit_alt_rev']}/{er})",
-            f"high-risk {round((weekly_tax['edit_high_risk'] / er) * 100.0)}% ({weekly_tax['edit_high_risk']}/{er})",
+            f"alt-review {round((weekly_tax['edit_alt_rev'] / ep) * 100.0)}% ({weekly_tax['edit_alt_rev']}/{weekly_tax['edit_passes']} pass)",
+            f"high-risk {round((weekly_tax['edit_high_risk'] / ep) * 100.0)}% ({weekly_tax['edit_high_risk']}/{weekly_tax['edit_passes']} pass)",
             f"cmd0 {round((weekly_tax['edit_cmd0'] / er) * 100.0)}% ({weekly_tax['edit_cmd0']}/{er})",
         ]
-        if weekly_tax["usage_runs"] > 0:
+        if weekly_tax["token_runs"] > 0:
             tax_bits.append(
-                f"usage({weekly_tax['usage_runs']} runs) in={weekly_tax['input_tokens']} out={weekly_tax['output_tokens']} cost=${weekly_tax['cost_usd']:.4f}"
+                f"tokens({weekly_tax['token_runs']} runs) in={weekly_tax['input_tokens']} out={weekly_tax['output_tokens']}"
+            )
+        if weekly_tax["cost_runs"] > 0:
+            tax_bits.append(
+                f"cost({weekly_tax['cost_runs']} runs)=${weekly_tax['cost_usd']:.4f}"
             )
         out.append("\n**Orchestration Tax Summary:** " + " | ".join(tax_bits))
 
@@ -1043,21 +1049,21 @@ else:
                 f"- **[SUBTRACT_CANDIDATE]** `{str(q.get('id') or 'unnamed')}` on `{qm}` ({pct}% pass across {mr} runs, 0 scope/shortcut fails)"
             )
 
-    # Full-stack Unhobbling signals (P1 #8): review tax, effort overkill, turn caps
+    # Full-stack Unhobbling signals (P1 #8): routine review tax, effort overkill, turn caps
     rev_approves_total = sum(a for a, _r in rev_counts.values())
     rev_rejects_total = sum(r for _a, r in rev_counts.values())
     rev_total = rev_approves_total + rev_rejects_total
+    routine_alt_rev = max(0, weekly_tax["edit_alt_rev"] - weekly_tax["edit_high_risk"])
     if (
         weekly_tax["edit_passes"] >= 5
-        and weekly_tax["edit_runs"] > 0
-        and (weekly_tax["edit_alt_rev"] / weekly_tax["edit_runs"]) >= 0.75
+        and (routine_alt_rev / weekly_tax["edit_passes"]) >= 0.60
         and rev_total >= 5
         and (rev_approves_total / rev_total) >= 0.90
     ):
-        alt_pct = round((weekly_tax["edit_alt_rev"] / weekly_tax["edit_runs"]) * 100.0)
+        alt_pct = round((routine_alt_rev / weekly_tax["edit_passes"]) * 100.0)
         app_pct = round((rev_approves_total / rev_total) * 100.0)
         subtract_lines.append(
-            f"- **[SUBTRACT_REVIEW_TAX]** alt-review ran on {weekly_tax['edit_alt_rev']}/{weekly_tax['edit_runs']} ({alt_pct}%) edits "
+            f"- **[SUBTRACT_REVIEW_TAX]** routine (non-high-risk) alt-review ran on {routine_alt_rev}/{weekly_tax['edit_passes']} ({alt_pct}%) passed edits "
             f"with {rev_approves_total}/{rev_total} ({app_pct}%) Stage-2 approvals -> trial `review_mode=\"sampled\"` or raise risk thresholds"
         )
 
