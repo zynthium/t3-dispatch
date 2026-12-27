@@ -6840,8 +6840,21 @@ def add_inbox_note(text, topic="", urgent=False, state_dir=None, now_dt=None):
 def _latest_audit_date(sdir):
     dates = []
     for p in glob.glob(os.path.join(sdir, "proposals", "*.md")):
-        m = re.match(r"(\d{4}-\d{2}-\d{2})-", os.path.basename(p))
-        if m:
+        bname = os.path.basename(p)
+        m = re.match(r"(\d{4}-\d{2}-\d{2})-", bname)
+        if not m:
+            continue
+        if bname.endswith("-weekly-healthy.md"):
+            dates.append(m.group(1))
+        elif bname.endswith("-proposal.md"):
+            try:
+                with open(p, "r", encoding="utf-8", errors="replace") as pf:
+                    if "\n## Applied " in pf.read():
+                        dates.append(m.group(1))
+            except OSError:
+                pass
+        elif not bname.endswith("-digest.md"):
+            # Backward-compatible fallback for manually archived audit records (excluding drafts/digests)
             dates.append(m.group(1))
     return max(dates) if dates else ""
 
@@ -6911,6 +6924,56 @@ def build_audit_snapshot(state_dir=None, runtime_dir=None, t3_settings_path=None
 
     for p in cfgs["prompts_doc"].get("prompts", []):
         _track("prompt", p, str(p.get("id") or p.get("target") or "?"))
+    prompt_effort_overrides = []
+    for p in cfgs["prompts_doc"].get("prompts", []):
+        pst = str(p.get("status") or "active").lower()
+        if pst in ("disabled", "rejected", "expired"):
+            continue
+        peff = str(p.get("default_effort") or "").strip().lower()
+        if peff:
+            prompt_effort_overrides.append({
+                "id": str(p.get("id") or p.get("target") or "?"),
+                "target": str(p.get("target") or "?"),
+                "default_effort": peff,
+            })
+
+    # Detect inventory drift between routing.toml [[models]] and live capabilities cache
+    cap_models = (cfgs.get("cap_cache") or {}).get("models") or []
+    live_efforts_by_id = {}
+    for cm in cap_models:
+        if not isinstance(cm, dict) or not cm.get("enabled", True) or not cm.get("can_delegate", True):
+            continue
+        cmid = str(cm.get("id") or "").strip()
+        if not cmid:
+            continue
+        eff_set = live_efforts_by_id.setdefault(cmid, set())
+        for ce in (cm.get("efforts") or []):
+            cel = str(ce or "").strip().lower()
+            if cel in VALID_ROLE_EFFORTS:
+                eff_set.add(cel)
+    stale_models = []
+    missing_tier = []
+    effort_drift = []
+    for rm in cfgs["routing_doc"].get("models", []):
+        rmid = str(rm.get("id") or "").strip()
+        if not rmid:
+            continue
+        if rm.get("capability_tier") in (None, ""):
+            missing_tier.append(rmid)
+        if live_efforts_by_id:
+            if rmid not in live_efforts_by_id:
+                stale_models.append(rmid)
+            else:
+                rt_allow = {str(e).strip().lower() for e in (rm.get("allowed_efforts") or [])}
+                rt_ban = {str(e).strip().lower() for e in (rm.get("banned_efforts") or [])}
+                extra_live = sorted(live_efforts_by_id[rmid] - rt_allow - rt_ban)
+                if extra_live:
+                    effort_drift.append(f"{rmid}(+{','.join(extra_live)})")
+    inventory_drift = {
+        "stale_models": stale_models,
+        "missing_tier": missing_tier,
+        "effort_drift": effort_drift,
+    }
     for q in cfgs["quirks"]:
         _track("quirk", q, str(q.get("id") or "?"))
     channels = []
@@ -6937,6 +7000,7 @@ def build_audit_snapshot(state_dir=None, runtime_dir=None, t3_settings_path=None
     cap_age = capabilities_snapshot_age_hours(sdir, now_dt)
     tel = summarize_telemetry(state_dir=sdir, now_dt=now_dt)
     role_pol = load_role_policy(state_dir=sdir)
+    gp = role_pol.get("global") or {}
     return {
         "generated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "state_dir": sdir,
@@ -6951,6 +7015,16 @@ def build_audit_snapshot(state_dir=None, runtime_dir=None, t3_settings_path=None
             "by_reviewer": tel.get("by_reviewer", {}),
             "orchestration_tax": tel.get("orchestration_tax", {}),
         },
+        "global_policy": {
+            "review_mode": gp.get("review_mode", DEFAULT_ROLE_POLICY_GLOBAL["review_mode"]),
+            "max_critics": gp.get("max_critics", DEFAULT_ROLE_POLICY_GLOBAL["max_critics"]),
+            "strict_turn_budgets": bool(gp.get("strict_turn_budgets", DEFAULT_ROLE_POLICY_GLOBAL["strict_turn_budgets"])),
+            "warm_cache_ttl_s": gp.get("warm_cache_ttl_s", DEFAULT_ROLE_POLICY_GLOBAL["warm_cache_ttl_s"]),
+            "forbid_uphill_edit": bool(gp.get("forbid_uphill_edit", DEFAULT_ROLE_POLICY_GLOBAL["forbid_uphill_edit"])),
+            "allow_native_readonly_scouts": bool(gp.get("allow_native_readonly_scouts", DEFAULT_ROLE_POLICY_GLOBAL["allow_native_readonly_scouts"])),
+        },
+        "prompt_effort_overrides": prompt_effort_overrides,
+        "inventory_drift": inventory_drift,
         "models": models,
         "roles": roles,
         "role_priorities": dict(role_pol.get("role_priorities") or {}),
@@ -7004,6 +7078,26 @@ def format_audit_snapshot(snap):
         out.append("\n## model_provider_priorities (quota-state.json overrides)")
         for mid in sorted(mp_ov):
             out.append(f"- {mid}: {' -> '.join(mp_ov[mid])}")
+    gp = snap.get("global_policy") or {}
+    if gp:
+        out.append(
+            f"\n## policy_global\n- review_mode={gp.get('review_mode')} max_critics={gp.get('max_critics')} "
+            f"strict_turns={gp.get('strict_turn_budgets')} warm_ttl={gp.get('warm_cache_ttl_s')}s "
+            f"forbid_uphill={gp.get('forbid_uphill_edit')}"
+        )
+    pe_ov = snap.get("prompt_effort_overrides") or []
+    if pe_ov:
+        out.append("\n## prompt_effort_overrides (overrides role slot effort!)")
+        out.extend(f"- {x['id']} ({x['target']}): default_effort={x['default_effort']}" for x in pe_ov)
+    idrift = snap.get("inventory_drift") or {}
+    if any(idrift.get(k) for k in ("stale_models", "missing_tier", "effort_drift")):
+        out.append("\n## inventory_drift (routing.toml vs capabilities)")
+        if idrift.get("stale_models"):
+            out.append(f"- stale_models: {', '.join(idrift['stale_models'])}")
+        if idrift.get("missing_tier"):
+            out.append(f"- missing_tier: {', '.join(idrift['missing_tier'])}")
+        if idrift.get("effort_drift"):
+            out.append(f"- effort_drift: {', '.join(idrift['effort_drift'])}")
     out.append(f"\n## user overrides ({len(snap['user_overrides'])}) — never change without explicit user approval")
     out.extend(f"- {o['key']} (routing.toml:{o['line']}): {o['reason'] or '(no reason)'}" for o in snap["user_overrides"])
     out.append(f"\n## expiring within {EXPIRY_HORIZON_DAYS}d ({len(snap['expiring_7d'])})")
@@ -7035,9 +7129,10 @@ def format_audit_snapshot(snap):
 def stage_proposal(topic="routing", reuse=False, with_json=False, state_dir=None, now_dt=None):
     """Copy current proposal-managed TOML (and optional role/quota JSON) state into proposals/staged-<date>-<topic>/."""
     sdir = state_dir or get_state_dir()
+    date_dt = now_dt if now_dt is not None else datetime.datetime.now().astimezone()
     now_dt = now_dt or utc_now()
     slug = re.sub(r"[^a-z0-9-]+", "-", str(topic or "routing").lower()).strip("-") or "routing"
-    dest = os.path.join(sdir, "proposals", f"staged-{now_dt.strftime('%Y-%m-%d')}-{slug}")
+    dest = os.path.join(sdir, "proposals", f"staged-{date_dt.strftime('%Y-%m-%d')}-{slug}")
     reused = False
     if os.path.exists(dest):
         if not reuse:

@@ -302,6 +302,28 @@ else:
     )
 PYEOF
     ;;
+  sync-capabilities)
+    exec python3 -c '
+import argparse, json, sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+ap = argparse.ArgumentParser(prog="t3-dispatch sync-capabilities", description="Persist orchestrator_capabilities JSON into cache/t3_capabilities.json")
+ap.add_argument("--file", default="-", help="JSON file path or - for stdin (default: stdin)")
+ns = ap.parse_args(sys.argv[2:])
+
+raw = sys.stdin.read() if ns.file == "-" else open(ns.file, "r", encoding="utf-8").read()
+try:
+    payload = json.loads(raw)
+except json.JSONDecodeError as exc:
+    sys.stderr.write(f"ERROR: invalid capabilities JSON: {exc}\n")
+    sys.exit(1)
+doc = core.save_capabilities_snapshot(payload)
+n_models = len(doc.get("models") or [])
+synced_at = doc.get("synced_at")
+print(f"==> Synced {n_models} model(s) into cache/t3_capabilities.json (synced_at={synced_at})")
+' "$ROOT_DIR/lib" "$@"
+    ;;
   audit-snapshot)
     exec python3 - "$ROOT_DIR/lib" "$@" <<'PYEOF'
 import json, sys
@@ -404,6 +426,13 @@ else:
             print(f"    {key}: {res[key].splitlines()[-1] if compact_ok else res[key]}")
     if res.get("backups"):
         print(f"    backups: {', '.join(res['backups'])}")
+    if res["status"] == "APPLIED":
+        try:
+            snap_after = core.build_audit_snapshot()
+            slots_s = ", ".join(f"{r['slot']}={r['primary']}@{r['effort']}" for r in snap_after.get("roles", []))
+            print(f"    verified: expiring_7d={len(snap_after.get('expiring_7d') or [])} | {slots_s}")
+        except Exception:
+            pass
     if ns.dry_run and res.get("diff"):
         print(res["diff"])
 sys.exit({"APPLIED": 0, "DRY_RUN_OK": 0, "NOOP": 0, "DRY_RUN_NEEDS_LIFT": 2, "REJECTED": 2, "ROLLED_BACK": 3}.get(res["status"], 1))
@@ -438,6 +467,7 @@ Commands:
                                                   Garbage-collect expired tickets, temp review bundles & abandoned staged-* dirs
   inbox [--urgent] [--topic slug] "<note>"        Record a field note into inbox/ (or --list pending notes)
   audit-snapshot [--json]                         Compact routing state for audits (roles, USER-OVERRIDEs, expiring TTLs, inbox)
+  sync-capabilities [--file path|-]               Persist orchestrator_capabilities JSON into cache/t3_capabilities.json
   stage [topic] [--reuse] [--with-json]           Copy live TOML (+ optional role/quota JSON) into proposals/staged-<date>-<topic>/
   apply-proposal <dir> [--dry-run] [--lift-override SLOT] [--proposal md]
                                                   Validate (compile --check + USER-OVERRIDE guard), back up, apply, auto-rollback

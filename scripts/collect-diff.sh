@@ -24,6 +24,7 @@ STATE_DIR="${T3_DISPATCH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/t3-dispatc
 LEDGER_PATH=""
 CHANNELS_FILE=""
 QUIRKS_PATH=""
+PROMPTS_FILE=""
 INBOX_DIR=""
 CACHE_DIR=""
 OUT_FILE=""
@@ -50,13 +51,14 @@ Paths & Overrides:
   --ledger <path>                 Custom outcomes.jsonl path
   --channels <path>               Custom channels.toml path
   --quirks <path>                 Custom quirks.toml file or quirks/ directory
+  --prompts <path>                Custom model-prompts.toml file
   --inbox <dir>                   Custom inbox/ directory
   --catalog <id>=<url_or_file>    Ad-hoc catalog source override (repeatable; supports https:// or file://)
   --out <path>                    Write rendered Markdown digest to file in addition to stdout
 
 Thresholds & Testing:
   --window-hours <hours>          Override lookback window (default: 24 for --daily, 168 for --weekly)
-  --warn-expiry-hours <hours>     TTL expiry warning horizon (default: 24 for --daily, 48 for --weekly)
+  --warn-expiry-hours <hours>     TTL expiry warning horizon (default: 24 for --daily, 168 for --weekly)
   --price-threshold <pct>         Minimum % price shift to report (default: 5.0)
   --fail-threshold <pct>          Failure-rate % threshold for anomaly alert (default: 25.0)
   --throttle-threshold <pct>      HTTP 429 rate % threshold for throttle alert (default: 20.0)
@@ -77,6 +79,7 @@ while [[ $# -gt 0 ]]; do
     --ledger) LEDGER_PATH="${2:?Missing value for --ledger}"; shift 2 ;;
     --channels) CHANNELS_FILE="${2:?Missing value for --channels}"; shift 2 ;;
     --quirks) QUIRKS_PATH="${2:?Missing value for --quirks}"; shift 2 ;;
+    --prompts) PROMPTS_FILE="${2:?Missing value for --prompts}"; shift 2 ;;
     --inbox) INBOX_DIR="${2:?Missing value for --inbox}"; shift 2 ;;
     --catalog) EXTRA_CATALOGS+=("${2:?Missing id=url for --catalog}"); shift 2 ;;
     --out) OUT_FILE="${2:?Missing value for --out}"; shift 2 ;;
@@ -108,6 +111,7 @@ if [[ -z "$QUIRKS_PATH" ]]; then
     QUIRKS_PATH="$STATE_DIR/quirks.toml"
   fi
 fi
+PROMPTS_FILE="${PROMPTS_FILE:-$STATE_DIR/model-prompts.toml}"
 INBOX_DIR="${INBOX_DIR:-$STATE_DIR/inbox}"
 CACHE_DIR="$STATE_DIR/cache"
 
@@ -121,7 +125,7 @@ fi
 
 if [[ -z "$WARN_EXPIRY_HOURS" ]]; then
   if [[ "$MODE" == "weekly" ]]; then
-    WARN_EXPIRY_HOURS="48"
+    WARN_EXPIRY_HOURS="168"
   else
     WARN_EXPIRY_HOURS="24"
   fi
@@ -143,6 +147,7 @@ export CD_STATE_DIR="$STATE_DIR"
 export CD_LEDGER_PATH="$LEDGER_PATH"
 export CD_CHANNELS_FILE="$CHANNELS_FILE"
 export CD_QUIRKS_PATH="$QUIRKS_PATH"
+export CD_PROMPTS_FILE="$PROMPTS_FILE"
 export CD_INBOX_DIR="$INBOX_DIR"
 export CD_CACHE_DIR="$CACHE_DIR"
 export CD_OUT_FILE="$OUT_FILE"
@@ -156,6 +161,7 @@ export CD_EXTRA_CATALOGS="$EXTRA_CATALOGS_JOINED"
 
 python3 - <<'PYEOF'
 import datetime
+import fnmatch
 import glob
 import json
 import os
@@ -313,6 +319,8 @@ CACHE_DIR = os.environ["CD_CACHE_DIR"]
 LEDGER_PATH = os.environ["CD_LEDGER_PATH"]
 CHANNELS_FILE = os.environ["CD_CHANNELS_FILE"]
 QUIRKS_PATH = os.environ["CD_QUIRKS_PATH"]
+PROMPTS_FILE = os.environ.get("CD_PROMPTS_FILE", "")
+STATE_DIR = os.environ.get("CD_STATE_DIR", "")
 INBOX_DIR = os.environ["CD_INBOX_DIR"]
 OUT_FILE = os.environ["CD_OUT_FILE"]
 
@@ -399,6 +407,18 @@ for qf in q_files:
     except Exception as exc:
         sys.stderr.write(f"WARN: Failed parsing quirk file {qf}: {exc}\n")
 
+prompts_list = []
+if PROMPTS_FILE and os.path.isfile(PROMPTS_FILE):
+    try:
+        pdata = load_toml_file(PROMPTS_FILE)
+        pitems = pdata.get("prompts", [])
+        if isinstance(pitems, list):
+            for pitem in pitems:
+                pitem["_source_file"] = os.path.basename(PROMPTS_FILE)
+                prompts_list.append(pitem)
+    except Exception as exc:
+        sys.stderr.write(f"WARN: Failed parsing prompts file {PROMPTS_FILE}: {exc}\n")
+
 
 # ---------------------------------------------------------------------------
 # 4. Catalog Fetch, Filter (1.5MB -> <2KB) & Structural Diff
@@ -461,7 +481,7 @@ def normalize_catalog(payload, ch_watch_re):
         if not isinstance(entry, dict):
             continue
         mid = str(entry.get("id") or entry.get("name") or "").strip()
-        if not mid or not ch_watch_re.search(mid):
+        if not mid or mid.lower().endswith(":batch") or not ch_watch_re.search(mid):
             continue
         ctx = entry.get("context_length") or entry.get("context_window") or entry.get("max_input_tokens") or 0
         try:
@@ -535,7 +555,7 @@ for ch in channels_cfg:
         continue
 
     with open(baseline_file, "r", encoding="utf-8") as f:
-        old_norm = json.load(f)
+        old_norm = {k: v for k, v in json.load(f).items() if not str(k).lower().endswith(":batch")}
 
     all_ids = sorted(set(old_norm.keys()) | set(norm.keys()))
     for mid in all_ids:
@@ -597,7 +617,7 @@ for q in quirks_list:
     qlever = str(q.get("lever") or "brief").lower()
     qrule = str(q.get("rule") or "").strip()
 
-    if qstatus in ("expired", "rejected"):
+    if qstatus in ("expired", "rejected", "disabled"):
         continue
 
     if qlever == "brief" and qrule:
@@ -612,14 +632,50 @@ for q in quirks_list:
     if exp_dt is not None:
         rem_h = (exp_dt - NOW).total_seconds() / 3600.0
         if rem_h <= 0:
-            quirk_ttl_alerts.append((qid, qmodel, qstatus, qlever, f"EXPIRED {-rem_h:.1f}h ago"))
+            quirk_ttl_alerts.append(("quirk", qid, qmodel, qstatus, qlever, f"EXPIRED {-rem_h:.1f}h ago"))
         elif exp_dt <= EXPIRY_HORIZON:
-            quirk_ttl_alerts.append((qid, qmodel, qstatus, qlever, f"EXPIRES in {rem_h:.1f}h"))
+            quirk_ttl_alerts.append(("quirk", qid, qmodel, qstatus, qlever, f"EXPIRES in {rem_h:.1f}h"))
+
+active_prompt_rules = []
+for p in prompts_list:
+    pid = str(p.get("id") or p.get("target") or "unnamed-prompt")
+    ptarget = str(p.get("target") or "unknown")
+    pstatus = str(p.get("status") or "active").lower()
+    if pstatus in ("expired", "rejected", "disabled"):
+        continue
+    ep = str(p.get("edit_prompt") or "").strip()
+    if ep:
+        active_prompt_rules.append((pid, ptarget, ep))
+    exp_dt = parse_iso_utc(str(p.get("expires_at") or ""))
+    if exp_dt is None and p.get("created_at") and p.get("ttl_days"):
+        c_dt = parse_iso_utc(str(p.get("created_at")))
+        if c_dt is not None:
+            exp_dt = c_dt + datetime.timedelta(days=float(p["ttl_days"]))
+    if exp_dt is not None:
+        rem_h = (exp_dt - NOW).total_seconds() / 3600.0
+        if rem_h <= 0:
+            quirk_ttl_alerts.append(("prompt", pid, ptarget, pstatus, "brief", f"EXPIRED {-rem_h:.1f}h ago"))
+        elif exp_dt <= EXPIRY_HORIZON:
+            quirk_ttl_alerts.append(("prompt", pid, ptarget, pstatus, "brief", f"EXPIRES in {rem_h:.1f}h"))
+
+def _prompt_matches_model(target, model_id):
+    t = str(target or "").strip()
+    m = str(model_id or "").strip()
+    if not t or not m or ":" not in t:
+        return False
+    _prov, pat = t.split(":", 1)
+    if pat == "*":
+        return False
+    return fnmatch.fnmatchcase(m, pat) or fnmatch.fnmatchcase(m.split("/")[-1], pat)
 
 quirk_budget_alerts = []
 for qmodel, entries in sorted(brief_quirks_by_model.items()):
-    rule_count = len(entries)
-    word_count = sum(len(r.split()) for _, r in entries)
+    merged_entries = list(entries)
+    for pid, ptarget, ep in active_prompt_rules:
+        if _prompt_matches_model(ptarget, qmodel):
+            merged_entries.append((f"prompt:{pid}", ep))
+    rule_count = len(merged_entries)
+    word_count = sum(len(r.split()) for _, r in merged_entries)
     if rule_count > 4 or word_count > 120:
         quirk_budget_alerts.append(
             f"`{qmodel}` brief guardrail budget exceeded: {rule_count}/4 rules, {word_count}/120 words"
@@ -670,7 +726,47 @@ mde_stats = defaultdict(lambda: {
 })
 
 # P1 #8: Full-stack Unhobbling & weekly orchestration-tax counters
-me_stats = defaultdict(lambda: {"runs": 0, "passes": 0, "first_pass_runs": 0, "first_pass_passes": 0})
+SEMANTIC_HIGH_RISK_TRIGGERS = ("sensitive_domain_path", "high_risk_primitive_in_diff")
+me_stats = defaultdict(lambda: {
+    "runs": 0, "passes": 0, "first_pass_runs": 0, "first_pass_passes": 0,
+    "worker_elapsed_sum": 0, "worker_elapsed_cnt": 0,
+})
+model_mode_stats = defaultdict(lambda: {
+    "edit_runs": 0, "edit_passes": 0, "edit_shortcut": 0, "edit_scope": 0, "edit_cmd": 0,
+    "ro_runs": 0, "ro_passes": 0, "ro_scope": 0,
+})
+ro_scope_events = []  # (ts_dt, detail_key, model) to spot concurrent dirty-worktree collisions
+
+def _find_completed_audit_dt(state_dir):
+    if not state_dir:
+        return None
+    pdir = os.path.join(state_dir, "proposals")
+    if not os.path.isdir(pdir):
+        return None
+    in_window_dts = []
+    for p in glob.glob(os.path.join(pdir, "*.md")):
+        bname = os.path.basename(p)
+        m = re.match(r"(\d{4}-\d{2}-\d{2})-", bname)
+        if not m:
+            continue
+        is_completed = bname.endswith("-weekly-healthy.md")
+        if not is_completed and bname.endswith("-proposal.md"):
+            try:
+                with open(p, "r", encoding="utf-8", errors="replace") as pf:
+                    is_completed = "\n## Applied " in pf.read()
+            except OSError:
+                is_completed = False
+        if not is_completed:
+            continue
+        dt = parse_iso_utc(m.group(1))
+        if dt is not None and WINDOW_START < dt < NOW:
+            in_window_dts.append(dt)
+    return max(in_window_dts) if in_window_dts else None
+
+last_audit_dt = _find_completed_audit_dt(STATE_DIR)
+has_in_window_audit = bool(last_audit_dt and WINDOW_START < last_audit_dt < NOW)
+pre_post_stats = defaultdict(lambda: {"pre": [0, 0, 0], "post": [0, 0, 0]})  # [runs, passes, shortcuts]
+
 weekly_tax = {
     "edit_runs": 0, "edit_passes": 0, "edit_alt_rev": 0, "edit_high_risk": 0,
     "edit_cmd0": 0, "token_runs": 0, "cost_runs": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
@@ -743,15 +839,35 @@ for rec in records_in_window:
         weekly_tax["cost_runs"] += 1
         weekly_tax["cost_usd"] += float(_cost_usd)
 
-    # Edit tasks populate the engineering win-rate matrix
-    if rec.get("mode", "edit") == "edit":
+    # Edit vs read_only split + engineering win-rate matrix
+    rec_mode = str(rec.get("mode") or "edit").lower()
+    mms = model_mode_stats[model]
+    if rec_mode == "edit":
+        mms["edit_runs"] += 1
+        if stage1 == "PASS":
+            mms["edit_passes"] += 1
+        elif stage1 == "FAIL_SHORTCUT":
+            mms["edit_shortcut"] += 1
+        elif stage1 == "FAIL_SCOPE":
+            mms["edit_scope"] += 1
+        elif stage1 == "FAIL_CMD":
+            mms["edit_cmd"] += 1
+        if has_in_window_audit:
+            bucket = "post" if rec["_dt"] >= last_audit_dt else "pre"
+            pre_post_stats[model][bucket][0] += 1
+            if stage1 == "PASS":
+                pre_post_stats[model][bucket][1] += 1
+            elif stage1 == "FAIL_SHORTCUT":
+                pre_post_stats[model][bucket][2] += 1
+
         weekly_tax["edit_runs"] += 1
         if stage1 == "PASS":
             weekly_tax["edit_passes"] += 1
-        if rec.get("needs_alt_review"):
-            weekly_tax["edit_alt_rev"] += 1
-        if rec.get("high_risk"):
-            weekly_tax["edit_high_risk"] += 1
+            if rec.get("needs_alt_review"):
+                weekly_tax["edit_alt_rev"] += 1
+            rr_set = {x.strip() for x in str(rec.get("risk_reasons") or "").split(",") if x.strip() and x.strip() != "none"}
+            if rec.get("high_risk") is True or bool(rr_set & set(SEMANTIC_HIGH_RISK_TRIGGERS)):
+                weekly_tax["edit_high_risk"] += 1
         if int(rec.get("cmd_count") or 0) == 0:
             weekly_tax["edit_cmd0"] += 1
 
@@ -759,6 +875,9 @@ for rec in records_in_window:
         me["runs"] += 1
         if stage1 == "PASS":
             me["passes"] += 1
+        if w_elapsed > 0:
+            me["worker_elapsed_sum"] += w_elapsed
+            me["worker_elapsed_cnt"] += 1
         if attempt == 1:
             me["first_pass_runs"] += 1
             if stage1 == "PASS":
@@ -788,6 +907,14 @@ for rec in records_in_window:
             st["cmd_fails"] += 1
         elif stage1 == "FAIL_EMPTY_DIFF":
             st["empty_fails"] += 1
+    else:
+        mms["ro_runs"] += 1
+        if stage1 == "PASS":
+            mms["ro_passes"] += 1
+        elif stage1 == "FAIL_SCOPE":
+            mms["ro_scope"] += 1
+            if "read_only_violation" in detail:
+                ro_scope_events.append((rec["_dt"], detail[:160], model))
 
 for (model, channel), st in mc_stats.items():
     if st["runs"] > 0:
@@ -851,7 +978,27 @@ if os.path.isdir(INBOX_DIR):
 # ---------------------------------------------------------------------------
 # 8. Render Mode-Specific Output & Enforce Zero-Noise Daily Exit Contract
 # ---------------------------------------------------------------------------
+def _run_opportunistic_gc():
+    if ACK_SNAPSHOT:
+        return
+    try:
+        _lib_candidate = os.path.abspath(os.path.join(os.path.dirname(os.environ.get("CD_CHANNELS_FILE", "")), "..", "..", ".local", "share", "t3-dispatch", "lib"))
+        for _lp in (os.path.join(os.getcwd(), "lib"), _lib_candidate):
+            if os.path.isfile(os.path.join(_lp, "t3_dispatch_core.py")):
+                if _lp not in sys.path:
+                    sys.path.insert(0, _lp)
+                import t3_dispatch_core as _core
+                _core.prune_stale_state(
+                    state_dir=os.environ.get("CD_STATE_DIR") or None,
+                    now_dt=_core.utc_now(os.environ.get("CD_NOW_ISO", "").strip()),
+                )
+                break
+    except Exception:
+        pass
+
+
 def emit_output(text, has_actionable_delta):
+    _run_opportunistic_gc()
     if OUT_FILE:
         os.makedirs(os.path.dirname(os.path.abspath(OUT_FILE)), exist_ok=True)
         with open(OUT_FILE, "w", encoding="utf-8") as f:
@@ -952,12 +1099,60 @@ else:
         for a in channel_expiry_alerts:
             out.append(f"- {a}")
 
-    # Section 2: Model x Domain x Effort Win-Rate Matrix
-    out.append("\n## 2. Model × Domain × Effort Empirical Matrix (Edit Tasks)")
+    # Section 2: Model Summary (Edit vs Read-Only, Effort, Pre/Post Audit) & Top Domain Hotspots
+    out.append("\n## 2. Model × Mode / Effort Summary & Domain Hotspots (Edit Tasks)")
+    if model_mode_stats:
+        dirty_ro_collisions = 0
+        for idx_a in range(len(ro_scope_events)):
+            t_a, det_a, _m_a = ro_scope_events[idx_a]
+            for idx_b in range(idx_a + 1, len(ro_scope_events)):
+                t_b, det_b, _m_b = ro_scope_events[idx_b]
+                if (t_b - t_a).total_seconds() > 120:
+                    break
+                if det_a == det_b:
+                    dirty_ro_collisions += 1
+                    break
+        out.append("| Model | Edit Pass | Read-Only Pass | Edit Shortcuts/Scope/Cmd | Pre → Post Last Audit (Edit) |")
+        out.append("| :--- | :--- | :--- | :--- | :--- |")
+        for m, mms in sorted(model_mode_stats.items()):
+            ed_s = f"{mms['edit_passes']}/{mms['edit_runs']} ({round(100.0 * mms['edit_passes'] / mms['edit_runs'])}%)" if mms["edit_runs"] else "-"
+            ro_s = f"{mms['ro_passes']}/{mms['ro_runs']} ({round(100.0 * mms['ro_passes'] / mms['ro_runs'])}%)" if mms["ro_runs"] else "-"
+            if mms["ro_scope"]:
+                ro_s += f" [{mms['ro_scope']} scope]"
+            err_s = f"{mms['edit_shortcut']} / {mms['edit_scope']} / {mms['edit_cmd']}" if mms["edit_runs"] else "-"
+            pp_s = "-"
+            if has_in_window_audit and m in pre_post_stats:
+                pre_r, pre_p, pre_sh = pre_post_stats[m]["pre"]
+                post_r, post_p, post_sh = pre_post_stats[m]["post"]
+                if pre_r and post_r:
+                    pp_s = f"{round(100*pre_p/pre_r)}%({pre_sh}sh/{pre_r}) → {round(100*post_p/post_r)}%({post_sh}sh/{post_r})"
+            out.append(f"| `{m}` | {ed_s} | {ro_s} | {err_s} | {pp_s} |")
+        if dirty_ro_collisions:
+            out.append(f"- Note: `{dirty_ro_collisions}` read-only `FAIL_SCOPE` event(s) matched identical dirty file sets within 120s (likely shared-worktree concurrent edits, not model drift).")
+
+    if me_stats:
+        out.append("\n**Model × Effort Breakdown (Edit Tasks):**")
+        out.append("| Model | Effort | Runs | Win% | 1st-Pass% | Avg Wall |")
+        out.append("| :--- | :--- | ---: | ---: | ---: | ---: |")
+        for (model, effort), mest in sorted(me_stats.items()):
+            r_cnt = mest["runs"]
+            w_pct = f"{(mest['passes'] / r_cnt) * 100.0:.0f}%" if r_cnt else "-"
+            fp_pct = f"{(mest['first_pass_passes'] / mest['first_pass_runs']) * 100.0:.0f}%" if mest["first_pass_runs"] else "-"
+            wl_s = f"{mest['worker_elapsed_sum'] / mest['worker_elapsed_cnt']:.0f}s" if mest["worker_elapsed_cnt"] else "-"
+            out.append(f"| `{model}` | `{effort}` | {r_cnt} | {w_pct} | {fp_pct} | {wl_s} |")
+
     if mde_stats:
+        MAX_DOMAIN_ROWS = 30
+        sorted_mde = sorted(
+            mde_stats.items(),
+            key=lambda kv: (0 if (kv[1]["runs"] - kv[1]["passes"]) > 0 else 1, -kv[1]["runs"], kv[0]),
+        )
+        shown_mde = sorted_mde[:MAX_DOMAIN_ROWS]
+        omitted_mde = len(sorted_mde) - len(shown_mde)
+        out.append("\n**Top Domain Hotspots (Edit Tasks):**")
         out.append("| Model | Domain | Effort | Runs | Win% | 1st-Pass% | Scope / Shortcut / Cmd / Empty | Avg Turns | Avg Wall | Top Shortcut Signatures |")
         out.append("| :--- | :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :--- |")
-        for (model, domain, effort), st in sorted(mde_stats.items()):
+        for (model, domain, effort), st in shown_mde:
             runs = st["runs"]
             win_pct = (st["passes"] / runs) * 100.0 if runs else 0.0
             fp_str = f"{(st['first_pass_passes'] / st['first_pass_runs']) * 100.0:.0f}%" if st["first_pass_runs"] else "-"
@@ -966,6 +1161,8 @@ else:
             brk = f"{st['scope_fails']} / {st['shortcut_fails']} / {st['cmd_fails']} / {st['empty_fails']}"
             top_sc = ", ".join(f"{k}({v})" for k, v in sorted(st["shortcut_cats"].items(), key=lambda x: -x[1])[:3]) or "-"
             out.append(f"| `{model}` | `{domain}` | `{effort}` | {runs} | {win_pct:.0f}% | {fp_str} | {brk} | {avg_t:.1f} | {wall_str} | {top_sc} |")
+        if omitted_mde > 0:
+            out.append(f"- *(Omitted `{omitted_mde}` additional lower-signal domain rows; top `{MAX_DOMAIN_ROWS}` failures & high-volume domains shown above.)*")
         econ_parts = []
         for m, chains in sorted(model_chains.items()):
             succ = [c["attempts"] for c in chains.values() if c["passed"]]
@@ -1023,7 +1220,7 @@ else:
         model_sc_scope_fails[m] += st["reasons"].get("FAIL_SHORTCUT", 0) + st["reasons"].get("FAIL_SCOPE", 0)
 
     if quirk_ttl_alerts:
-        for qid, qmodel, qstatus, qlever, ttl_msg in quirk_ttl_alerts:
+        for qkind, qid, qmodel, qstatus, qlever, ttl_msg in quirk_ttl_alerts:
             m_runs = model_run_counts.get(qmodel, 0)
             m_fails = model_fail_counts.get(qmodel, 0)
             if m_runs >= 3 and m_fails == 0:
@@ -1032,9 +1229,9 @@ else:
                 rec = f"{m_fails}/{m_runs} local failures persist -> harden into `verify-diff.sh` / routing ban or renew"
             else:
                 rec = f"insufficient local runs ({m_runs}) -> extend trial +14d or retire"
-            out.append(f"- **[{ttl_msg}]** `{qid}` (model=`{qmodel}`, status=`{qstatus}`, lever=`{qlever}`) — {rec}")
+            out.append(f"- **[{ttl_msg}]** {qkind} `{qid}` (target=`{qmodel}`, status=`{qstatus}`, lever=`{qlever}`) — {rec}")
     else:
-        out.append("- Zero quirks expired or expiring within horizon.")
+        out.append("- Zero quirks or prompts expired or expiring within horizon.")
 
     subtract_lines = []
     for q in quirks_list:
@@ -1054,26 +1251,42 @@ else:
     rev_rejects_total = sum(r for _a, r in rev_counts.values())
     rev_total = rev_approves_total + rev_rejects_total
     routine_alt_rev = max(0, weekly_tax["edit_alt_rev"] - weekly_tax["edit_high_risk"])
-    if (
-        weekly_tax["edit_passes"] >= 5
-        and (routine_alt_rev / weekly_tax["edit_passes"]) >= 0.60
-        and rev_total >= 5
-        and (rev_approves_total / rev_total) >= 0.90
-    ):
+    if weekly_tax["edit_passes"] >= 5 and (routine_alt_rev / weekly_tax["edit_passes"]) >= 0.60:
         alt_pct = round((routine_alt_rev / weekly_tax["edit_passes"]) * 100.0)
-        app_pct = round((rev_approves_total / rev_total) * 100.0)
-        subtract_lines.append(
-            f"- **[SUBTRACT_REVIEW_TAX]** routine (non-high-risk) alt-review ran on {routine_alt_rev}/{weekly_tax['edit_passes']} ({alt_pct}%) passed edits "
-            f"with {rev_approves_total}/{rev_total} ({app_pct}%) Stage-2 approvals -> trial `review_mode=\"sampled\"` or raise risk thresholds"
-        )
+        if rev_total >= 5 and (rev_approves_total / rev_total) >= 0.90:
+            app_pct = round((rev_approves_total / rev_total) * 100.0)
+            subtract_lines.append(
+                f"- **[SUBTRACT_REVIEW_TAX]** routine (non-high-risk) alt-review ran on {routine_alt_rev}/{weekly_tax['edit_passes']} ({alt_pct}%) passed edits "
+                f"with {rev_approves_total}/{rev_total} ({app_pct}%) Stage-2 approvals -> trial `review_mode=\"sampled\"` or raise risk thresholds"
+            )
+        elif weekly_tax["edit_passes"] >= 10 and (routine_alt_rev / weekly_tax["edit_passes"]) >= 0.80:
+            subtract_lines.append(
+                f"- **[SUBTRACT_REVIEW_TAX]** routine (non-high-risk) alt-review over-triggered on {routine_alt_rev}/{weekly_tax['edit_passes']} ({alt_pct}%) passed edits "
+                f"-> verify `review_mode=\"risk_gated\"` and split `reviewer_effort_standard=\"medium\"`"
+            )
+
+    global_low_med_runs = sum(st["runs"] for (_m, ef), st in me_stats.items() if ef in ("low", "medium"))
+    global_low_med_passes = sum(st["passes"] for (_m, ef), st in me_stats.items() if ef in ("low", "medium"))
+    global_low_med_rate = (global_low_med_passes / global_low_med_runs) if global_low_med_runs >= 3 else None
 
     for (me_model, me_eff), mest in sorted(me_stats.items()):
         if me_eff in ("high", "xhigh") and mest["first_pass_runs"] >= 5:
             fp_ratio = mest["first_pass_passes"] / mest["first_pass_runs"]
+            m_total_edits = model_mode_stats[me_model]["edit_runs"]
+            high_share = (mest["runs"] / m_total_edits) if m_total_edits else 0.0
+            m_eff_rate = mest["passes"] / max(1, mest["runs"])
+            m_lm_runs = sum(st["runs"] for (mm, ef), st in me_stats.items() if mm == me_model and ef in ("low", "medium"))
+            m_lm_passes = sum(st["passes"] for (mm, ef), st in me_stats.items() if mm == me_model and ef in ("low", "medium"))
+            ref_lm_rate = (m_lm_passes / m_lm_runs) if m_lm_runs >= 3 else global_low_med_rate
             if fp_ratio >= 0.90:
                 subtract_lines.append(
                     f"- **[SUBTRACT_EFFORT_OVERKILL]** `{me_model}` at `{me_eff}` hit {round(fp_ratio * 100.0)}% 1st-pass "
                     f"({mest['first_pass_passes']}/{mest['first_pass_runs']}) -> trial stepping `initial_effort` down to `medium` or `auto`"
+                )
+            elif high_share >= 0.70 and ref_lm_rate is not None and ref_lm_rate >= m_eff_rate:
+                subtract_lines.append(
+                    f"- **[SUBTRACT_EFFORT_OVERKILL]** `{me_model}` ran `{me_eff}` on {mest['runs']}/{m_total_edits} ({round(high_share * 100.0)}%) edits "
+                    f"at {round(m_eff_rate * 100.0)}% win vs {round(ref_lm_rate * 100.0)}% on low/medium -> check prompt `default_effort` lock and enable `medium -> high` laddering"
                 )
 
     for tm_model, mr in sorted(model_run_counts.items()):
@@ -1149,21 +1362,4 @@ else:
             out.append(f"- {w}")
 
     emit_output("\n".join(out), has_weekly_delta)
-
-# Silent opportunistic state GC (preserves NO_DELTA zero-noise contract)
-try:
-    _lib_candidate = os.path.abspath(os.path.join(os.path.dirname(os.environ.get("CD_CHANNELS_FILE", "")), "..", "..", ".local", "share", "t3-dispatch", "lib"))
-    for _lp in (os.path.join(os.getcwd(), "lib"), _lib_candidate):
-        if os.path.isfile(os.path.join(_lp, "t3_dispatch_core.py")):
-            if _lp not in sys.path:
-                sys.path.insert(0, _lp)
-            import t3_dispatch_core as _core
-            if os.environ.get("CD_ACK_SNAPSHOT") != "1":
-                _core.prune_stale_state(
-                    state_dir=os.environ.get("CD_STATE_DIR") or None,
-                    now_dt=_core.utc_now(os.environ.get("CD_NOW_ISO", "").strip()),
-                )
-            break
-except Exception:
-    pass
 PYEOF

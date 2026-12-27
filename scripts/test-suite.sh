@@ -3741,5 +3741,157 @@ PYEOF
 pass "Audit hardening (D1-D6, cross_family, spaces-in-path, warm TTL, risk recalibration, telemetry) verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
+# ---------------------------------------------------------------------------
+# Suite 19: t3-dispatch-audit P0/P1 Hardening (7d prompt/quirk expiry parity,
+#           reachable GC, :batch filter, Model/Mode/Pre-Post rollup, audit-snapshot drift & sync-capabilities)
+# ---------------------------------------------------------------------------
+banner "Suite 19: t3-dispatch-audit P0/P1 hardening (expiry parity, GC, batch filter, drift & sync-capabilities)"
+python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
+import json, os, shutil, subprocess, sys, tempfile
+
+h1, repo_root = sys.argv[1], sys.argv[2]
+rdir = f"{h1}/.local/share/t3-dispatch"
+cli = f"{h1}/.local/bin/t3-dispatch"
+sys.path.insert(0, f"{repo_root}/lib")
+import t3_dispatch_core as core
+
+tmp19 = tempfile.mkdtemp(prefix="t3d-s19-")
+s19 = os.path.join(tmp19, "state")
+st19 = os.path.join(tmp19, "settings.json")
+os.makedirs(os.path.join(s19, "telemetry"), exist_ok=True)
+os.makedirs(os.path.join(s19, "proposals"), exist_ok=True)
+os.makedirs(os.path.join(s19, "cache", "bundles"), exist_ok=True)
+for fn in ("routing", "channels", "quirks", "model-prompts"):
+    shutil.copyfile(f"{repo_root}/skills/t3-dispatch/templates/{fn}.example.toml", f"{s19}/{fn}.toml")
+
+# Seed settings + capabilities via `t3-dispatch sync-capabilities` CLI
+open(st19, "w").write(json.dumps({"providers": {
+    "codex": {"enabled": True}, "antigravity": {"enabled": True},
+}}))
+cap_payload = {"providers": [
+    {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+     "models": [{"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh"]}]}]},
+    {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+     "models": [
+         {"id": "gemini-4-neon", "options": [{"id": "thought_level", "values": ["low", "medium", "high", "xhigh"]}]},
+         {"id": "gemini-4-carbon", "options": [{"id": "thought_level", "values": ["medium", "high"]}]},
+     ]},
+]}
+env19 = dict(os.environ)
+env19.update({
+    "HOME": h1, "T3_DISPATCH_HOME": repo_root,
+    "T3_DISPATCH_STATE_DIR": s19, "T3_SETTINGS_PATH": st19,
+})
+env19.pop("BASH_ENV", None)
+sp = subprocess.run([f"{repo_root}/bin/t3-dispatch", "sync-capabilities"], input=json.dumps(cap_payload), env=env19, capture_output=True, text=True)
+assert sp.returncode == 0 and "Synced 3 model(s)" in sp.stdout, (sp.returncode, sp.stdout, sp.stderr)
+assert os.path.isfile(os.path.join(s19, "cache", "t3_capabilities.json"))
+
+# 1. _latest_audit_date ignores unapplied digests/proposals and honors applied proposals
+open(os.path.join(s19, "proposals", "2026-12-23-weekly-proposal.md"), "w").write("# old\n\n## Applied 2026-12-23 10:00Z\n- ok\n")
+open(os.path.join(s19, "proposals", "2026-12-27-weekly-digest.md"), "w").write("# digest only\n")
+open(os.path.join(s19, "proposals", "2026-12-27-draft-proposal.md"), "w").write("# unapplied proposal\n")
+assert core._latest_audit_date(s19) == "2026-12-23", core._latest_audit_date(s19)
+
+# 2. audit-snapshot surfaces prompt_effort_overrides, global_policy & inventory_drift
+with open(os.path.join(s19, "model-prompts.toml"), "a", encoding="utf-8") as pf:
+    pf.write(
+        '\n[[prompts]]\nid = "neon-hard-high"\ntarget = "antigravity:gemini-4-neon"\nstatus = "trial"\n'
+        'created_at = "2026-12-16"\nttl_days = 14\ndefault_effort = "high"\n'
+        'edit_prompt = "' + ("word " * 125).strip() + '"\n'
+    )
+# Remove banned_efforts=["xhigh"] on gemini-4-neon (not gemini-helium!) + add stale model lacking capability_tier
+rt_txt = open(os.path.join(s19, "routing.toml"), "r", encoding="utf-8").read()
+neon_idx = rt_txt.index('id = "gemini-4-neon"')
+neon_ban_idx = rt_txt.index('banned_efforts = ["xhigh"]', neon_idx)
+rt_txt = rt_txt[:neon_ban_idx] + 'banned_efforts = []' + rt_txt[neon_ban_idx + len('banned_efforts = ["xhigh"]'):]
+rt_txt += (
+    '\n[[models]]\nid = "stale-removed-model"\nt3_provider = "codex"\nfamily = "openai"\n'
+    'preferred_channel = "t3-subscriptions"\nmax_input_k = 128\nallowed_efforts = ["low"]\n'
+    'banned_efforts = []\ndisqualified_from_review = true\ndomain_strengths = []\n'
+)
+open(os.path.join(s19, "routing.toml"), "w", encoding="utf-8").write(rt_txt)
+snap19 = core.build_audit_snapshot(state_dir=s19, runtime_dir=repo_root, t3_settings_path=st19, now_dt=core.parse_iso_utc("2026-12-27T12:00:00Z"))
+assert snap19["last_audit"] == "2026-12-23", snap19["last_audit"]
+assert any(x["id"] == "neon-hard-high" and x["default_effort"] == "high" for x in snap19["prompt_effort_overrides"]), snap19["prompt_effort_overrides"]
+assert "stale-removed-model" in snap19["inventory_drift"]["stale_models"], snap19["inventory_drift"]
+assert "stale-removed-model" in snap19["inventory_drift"]["missing_tier"], snap19["inventory_drift"]
+assert any("gemini-4-neon(+xhigh)" in x for x in snap19["inventory_drift"]["effort_drift"]), snap19["inventory_drift"]
+snap19_txt = core.format_audit_snapshot(snap19)
+assert "## policy_global" in snap19_txt and "## prompt_effort_overrides" in snap19_txt and "## inventory_drift" in snap19_txt, snap19_txt
+
+# 3. collect-diff.sh --weekly: 7d prompt+quirk expiry, combined 120w budget, :batch filter, reachable GC,
+#    semantic high_risk parity, effort-overkill on lower high-winrate, Model/Mode/Pre-Post rollup & 30-row domain cap
+cat_file = os.path.join(tmp19, "cat.json")
+open(cat_file, "w").write(json.dumps({"data": [
+    {"id": "anthropic/claude-opus-5.6", "context_length": 1000000, "pricing": {"prompt": "0.000004", "completion": "0.00002"}},
+    {"id": "anthropic/claude-opus-5.6:batch", "context_length": 1000000, "pricing": {"prompt": "0.000002", "completion": "0.00001"}},
+]}))
+# Seed old baseline containing a legacy :batch key so upgrade emits ZERO :batch REMOVED_MODEL noise
+open(os.path.join(s19, "cache", "baseline_mock-cat.json"), "w").write(json.dumps({
+    "anthropic/claude-opus-5.6": {"context_length": 1000000, "input_per_1m": 4.0, "output_per_1m": 20.0, "cache_per_1m": None},
+    "anthropic/claude-opus-5.6:batch": {"context_length": 1000000, "input_per_1m": 2.0, "output_per_1m": 10.0, "cache_per_1m": None},
+}))
+open(os.path.join(s19, "channels.toml"), "w").write(
+    f'[[channels]]\nid = "mock-cat"\nprovider_family = "aggregator"\ncatalog_url = "file://{cat_file}"\nstatus = "healthy"\ncost_multiplier = 1.0\npriority = 1\n'
+)
+# Plant an expired bundle file (>14d old mtime) to verify opportunistic GC actually runs (not dead code!)
+old_bundle = os.path.join(s19, "cache", "bundles", "stale-bundle.txt")
+open(old_bundle, "w").write("stale")
+old_ts = core.parse_iso_utc("2026-12-01T00:00:00Z").timestamp()
+os.utime(old_bundle, (old_ts, old_ts))
+
+# Seed outcomes: 35 distinct domains (tests 30-row cap), pre/post 12-23, semantic high_risk via risk_reasons,
+# high effort (80% win) vs medium (100% win), and 2 concurrent read_only FAIL_SCOPE collisions
+with open(os.path.join(s19, "telemetry", "outcomes.jsonl"), "w", encoding="utf-8") as lf:
+    for i in range(35):
+        ts_day = "2026-12-21" if i < 5 else "2026-12-25"
+        ok = False if i in (0, 6, 7) else True
+        lf.write(json.dumps({
+            "ts": f"{ts_day}T10:{i:02d}:00Z", "model": "gemini-4-neon", "channel": "t3-subscriptions",
+            "effort": "high", "domain": f"dom-{i:02d}", "mode": "edit", "attempt": 1,
+            "task_id": f"t-n-{i}", "root_task_id": f"t-n-{i}",
+            "stage1": "PASS" if ok else "FAIL_SHORTCUT",
+            "detail": "" if ok else "hits=1 [lint_suppress@a.py:1]",
+            "needs_alt_review": ok, "high_risk": None,
+            "risk_reasons": "sensitive_domain_path" if (ok and i == 10) else "none",
+            "cmd_count": 1, "worker_elapsed_s": 600,
+        }) + "\n")
+    for j in range(4):
+        lf.write(json.dumps({
+            "ts": f"2026-12-26T11:0{j}:00Z", "model": "gemini-4-neon", "channel": "t3-subscriptions",
+            "effort": "medium", "domain": "dom-med", "mode": "edit", "attempt": 1,
+            "task_id": f"t-m-{j}", "root_task_id": f"t-m-{j}", "stage1": "PASS",
+            "needs_alt_review": True, "high_risk": False, "cmd_count": 1, "worker_elapsed_s": 200,
+        }) + "\n")
+    for k in range(2):
+        lf.write(json.dumps({
+            "ts": f"2026-12-26T12:00:{k*20:02d}Z", "model": "gemini-helium", "channel": "t3-subscriptions",
+            "effort": "low", "domain": "scan", "mode": "read_only", "attempt": 1,
+            "task_id": f"t-ro-{k}", "root_task_id": f"t-ro-{k}", "stage1": "FAIL_SCOPE",
+            "detail": "read_only_violation: touched 2 file(s) [deploy/.env,docs/OPS.md]",
+            "cmd_count": 0,
+        }) + "\n")
+
+cd19 = subprocess.run(
+    ["bash", f"{repo_root}/scripts/collect-diff.sh", "--weekly",
+     "--state-dir", s19, "--now", "2026-12-27T12:00:00Z"],
+    env=env19, capture_output=True, text=True,
+)
+assert cd19.returncode == 0, (cd19.returncode, cd19.stderr)
+wk19 = cd19.stdout
+assert ":batch" not in wk19, wk19[:1200]
+assert "prompt `neon-hard-high`" in wk19 and "EXPIRES in" in wk19, wk19
+assert "[BUDGET_OVERFLOW]" in wk19 and "gemini-4-neon" in wk19, wk19
+assert "Omitted `6` additional lower-signal domain rows" in wk19, wk19
+assert "Pre → Post Last Audit" in wk19 and "→" in wk19, wk19
+assert "identical dirty file sets within 120s" in wk19, wk19
+assert "high-risk 3% (1/36 pass)" in wk19, wk19
+assert "[SUBTRACT_EFFORT_OVERKILL]" in wk19, wk19
+assert not os.path.exists(old_bundle), "Opportunistic GC in collect-diff.sh failed to prune expired bundle!"
+PYEOF
+pass "t3-dispatch-audit P0/P1 hardening (expiry parity, GC, batch filter, rollup, drift & sync-capabilities) verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
 echo ""
-echo "ALL $PASS_SUITES/18 COMPREHENSIVE V3.2 E2E SUITES PASSED."
+echo "ALL $PASS_SUITES/19 COMPREHENSIVE V3.2 E2E SUITES PASSED."
