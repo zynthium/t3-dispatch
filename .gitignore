@@ -33,3 +33,6 @@ Thumbs.db
 ui-server.json
 ui-server.log
 t3_capabilities.json
+
+# Local-only private notes & audit reports
+docs/local/
