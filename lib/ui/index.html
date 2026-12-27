@@ -3,6 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+  try {
+    var s = localStorage.getItem("color-scheme");
+    if (s === "light" || s === "dark") {
+      document.querySelector('meta[name="color-scheme"]').content = s;
+    }
+  } catch (e) {}
+  </script>
   <meta name="t3-csrf-token" content="__T3_CSRF_TOKEN__">
   <title>t3-dispatch · 优先级调度控制台</title>
   <link rel="stylesheet" href="/assets/styles.css">
@@ -16,6 +25,21 @@
         <div class="status-strip" id="hdr-status">加载中...</div>
       </div>
       <div class="hdr-actions">
+        <button type="button" id="theme-toggle" class="theme-toggle" data-action="toggle-theme">
+          <span class="theme-opt theme-opt-to-dark">
+            <svg class="theme-icon" aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+            </svg>
+            <span class="sr-only">切换到暗色主题</span>
+          </span>
+          <span class="theme-opt theme-opt-to-light">
+            <svg class="theme-icon" aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+            <span class="sr-only">切换到亮色主题</span>
+          </span>
+        </button>
         <button type="button" class="primary" data-action="refresh">刷新</button>
         <details class="more-menu" id="more-menu">
           <summary>更多 ▾</summary>

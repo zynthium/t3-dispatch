@@ -415,6 +415,9 @@ try:
     assert "q-show-disabled" in html and "q-show-unrouted" in html
     for needle in (
         "<header>",
+        '<meta name="color-scheme" content="light dark">',
+        'id="theme-toggle"',
+        'data-action="toggle-theme"',
         "<main>",
         "<search",
         'closedby="any"',
@@ -490,6 +493,8 @@ try:
         "setPointerCapture",
         "moveBefore",
         "closedBy",
+        "toggleColorScheme",
+        "color-scheme",
     ):
         assert needle in all_js, f"Missing expected JS token across /assets/*.js: {needle}"
     for needle in (
@@ -497,6 +502,9 @@ try:
         "overscroll-behavior: contain",
         "align-items: stretch",
         "::details-content",
+        "light-dark(",
+        'meta[name="color-scheme"][content="dark"]',
+        'meta[name="color-scheme"][content="light"]',
     ):
         assert needle in css_text, f"Missing expected CSS token in /assets/styles.css: {needle}"
 
