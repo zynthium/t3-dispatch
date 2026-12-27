@@ -763,9 +763,13 @@ DEFAULT_ROLE_POLICY_GLOBAL = {
     "allow_t2_readonly_t3": True,
     "block_unknown_caller": True,
     "auto_sync_provider_symlinks": True,
-    "max_critics": 3,
+    "max_critics": 1,
+    "review_mode": "risk_gated",
     "allow_native_readonly_scouts": True,
+    "strict_turn_budgets": True,
     "warm_cache_ttl_s": 300,
+    "warm_cache_ttl_by_family": {},
+    "warm_ctx_cap_k": 0,
     "enforce_reviewer_tier_floor": True,
     "allow_same_family_fallback": True,
 }
@@ -773,6 +777,13 @@ DEFAULT_ROLE_POLICY_GLOBAL = {
 TIER_LABELS = {1: "T1", 2: "T2", 3: "T3"}
 VALID_ROLE_SLOTS = ("SCANNER", "MAPPER", "BUILDER", "DEEP_RCA", "VISUAL_DATA")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh")
+AUTO_EFFORTS = ("auto", "omit")
+VALID_ROLE_EFFORTS = VALID_EFFORTS + AUTO_EFFORTS
+VALID_REVIEW_MODES = ("risk_gated", "sampled", "on_demand")
+REVIEWER_META_KEYS = ("reviewer_effort", "reviewer_effort_standard", "reviewer_effort_high_risk", "allow_same_family")
+SEMANTIC_HIGH_RISK_TRIGGERS = ("sensitive_domain_path", "high_risk_primitive_in_diff")
+CORRECTNESS_FAILURE_CLASSES = ("FAIL_CMD", "REVIEW_REJECT")
+INLINE_BUNDLE_MAX_BYTES = 28000
 
 
 def _dedupe_nonempty_str_list(items):
@@ -878,13 +889,29 @@ def load_role_policy(state_dir=None):
                                 value = raw_g[k]
                                 if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 3:
                                     glob_cfg[k] = value
-                            elif k in ("allow_native_readonly_scouts", "enforce_reviewer_tier_floor", "allow_same_family_fallback"):
+                            elif k == "review_mode":
+                                value = str(raw_g[k] or "").strip().lower()
+                                if value in VALID_REVIEW_MODES:
+                                    glob_cfg[k] = value
+                            elif k in ("allow_native_readonly_scouts", "strict_turn_budgets", "enforce_reviewer_tier_floor", "allow_same_family_fallback"):
                                 if isinstance(raw_g[k], bool):
                                     glob_cfg[k] = raw_g[k]
                             elif k == "warm_cache_ttl_s":
                                 value = raw_g[k]
                                 if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 3600:
                                     glob_cfg[k] = value
+                            elif k == "warm_ctx_cap_k":
+                                value = raw_g[k]
+                                if isinstance(value, int) and not isinstance(value, bool) and (value == 0 or 32 <= value <= 1000):
+                                    glob_cfg[k] = value
+                            elif k == "warm_cache_ttl_by_family":
+                                if isinstance(raw_g[k], dict):
+                                    fam_ttls = {}
+                                    for fk, fv in raw_g[k].items():
+                                        fl = str(fk or "").strip().lower()
+                                        if fl and isinstance(fv, int) and not isinstance(fv, bool) and 0 <= fv <= 3600:
+                                            fam_ttls[fl] = fv
+                                    glob_cfg[k] = fam_ttls
                             else:
                                 glob_cfg[k] = bool(raw_g[k])
                 raw_m = loaded.get("models")
@@ -904,14 +931,14 @@ def load_role_policy(state_dir=None):
                     for sk, sv in raw_re.items():
                         slot_u = str(sk or "").strip().upper()
                         eff_l = str(sv or "").strip().lower() if isinstance(sv, str) else ""
-                        if slot_u and eff_l in VALID_EFFORTS:
+                        if slot_u and eff_l in VALID_ROLE_EFFORTS:
                             role_efforts[slot_u] = eff_l
                 raw_revp = loaded.get("reviewer_priorities")
                 if isinstance(raw_revp, dict):
                     for fk, fv in raw_revp.items():
                         fam_l = str(fk or "").strip().lower()
                         cleaned = _dedupe_nonempty_str_list(fv)
-                        if fam_l and fam_l not in ("reviewer_effort", "allow_same_family") and cleaned:
+                        if fam_l and fam_l not in REVIEWER_META_KEYS and cleaned:
                             reviewer_priorities[fam_l] = cleaned
         except Exception:
             pass
@@ -925,15 +952,33 @@ def load_role_policy(state_dir=None):
 
 
 def _save_role_policy_raw(rpath, glob_cfg, models_cfg, role_priorities=None, role_efforts=None, reviewer_priorities=None):
-    max_critics = glob_cfg.get("max_critics", 3)
+    max_critics = glob_cfg.get("max_critics", DEFAULT_ROLE_POLICY_GLOBAL["max_critics"])
     if not isinstance(max_critics, int) or isinstance(max_critics, bool) or not 1 <= max_critics <= 3:
         raise ValueError("max_critics must be an integer from 1 to 3")
+    review_mode = str(glob_cfg.get("review_mode", DEFAULT_ROLE_POLICY_GLOBAL["review_mode"]) or "").strip().lower()
+    if review_mode not in VALID_REVIEW_MODES:
+        raise ValueError(f"review_mode must be one of {', '.join(VALID_REVIEW_MODES)}")
     allow_scouts = glob_cfg.get("allow_native_readonly_scouts", True)
     if not isinstance(allow_scouts, bool):
         raise ValueError("allow_native_readonly_scouts must be a boolean")
+    strict_turns = glob_cfg.get("strict_turn_budgets", True)
+    if not isinstance(strict_turns, bool):
+        raise ValueError("strict_turn_budgets must be a boolean")
     warm_ttl = glob_cfg.get("warm_cache_ttl_s", 300)
     if not isinstance(warm_ttl, int) or isinstance(warm_ttl, bool) or not 0 <= warm_ttl <= 3600:
         raise ValueError("warm_cache_ttl_s must be an integer from 0 to 3600")
+    warm_ctx_cap = glob_cfg.get("warm_ctx_cap_k", 0)
+    if not isinstance(warm_ctx_cap, int) or isinstance(warm_ctx_cap, bool) or not (warm_ctx_cap == 0 or 32 <= warm_ctx_cap <= 1000):
+        raise ValueError("warm_ctx_cap_k must be 0 (auto) or an integer from 32 to 1000")
+    raw_fam_ttls = glob_cfg.get("warm_cache_ttl_by_family") or {}
+    if not isinstance(raw_fam_ttls, dict):
+        raise ValueError("warm_cache_ttl_by_family must be an object mapping family -> TTL seconds (0..3600)")
+    clean_fam_ttls = {}
+    for fk, fv in sorted(raw_fam_ttls.items()):
+        fl = str(fk or "").strip().lower()
+        if not fl or isinstance(fv, bool) or not isinstance(fv, int) or not 0 <= fv <= 3600:
+            raise ValueError(f"warm_cache_ttl_by_family['{fk}'] must be an integer from 0 to 3600")
+        clean_fam_ttls[fl] = fv
     enforce_tier_floor = glob_cfg.get("enforce_reviewer_tier_floor", True)
     if not isinstance(enforce_tier_floor, bool):
         raise ValueError("enforce_reviewer_tier_floor must be a boolean")
@@ -969,43 +1014,42 @@ def _save_role_policy_raw(rpath, glob_cfg, models_cfg, role_priorities=None, rol
         slot_u = str(sk or "").strip().upper()
         eff_l = str(sv or "").strip().lower() if isinstance(sv, str) else ""
         if slot_u and eff_l:
-            if eff_l not in VALID_EFFORTS:
-                raise ValueError(f"Invalid role effort '{sv}' for slot '{slot_u}' (valid: {', '.join(VALID_EFFORTS)})")
+            if eff_l not in VALID_ROLE_EFFORTS:
+                raise ValueError(f"Invalid role effort '{sv}' for slot '{slot_u}' (valid: {', '.join(VALID_ROLE_EFFORTS)})")
             clean_re[slot_u] = eff_l
 
     clean_revp = {}
     for fk, fv in sorted((reviewer_priorities or {}).items()):
         fam_l = str(fk or "").strip().lower()
         cleaned = _dedupe_nonempty_str_list(fv)
-        if fam_l and fam_l not in ("reviewer_effort", "allow_same_family") and cleaned:
+        if fam_l and fam_l not in REVIEWER_META_KEYS and cleaned:
             clean_revp[fam_l] = cleaned
 
+    global_out = {}
+    for k in DEFAULT_ROLE_POLICY_GLOBAL:
+        if k == "max_critics":
+            global_out[k] = max_critics
+        elif k == "review_mode":
+            global_out[k] = review_mode
+        elif k == "allow_native_readonly_scouts":
+            global_out[k] = allow_scouts
+        elif k == "strict_turn_budgets":
+            global_out[k] = strict_turns
+        elif k == "warm_cache_ttl_s":
+            global_out[k] = warm_ttl
+        elif k == "warm_cache_ttl_by_family":
+            global_out[k] = clean_fam_ttls
+        elif k == "warm_ctx_cap_k":
+            global_out[k] = warm_ctx_cap
+        elif k == "enforce_reviewer_tier_floor":
+            global_out[k] = enforce_tier_floor
+        elif k == "allow_same_family_fallback":
+            global_out[k] = allow_same_fam_fb
+        else:
+            global_out[k] = bool(glob_cfg.get(k, DEFAULT_ROLE_POLICY_GLOBAL[k]))
     doc = {
         "updated_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "global": {
-            k: (
-                max_critics
-                if k == "max_critics"
-                else (
-                    allow_scouts
-                    if k == "allow_native_readonly_scouts"
-                    else (
-                        warm_ttl
-                        if k == "warm_cache_ttl_s"
-                        else (
-                            enforce_tier_floor
-                            if k == "enforce_reviewer_tier_floor"
-                            else (
-                                allow_same_fam_fb
-                                if k == "allow_same_family_fallback"
-                                else bool(glob_cfg.get(k, DEFAULT_ROLE_POLICY_GLOBAL[k]))
-                            )
-                        )
-                    )
-                )
-            )
-            for k in DEFAULT_ROLE_POLICY_GLOBAL
-        },
+        "global": global_out,
         "models": clean_models,
     }
     if clean_rp:
@@ -1305,11 +1349,32 @@ def set_global_role_policy(updates, state_dir=None, runtime_dir=None, t3_setting
                     if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 3:
                         raise ValueError("max_critics must be an integer from 1 to 3")
                     rp["global"][k] = value
+                elif k == "review_mode":
+                    value = str(updates[k] or "").strip().lower() if isinstance(updates[k], str) else ""
+                    if value not in VALID_REVIEW_MODES:
+                        raise ValueError(f"review_mode must be one of {', '.join(VALID_REVIEW_MODES)}")
+                    rp["global"][k] = value
                 elif k == "warm_cache_ttl_s":
                     value = updates[k]
                     if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 3600:
                         raise ValueError("warm_cache_ttl_s must be an integer from 0 to 3600")
                     rp["global"][k] = value
+                elif k == "warm_ctx_cap_k":
+                    value = updates[k]
+                    if not isinstance(value, int) or isinstance(value, bool) or not (value == 0 or 32 <= value <= 1000):
+                        raise ValueError("warm_ctx_cap_k must be 0 (auto) or an integer from 32 to 1000")
+                    rp["global"][k] = value
+                elif k == "warm_cache_ttl_by_family":
+                    value = updates[k]
+                    if not isinstance(value, dict):
+                        raise ValueError("warm_cache_ttl_by_family must be an object mapping family -> TTL seconds (0..3600)")
+                    clean_f = {}
+                    for fk, fv in value.items():
+                        fl = str(fk or "").strip().lower()
+                        if not fl or isinstance(fv, bool) or not isinstance(fv, int) or not 0 <= fv <= 3600:
+                            raise ValueError(f"warm_cache_ttl_by_family['{fk}'] must be an integer from 0 to 3600")
+                        clean_f[fl] = fv
+                    rp["global"][k] = clean_f
                 else:
                     if not isinstance(updates[k], bool):
                         raise ValueError(f"{k} must be a boolean")
@@ -1397,14 +1462,14 @@ def set_role_priority(slot, models=None, default_effort=None, reset_default=Fals
     eff_val = None
     if has_effort:
         if not isinstance(default_effort, str):
-            raise ValueError(f"Invalid default_effort '{default_effort}' (valid: {', '.join(VALID_EFFORTS)}, or 'default'/'reset'/'clear').")
+            raise ValueError(f"Invalid default_effort '{default_effort}' (valid: {', '.join(VALID_ROLE_EFFORTS)}, or 'default'/'reset'/'clear').")
         eff_l = default_effort.strip().lower()
         if eff_l in ("", "default", "reset", "clear"):
             clear_effort = True
-        elif eff_l in VALID_EFFORTS:
+        elif eff_l in VALID_ROLE_EFFORTS:
             eff_val = eff_l
         else:
-            raise ValueError(f"Invalid default_effort '{default_effort}' (valid: {', '.join(VALID_EFFORTS)}, or 'default'/'reset'/'clear').")
+            raise ValueError(f"Invalid default_effort '{default_effort}' (valid: {', '.join(VALID_ROLE_EFFORTS)}, or 'default'/'reset'/'clear').")
 
     with state_lock(sdir):
         rp = load_role_policy(sdir)
@@ -1440,7 +1505,7 @@ def set_reviewer_priority(author_family, models=None, reset_default=False, state
     """
     sdir = state_dir or get_state_dir()
     fam = str(author_family or "").strip().lower()
-    if not fam or fam in ("reviewer_effort", "allow_same_family") or fam.startswith("deep_arch_reviewer_for_"):
+    if not fam or fam in REVIEWER_META_KEYS or fam.startswith("deep_arch_reviewer_for_"):
         raise ValueError(f"Invalid author_family '{author_family}'.")
 
     if reset_default:
@@ -1541,8 +1606,12 @@ def pick_effort_option(options):
 
 
 def nearest_legal_effort(want, legal):
-    """Pick `want` if legal, else the closest legal effort (ties resolve to the cheaper one)."""
-    want = str(want or "medium").lower()
+    """Pick `want` if legal, else the closest legal effort (ties resolve to the cheaper one).
+    'auto' / 'omit' pass through so adaptive-reasoning models/harnesses choose natively.
+    """
+    want = str(want or "medium").strip().lower()
+    if want in AUTO_EFFORTS:
+        return "auto"
     if want in legal or not legal:
         return want
 
@@ -1553,14 +1622,45 @@ def nearest_legal_effort(want, legal):
     return min(legal, key=lambda e: (abs(rank(e) - w), rank(e)))
 
 
-def build_delegate_task_args(entry, effort, task_text, title, task_role, client_request_id, isolation=""):
-    """Build arguments that match the T3 Code `delegate_task` schema verbatim."""
+def _escalate_effort_step(cur_effort, target_effort, legal):
+    """Step effort up one legal notch toward `target_effort` after a correctness failure."""
+    cur_l = str(cur_effort or "medium").strip().lower()
+    tgt_l = str(target_effort or "high").strip().lower()
+    if cur_l in AUTO_EFFORTS or tgt_l in AUTO_EFFORTS:
+        return cur_l
+    if not legal:
+        return cur_l
+
+    def rank(e):
+        return EFFORT_ORDER.index(e) if e in EFFORT_ORDER else EFFORT_ORDER.index("medium")
+
+    tgt = nearest_legal_effort(tgt_l, legal)
+    cur_r = rank(cur_l)
+    tgt_r = rank(tgt)
+    if cur_r >= tgt_r:
+        return cur_l
+    higher = sorted((e for e in legal if cur_r < rank(e) <= tgt_r), key=rank)
+    return higher[0] if higher else tgt
+
+
+def build_delegate_task_args(
+    entry, effort, task_text, title, task_role, client_request_id, isolation="", extra_options=None
+):
+    """Build arguments matching the T3 Code `delegate_task` schema while forward-passing unknown options."""
     target = {"providerInstanceId": entry["instance_id"], "model": entry["model_id"]}
     oid = entry.get("effort_option_id")
     if oid is None:  # not described by a live capabilities snapshot
         oid = DEFAULT_EFFORT_OPTION_BY_PROVIDER.get(str(entry.get("t3_provider") or ""), "")
-    if oid and effort:
-        target["options"] = {oid: effort}
+    eff_l = str(effort or "").strip().lower()
+    opts = {}
+    if oid and eff_l and eff_l not in AUTO_EFFORTS:
+        opts[oid] = eff_l
+    if isinstance(extra_options, dict):
+        for ok, ov in extra_options.items():
+            if ok and ov is not None:
+                opts[str(ok)] = ov
+    if opts:
+        target["options"] = opts
     args = {
         "task": task_text,
         "title": str(title or "").strip()[:80] or "t3-dispatch task",
@@ -1761,15 +1861,28 @@ def format_review_contract_section(ticket):
     return "\n".join(lines) + "\n\n"
 
 
-def build_review_pointer_task(bundle_path):
+def allocate_full_diff_path(repo_path, task_id):
+    """Allocate a git-ignored path for an untruncated diff when a review bundle truncates."""
+    out_dir = _git_dispatch_dir(repo_path, prune_glob="full-diff-*.diff")
+    if not out_dir:
+        return ""
+    return os.path.join(out_dir, f"full-diff-{task_id}.diff")
+
+
+def build_review_pointer_task(bundle_path, full_diff_path=""):
     """Short delegate_task body that points the reviewer at the on-disk bundle."""
+    extra = (
+        f"\nIf the bundle diff is truncated, inspect the full diff selectively at `{full_diff_path}`."
+        if full_diff_path else ""
+    )
     return (
-        "[Role: T3 Delegated Subagent — Cross-Family Read-Only Semantic Reviewer | Complete in ONE turn. "
-        "Do NOT load t3-dispatch. Do NOT modify files or call delegate_task.]\n\n"
-        f"Read the review bundle first: `{bundle_path}`\n"
+        "[Role: T3 Delegated Subagent — Cross-Family Read-Only Semantic Reviewer | Aim for 1 turn; open cited repo "
+        "files or any full-diff path only when truncated or confirming a suspected defect. Do NOT load t3-dispatch. "
+        "Do NOT modify files or call delegate_task.]\n\n"
+        f"Read the review bundle first: `{bundle_path}`{extra}\n"
         "It contains the locked task contract (spec compliance), the Stage-1 gate certificate (already verified, "
         "do not re-run), the semantic audit mandate, any personalized reviewer guardrails, the touched-files "
-        "manifest and the U15 diff. Follow its mandate; open other repo files only to confirm a suspected defect.\n\n"
+        "manifest and the U15 diff. Follow its mandate.\n\n"
         "Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence."
     )
 
@@ -2149,6 +2262,19 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
         "domains": defaultdict(lambda: [0, 0])
     })
     by_channel = defaultdict(lambda: {"runs": 0, "passes": 0, "429_total": 0, "quota_events": 0})
+    by_effort = defaultdict(lambda: {
+        "runs": 0, "passes": 0, "worker_elapsed_sum": 0, "worker_elapsed_cnt": 0,
+        "tokens_total": 0, "cost_usd_total": 0.0, "usage_runs": 0,
+    })
+    by_role = defaultdict(lambda: {"runs": 0, "passes": 0, "worker_elapsed_sum": 0, "worker_elapsed_cnt": 0})
+    tax = {
+        "edit_runs": 0, "edit_passes": 0, "alt_review_triggered": 0, "high_risk_count": 0,
+        "cmd0_edit_count": 0, "verify_duration_sum": 0, "verify_duration_cnt": 0,
+        "worker_elapsed_sum": 0, "worker_elapsed_cnt": 0, "warm_reused_runs": 0,
+        "brief_bytes_sum": 0, "brief_bytes_cnt": 0,
+        "usage_reported_runs": 0, "input_tokens_total": 0, "output_tokens_total": 0,
+        "cached_tokens_total": 0, "reasoning_tokens_total": 0, "cost_usd_total": 0.0,
+    }
     total_quality_runs = 0
     total_quota_events = 0
 
@@ -2168,12 +2294,19 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
                 mid = str(rec.get("model") or "unknown")
                 cid = str(rec.get("channel") or "default")
                 dom = str(rec.get("domain") or "general")
+                eff_k = str(rec.get("effort") or "unspecified").lower()
+                role_k = str(rec.get("role") or "unknown").upper()
+                mode_k = str(rec.get("mode") or "edit").lower()
                 st = str(rec.get("stage1") or "")
                 h429 = int(rec.get("http_429") or 0)
                 turns = int(rec.get("turns") or 0)
                 attempt = int(rec.get("attempt") or 1)
                 root_id = str(rec.get("root_task_id") or rec.get("task_id") or "")
                 w_elapsed = int(rec.get("worker_elapsed_s") or 0)
+                v_dur = int(rec.get("duration_s") or 0)
+                cmd_cnt = int(rec.get("cmd_count") or 0)
+                warm_r = int(rec.get("warm_rounds") or 0)
+                b_bytes = int(rec.get("brief_bytes") or 0)
 
                 bm = by_model[mid]
                 bc = by_channel[cid]
@@ -2192,6 +2325,62 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
                 if w_elapsed > 0:
                     bm["worker_elapsed_sum"] += w_elapsed
                     bm["worker_elapsed_cnt"] += 1
+                    tax["worker_elapsed_sum"] += w_elapsed
+                    tax["worker_elapsed_cnt"] += 1
+                if v_dur >= 0:
+                    tax["verify_duration_sum"] += v_dur
+                    tax["verify_duration_cnt"] += 1
+                if warm_r > 0:
+                    tax["warm_reused_runs"] += 1
+                if b_bytes > 0:
+                    tax["brief_bytes_sum"] += b_bytes
+                    tax["brief_bytes_cnt"] += 1
+
+                be = by_effort[eff_k]
+                be["runs"] += 1
+                if w_elapsed > 0:
+                    be["worker_elapsed_sum"] += w_elapsed
+                    be["worker_elapsed_cnt"] += 1
+                br = by_role[role_k]
+                br["runs"] += 1
+                if w_elapsed > 0:
+                    br["worker_elapsed_sum"] += w_elapsed
+                    br["worker_elapsed_cnt"] += 1
+
+                in_tok = rec.get("input_tokens")
+                out_tok = rec.get("output_tokens")
+                cache_tok = rec.get("cached_tokens")
+                reas_tok = rec.get("reasoning_tokens")
+                cost_v = rec.get("cost_usd_est")
+                has_usage = any(v is not None for v in (in_tok, out_tok, cache_tok, reas_tok, cost_v))
+                if has_usage:
+                    tax["usage_reported_runs"] += 1
+                    be["usage_runs"] += 1
+                    it = int(in_tok or 0)
+                    ot = int(out_tok or 0)
+                    ct = int(cache_tok or 0)
+                    rt = int(reas_tok or 0)
+                    cv = float(cost_v or 0.0)
+                    tax["input_tokens_total"] += it
+                    tax["output_tokens_total"] += ot
+                    tax["cached_tokens_total"] += ct
+                    tax["reasoning_tokens_total"] += rt
+                    tax["cost_usd_total"] += cv
+                    be["tokens_total"] += it + ot
+                    be["cost_usd_total"] += cv
+
+                if mode_k == "edit":
+                    tax["edit_runs"] += 1
+                    if cmd_cnt == 0:
+                        tax["cmd0_edit_count"] += 1
+                    if st == "PASS":
+                        tax["edit_passes"] += 1
+                        if rec.get("needs_alt_review"):
+                            tax["alt_review_triggered"] += 1
+                        rr_set = {x.strip() for x in str(rec.get("risk_reasons") or "").split(",") if x.strip() and x.strip() != "none"}
+                        if rec.get("high_risk") is True or bool(rr_set & set(SEMANTIC_HIGH_RISK_TRIGGERS)):
+                            tax["high_risk_count"] += 1
+
                 if attempt == 1:
                     bm["first_pass_runs"] += 1
                     if st == "PASS":
@@ -2205,6 +2394,8 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
                 if st == "PASS":
                     bm["passes"] += 1
                     bm["domains"][dom][0] += 1
+                    be["passes"] += 1
+                    br["passes"] += 1
                 elif st == "FAIL_SHORTCUT":
                     bm["shortcut_fails"] += 1
                 elif st == "FAIL_SCOPE":
@@ -2240,8 +2431,14 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
         }
 
     # Stage-2 cross-family review verdicts live in a separate ledger so they never skew Stage-1 win-rates.
+    passed_roots = set()
+    for _m_st in by_model.values():
+        for _rid, _cst in _m_st["chains"].items():
+            if _cst.get("passed"):
+                passed_roots.add(_rid)
     reviews_path = os.path.join(os.path.dirname(os.path.abspath(ledger)), "reviews.jsonl")
     review_batches = set()
+    by_reviewer = defaultdict(lambda: {"reviews": 0, "approves": 0, "rejects": 0, "rejected_roots": set()})
     if os.path.isfile(reviews_path):
         with open(reviews_path, "r", encoding="utf-8") as f:
             for raw in f:
@@ -2258,6 +2455,17 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
                     "shortcut_fails": 0, "scope_fails": 0, "cmd_fails": 0,
                     "quota_events": 0, "http_429": 0, "avg_turns": 0.0, "domain_win": {},
                 })
+                rev_key = str(rec.get("reviewer") or "unknown")
+                indiv_verdict = str(rec.get("verdict") or rec.get("aggregate_verdict") or "").lower()
+                br_st = by_reviewer[rev_key]
+                br_st["reviews"] += 1
+                if indiv_verdict == "reject":
+                    br_st["rejects"] += 1
+                    rid_r = str(rec.get("root_task_id") or rec.get("task_id") or "")
+                    if rid_r:
+                        br_st["rejected_roots"].add(rid_r)
+                else:
+                    br_st["approves"] += 1
                 batch_key = (str(rec.get("task_id") or ""), str(rec.get("batch_review_id") or ""))
                 if rec.get("batch_review_id") and batch_key in review_batches:
                     continue
@@ -2269,11 +2477,76 @@ def summarize_telemetry(state_dir=None, now_dt=None, days=7):
     for ms in model_summary.values():
         ms.setdefault("review_approves", 0)
         ms.setdefault("review_rejects", 0)
+    reviewer_summary = {
+        rk: {
+            "reviews": rv["reviews"],
+            "approves": rv["approves"],
+            "rejects": rv["rejects"],
+            "reject_rate_pct": round((rv["rejects"] / rv["reviews"]) * 100.0, 1) if rv["reviews"] else None,
+            "post_reject_passes": sum(1 for rid in rv["rejected_roots"] if rid in passed_roots),
+        }
+        for rk, rv in sorted(by_reviewer.items())
+    }
+
+    total_rev_approves = sum(ms["review_approves"] for ms in model_summary.values())
+    total_rev_rejects = sum(ms["review_rejects"] for ms in model_summary.values())
+    total_reviews = total_rev_approves + total_rev_rejects
+    total_passes = sum(ms["passes"] for ms in model_summary.values())
+    effort_summary = {
+        ek: {
+            "runs": ev["runs"],
+            "passes": ev["passes"],
+            "win_rate_pct": round((ev["passes"] / ev["runs"]) * 100.0, 1) if ev["runs"] else None,
+            "avg_worker_elapsed_s": round(ev["worker_elapsed_sum"] / ev["worker_elapsed_cnt"], 1) if ev["worker_elapsed_cnt"] else None,
+            "tokens_total": ev["tokens_total"] if ev["usage_runs"] else None,
+            "cost_usd_total": round(ev["cost_usd_total"], 4) if ev["usage_runs"] else None,
+        }
+        for ek, ev in sorted(by_effort.items())
+    }
+    role_summary = {
+        rk: {
+            "runs": rv["runs"],
+            "passes": rv["passes"],
+            "win_rate_pct": round((rv["passes"] / rv["runs"]) * 100.0, 1) if rv["runs"] else None,
+            "avg_worker_elapsed_s": round(rv["worker_elapsed_sum"] / rv["worker_elapsed_cnt"], 1) if rv["worker_elapsed_cnt"] else None,
+        }
+        for rk, rv in sorted(by_role.items())
+    }
+    ep = tax["edit_passes"]
+    er = tax["edit_runs"]
+    orch_tax = {
+        "edit_runs": er,
+        "edit_passes": ep,
+        "alt_review_triggered": tax["alt_review_triggered"],
+        "alt_review_rate_pct": round((tax["alt_review_triggered"] / ep) * 100.0, 1) if ep else None,
+        "high_risk_count": tax["high_risk_count"],
+        "high_risk_rate_pct": round((tax["high_risk_count"] / ep) * 100.0, 1) if ep else None,
+        "cmd0_edit_count": tax["cmd0_edit_count"],
+        "cmd0_edit_rate_pct": round((tax["cmd0_edit_count"] / er) * 100.0, 1) if er else None,
+        "reviews_total": total_reviews,
+        "reviews_per_edit_pass": round(total_reviews / ep, 2) if ep else None,
+        "review_reject_rate_pct": round((total_rev_rejects / total_reviews) * 100.0, 1) if total_reviews else None,
+        "avg_verify_duration_s": round(tax["verify_duration_sum"] / tax["verify_duration_cnt"], 1) if tax["verify_duration_cnt"] else None,
+        "avg_worker_elapsed_s": round(tax["worker_elapsed_sum"] / tax["worker_elapsed_cnt"], 1) if tax["worker_elapsed_cnt"] else None,
+        "warm_reused_runs": tax["warm_reused_runs"],
+        "brief_bytes_avg": round(tax["brief_bytes_sum"] / tax["brief_bytes_cnt"], 1) if tax["brief_bytes_cnt"] else None,
+        "usage_reported_runs": tax["usage_reported_runs"],
+        "input_tokens_total": tax["input_tokens_total"] if tax["usage_reported_runs"] else None,
+        "output_tokens_total": tax["output_tokens_total"] if tax["usage_reported_runs"] else None,
+        "cached_tokens_total": tax["cached_tokens_total"] if tax["usage_reported_runs"] else None,
+        "reasoning_tokens_total": tax["reasoning_tokens_total"] if tax["usage_reported_runs"] else None,
+        "cost_usd_total": round(tax["cost_usd_total"], 4) if tax["usage_reported_runs"] else None,
+        "cost_per_pass_usd": round(tax["cost_usd_total"] / total_passes, 4) if (tax["usage_reported_runs"] and total_passes) else None,
+    }
     return {
         "total_runs": total_quality_runs,
         "total_quota_events": total_quota_events,
         "models": model_summary,
         "channels": dict(by_channel),
+        "by_effort": effort_summary,
+        "by_role": role_summary,
+        "by_reviewer": reviewer_summary,
+        "orchestration_tax": orch_tax,
     }
 
 
@@ -2513,7 +2786,7 @@ def _select_cross_family_reviewers(
 
     configured_rev_ids = set()
     for k, v in rev_map.items():
-        if str(k).strip().lower() in ("reviewer_effort", "allow_same_family"):
+        if str(k).strip().lower() in REVIEWER_META_KEYS:
             continue
         tmp_ids = []
         _extend_ids(tmp_ids, v)
@@ -2897,7 +3170,8 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
                 default_models.append(mv)
         custom_models = rp_role_prios.get(sl)
         models_q = list(custom_models) if custom_models else list(default_models)
-        routing_def_eff = str(rcfg.get("default_effort") or "medium").strip().lower()
+        routing_def_eff = str(rcfg.get("initial_effort") or rcfg.get("default_effort") or "medium").strip().lower()
+        routing_esc_eff = str(rcfg.get("escalation_effort") or "high").strip().lower()
         eff_override = rp_role_effs.get(sl)
         eff_default = eff_override or routing_def_eff
         prio_custom = sl in rp_role_prios
@@ -2911,13 +3185,14 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
             "priority_customized": prio_custom,
             "default_effort": eff_default,
             "routing_default_effort": routing_def_eff,
+            "escalation_effort": routing_esc_eff,
         })
 
     rev_map = cfgs["routing_doc"].get("reviewers", {}) or {}
     rev_fams = ["openai", "gemini", "anthropic"]
     for raw_k in rev_map.keys():
         kl = str(raw_k or "").strip().lower()
-        if not kl or kl in ("reviewer_effort", "allow_same_family"):
+        if not kl or kl in REVIEWER_META_KEYS:
             continue
         if kl.startswith("deep_arch_reviewer_for_"):
             suffix = kl[len("deep_arch_reviewer_for_"):].strip()
@@ -2928,7 +3203,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
             rev_fams.append(kl)
     for raw_k in rp_rev_prios.keys():
         kl = str(raw_k or "").strip().lower()
-        if kl and kl not in ("reviewer_effort", "allow_same_family") and kl not in rev_fams:
+        if kl and kl not in REVIEWER_META_KEYS and kl not in rev_fams:
             rev_fams.append(kl)
 
     def _extend_rev_models(dest, val):
@@ -2939,7 +3214,7 @@ def build_registered_models_catalog(state_dir=None, runtime_dir=None, t3_setting
                 dest.append(s)
 
     gp = role_pol.get("global") or {}
-    max_critics_cfg = int(gp.get("max_critics", 3))
+    max_critics_cfg = int(gp.get("max_critics", DEFAULT_ROLE_POLICY_GLOBAL["max_critics"]))
     enforce_tier_floor_cfg = bool(gp.get("enforce_reviewer_tier_floor", True))
     allow_same_family_fb_cfg = bool(gp.get("allow_same_family_fallback", True))
     reviewer_queues = []
@@ -3198,6 +3473,7 @@ def resolve_retry_chain(sdir, retry_of, new_mode="edit"):
         "failed_models": [], "failure_fingerprints": [], "resume_edit": None,
         "original_goal": "", "attempt_history": [], "last_failure_fingerprint": "",
         "same_root_cause_streak": 0, "parent_thread_id": "", "parent_artifact_path": "",
+        "escalate_effort": False, "prior_effort": "", "escalation_reason": "",
     }
     parent = load_ticket(sdir, str(retry_of or "").strip())
     if not parent:
@@ -3220,6 +3496,12 @@ def resolve_retry_chain(sdir, retry_of, new_mode="edit"):
     parent_art = str(parent.get("artifact_path") or "").strip()
     if parent_art and not os.path.isfile(parent_art):
         parent_art = ""
+    parent_outcome = str(parent.get("outcome") or "").strip().upper()
+    parent_rev = str(parent.get("review_verdict") or "").strip().lower()
+    # Outcome-driven effort laddering: escalate ONLY on correctness failures (FAIL_CMD / REVIEW_REJECT),
+    # never on execution-discipline violations (FAIL_SCOPE / FAIL_SHORTCUT / FAIL_EMPTY_DIFF).
+    is_correctness_fail = (parent_outcome in CORRECTNESS_FAILURE_CLASSES) or (parent_rev == "reject")
+    esc_reason = ("review_reject" if parent_rev == "reject" else parent_outcome.lower()) if is_correctness_fail else ""
     chain.update(
         attempt=int(parent.get("attempt") or 1) + 1,
         root_task_id=parent.get("root_task_id") or parent["task_id"],
@@ -3233,17 +3515,35 @@ def resolve_retry_chain(sdir, retry_of, new_mode="edit"):
         same_root_cause_streak=int(parent.get("same_root_cause_streak") or 0),
         parent_thread_id=str(parent.get("parent_thread_id") or "").strip(),
         parent_artifact_path=parent_art if parent.get("mode") == "read_only" else "",
+        escalate_effort=bool(is_correctness_fail and new_mode == "edit"),
+        prior_effort=str(parent.get("effort") or "").strip().lower(),
+        escalation_reason=esc_reason,
     )
     return chain
 
 
-def compute_healthy_ctx_cap_k(max_input_k=200, family=""):
+def _resolve_warm_ttl(pol_global, family=""):
+    """Resolve effective warm-reuse cache TTL: respects global kill-switch (0) and optional per-family overrides."""
+    base_ttl = int((pol_global or {}).get("warm_cache_ttl_s", DEFAULT_WARM_CACHE_TTL_S))
+    if base_ttl <= 0:
+        return 0
+    fam_map = (pol_global or {}).get("warm_cache_ttl_by_family") or {}
+    fam_l = str(family or "").strip().lower()
+    if fam_l and isinstance(fam_map, dict) and fam_l in fam_map:
+        return int(fam_map[fam_l])
+    return base_ttl
+
+
+def compute_healthy_ctx_cap_k(max_input_k=200, family="", cap_override_k=0):
     """Healthy context ceiling (in K tokens) for warm subagent reuse:
-    min(120K hard ceiling, 50% of model context window, provider stepped-pricing threshold).
+    min(120K hard ceiling, 50% of model context window, provider stepped-pricing threshold),
+    or an explicit user-configured cap_override_k (clamped to window size) for future long-context models.
     """
     win_k = int(max_input_k or 200)
     if win_k <= 0:
         win_k = 200
+    if int(cap_override_k or 0) > 0:
+        return min(int(cap_override_k), win_k)
     ratio_cap = max(32, int(win_k * WARM_CTX_WINDOW_RATIO))
     tiered_cap = TIERED_PRICING_THRESHOLD_K.get(str(family or "").lower(), WARM_CTX_HARD_CAP_K)
     return min(WARM_CTX_HARD_CAP_K, ratio_cap, tiered_cap)
@@ -3262,9 +3562,11 @@ def evaluate_warm_reuse(
     same_root_cause_streak=1,
     context_noisy=False,
     parent_thread_id="",
+    allow_readonly_followup=False,
+    cap_override_k=0,
 ):
-    """Deterministically decides whether a failing edit worker may be warmly continued via t3_thread_send."""
-    healthy_cap = compute_healthy_ctx_cap_k(max_input_k=max_input_k, family=family)
+    """Deterministically decides whether a worker thread may be warmly continued via t3_thread_send."""
+    healthy_cap = compute_healthy_ctx_cap_k(max_input_k=max_input_k, family=family, cap_override_k=cap_override_k)
     ttl = int(warm_cache_ttl_s if warm_cache_ttl_s is not None else DEFAULT_WARM_CACHE_TTL_S)
     if ttl <= 0:
         return False, "warm_reuse_disabled", healthy_cap
@@ -3275,8 +3577,17 @@ def evaluate_warm_reuse(
     if saved_parent and cur_parent and saved_parent != cur_parent:
         return False, "cross_fork_parent_mismatch", healthy_cap
     slot = str(ticket.get("role") or "").upper()
-    if str(ticket.get("mode") or "edit") != "edit" or slot in ("MAPPER", "DEEP_RCA"):
-        return False, "ephemeral_readonly_task", healthy_cap
+    mode_s = str(ticket.get("mode") or "edit")
+    if mode_s != "edit" or slot in ("MAPPER", "DEEP_RCA"):
+        if (
+            allow_readonly_followup
+            and mode_s == "read_only"
+            and slot in ("MAPPER", "DEEP_RCA")
+            and str(failure or "") in ("", "FOLLOWUP_OPEN_QUESTIONS")
+        ):
+            pass  # clean read-only MAPPER/DEEP_RCA investigation eligible for warm continuation
+        else:
+            return False, "ephemeral_readonly_task", healthy_cap
     if slot == "SCANNER":
         return False, "role_upgrade_requires_cold_restart", healthy_cap
     if str(failure) == "FAIL_EMPTY_DIFF":
@@ -3291,7 +3602,7 @@ def evaluate_warm_reuse(
         return False, "prefix_cache_cold", healthy_cap
     if int(ctx_k or 0) > healthy_cap:
         return False, "context_budget_exceeded", healthy_cap
-    return True, "eligible", healthy_cap
+    return True, ("readonly_clean_followup" if mode_s == "read_only" else "eligible"), healthy_cap
 
 
 def _append_attempt_history(ticket, failure, summary="", fail_log_path="", fingerprint="", disproven=""):
@@ -3342,6 +3653,63 @@ def _format_warm_followup_message(ticket, failure, why, guidance, fail_log_path=
         lines.append(f"- **Required Verification Commands**: `{' && '.join(vcmds)}`")
     lines.append("If this same root cause fails again with no new evidence, stop immediately as `Blocked` with exact `path:line` details.")
     return "\n".join(lines)
+
+
+def _is_docs_only_scope(allow_globs, anchors):
+    """True when scoped edit targets are exclusively documentation/text paths."""
+    items = [str(x).strip().lower() for x in (list(allow_globs or []) + list(anchors or [])) if str(x).strip()]
+    if not items:
+        return False
+    for p in items:
+        if p.startswith("docs/") or p.endswith((".md", ".mdx", ".rst", ".txt")) or os.path.basename(p).startswith(("license", "changelog")):
+            continue
+        return False
+    return True
+
+
+def _suggest_verify_cmds(repo_root):
+    """Infer up to 2 lightweight, fail-fast verification command suggestions from repo markers."""
+    root = str(repo_root or "").strip()
+    if not root or not os.path.isdir(root):
+        return []
+    out = []
+    if os.path.isfile(os.path.join(root, "Cargo.toml")):
+        out.append("cargo test")
+    if os.path.isfile(os.path.join(root, "pyproject.toml")) or os.path.isfile(os.path.join(root, "pytest.ini")):
+        out.append("pytest -x")
+    if os.path.isfile(os.path.join(root, "package.json")):
+        out.append("npm test")
+    if os.path.isfile(os.path.join(root, "go.mod")):
+        out.append("go test -failfast ./...")
+    if not out and os.path.isfile(os.path.join(root, "scripts", "test-suite.sh")):
+        out.append("bash scripts/test-suite.sh")
+    if not out and os.path.isfile(os.path.join(root, "Makefile")):
+        out.append("make test")
+    return out[:2]
+
+
+def _cap_failure_summary(summary, max_lines=12, max_chars=1200):
+    """Keep MCP failure summary concise (<=12 lines / <=1200 chars) while preserving the verdict line and error tail."""
+    txt = str(summary or "").strip()
+    if not txt:
+        return ""
+    lines = txt.splitlines()
+    if len(lines) <= max_lines and len(txt) <= max_chars:
+        return txt
+    verdict_lines = [ln for ln in lines if ln.startswith("[VERIFY-DIFF:")]
+    body_lines = [ln for ln in lines if not ln.startswith("[VERIFY-DIFF:")]
+    verdict = verdict_lines[-1] if verdict_lines else ""
+    keep_body = max(1, max_lines - (1 if verdict else 0))
+    tail_lines = body_lines[-keep_body:]
+    if len(body_lines) > keep_body:
+        tail_lines = ["...(truncated; inspect fail_log_path)"] + tail_lines[-(keep_body - 1):] if keep_body > 1 else tail_lines
+    joined = ("\n".join(tail_lines) + ("\n" + verdict if verdict else "")).strip()
+    if len(joined) <= max_chars:
+        return joined
+    budget = max(160, max_chars - len(verdict) - 4)
+    body_txt = "\n".join(tail_lines)
+    clipped = ("..." + body_txt[-(budget - 3):]) if len(body_txt) > budget else body_txt
+    return f"{clipped}\n{verdict}".strip() if verdict else clipped
 
 
 def _extract_failure_excerpt(summary, max_chars=480):
@@ -3403,6 +3771,7 @@ def build_escalation_plan(
     parent_thread_id="",
     warm_cache_ttl_s=DEFAULT_WARM_CACHE_TTL_S,
     same_root_cause_streak=None,
+    cap_override_k=0,
     now_dt=None,
 ):
     """Deterministic next step after a failed attempt (Stage-1 failure or reviewer REJECT).
@@ -3426,6 +3795,11 @@ def build_escalation_plan(
         streak = int(same_root_cause_streak)
 
     eff_child_tid = str(child_thread_id or "").strip() or str(ticket.get("child_thread_id") or "").strip()
+    metrics_unknown = []
+    if idle_s is None:
+        metrics_unknown.append("idle_s")
+    if int(ctx_k or 0) <= 0:
+        metrics_unknown.append("ctx_k")
     warm_ok, warm_reason, healthy_cap = evaluate_warm_reuse(
         ticket,
         failure,
@@ -3439,6 +3813,7 @@ def build_escalation_plan(
         same_root_cause_streak=streak,
         context_noisy=context_noisy,
         parent_thread_id=parent_thread_id,
+        cap_override_k=cap_override_k,
     )
 
     def _annotate_cold(out):
@@ -3453,6 +3828,8 @@ def build_escalation_plan(
                 "cross_fork_parent_mismatch",
             ):
                 out["cancel_child_recommended"] = True
+        if metrics_unknown:
+            out["metrics_unknown"] = list(metrics_unknown)
         if streak >= 2:
             out["same_root_cause_streak"] = streak
         return out
@@ -3503,6 +3880,8 @@ def build_escalation_plan(
                 goal=f"{base_goal}\n\nPrevious attempt failed ({why}). {guidance}{log_hint}",
             ),
         }
+        if str(failure) in CORRECTNESS_FAILURE_CLASSES:
+            out["effort_escalation_pending"] = True
         if fail_log_path:
             out["fail_log_path"] = fail_log_path
         return _annotate_cold(out)
@@ -3535,6 +3914,8 @@ def build_escalation_plan(
             "warm_reuse_guards": list(WARM_REUSE_GUARDS),
             "fallback_plan_args": fallback_args,
         }
+        if metrics_unknown:
+            out["metrics_unknown"] = list(metrics_unknown)
         if fail_log_path:
             out["fail_log_path"] = fail_log_path
         return out
@@ -3548,6 +3929,8 @@ def build_escalation_plan(
                 goal=f"{base_goal}\n\nPrevious attempt failed ({why}). {guidance}{log_hint}",
             ),
         }
+        if str(failure) in CORRECTNESS_FAILURE_CLASSES:
+            out["effort_escalation_pending"] = True
         if failure == "FAIL_EMPTY_DIFF":
             out["stalled_empty_diff"] = True
         if fail_log_path:
@@ -3913,11 +4296,38 @@ def plan_batch(task_kwargs_list, sync_capabilities=None, state_dir=None, t3_sett
                     auto_deny_by_idx[i].extend(ag_j)
                     auto_deny_by_idx[j].extend(ag_i)
 
+    # Map conflicting edit indices so real scope collisions block spawning unless explicitly overridden via user_directive.
+    conflicts_by_idx = defaultdict(list)
+    for c in scope_conflicts:
+        for tidx in (c.get("tasks") or []):
+            conflicts_by_idx[tidx].append(c)
+
     # Capture repo baseline once per unique repo_path in the batch.
     baselines_by_repo = {}
     plans = []
     for idx, raw_kw in enumerate(task_kwargs_list):
         kw = {k: v for k, v in raw_kw.items() if k not in ("sync_capabilities", "supersedes")}
+        raw_ud = kw.get("user_directive")
+        has_ud_escape = bool(
+            normalize_user_directive(raw_ud)
+            or (isinstance(raw_ud, dict) and str(raw_ud.get("reason") or "").strip())
+        )
+        if idx in conflicts_by_idx and not has_ud_escape:
+            c_list = conflicts_by_idx[idx]
+            plans.append({
+                "delegation_blocked": True,
+                "block_reason": "PARALLEL_SCOPE_CONFLICT",
+                "batch_id": batch_id,
+                "batch_index": idx,
+                "conflicts": c_list,
+                "recommended_action": "fix_scope_or_serialize",
+                "message": (
+                    f"Parallel edit task[{idx}] blocked due to scope conflict ({', '.join(c['type'] for c in c_list)}). "
+                    "Pin disjoint allow_globs, freeze shared interfaces via frozen_globs, serialize the tasks, "
+                    "or pass explicit user_directive to override."
+                ),
+            })
+            continue
         rpath = str(kw.get("repo_path") or "").strip()
         if rpath not in baselines_by_repo:
             baselines_by_repo[rpath] = capture_repo_baseline(rpath or ".", strict=bool(rpath))
@@ -3976,7 +4386,7 @@ def mark_ticket_superseded(sdir, old_task_id, new_task_id):
 
 
 def normalize_user_directive(raw):
-    """Validate an explicit in-chat user instruction ({model, effort, isolation, reason}); {} when absent."""
+    """Validate an explicit in-chat user instruction ({model, effort, isolation, reason, options}); {} when absent."""
     if not isinstance(raw, dict):
         return {}
     out = {k: str(raw.get(k) or "").strip() for k in ("model", "effort", "isolation", "reason")}
@@ -3987,7 +4397,10 @@ def normalize_user_directive(raw):
         out["isolation"] = out["isolation"].lower()
         if out["isolation"] not in ("worktree", "shared"):
             raise ValueError("user_directive.isolation must be 'worktree' or 'shared'")
-    return out if any(k in out for k in ("model", "effort", "isolation")) else {}
+    raw_opts = raw.get("options")
+    if isinstance(raw_opts, dict) and raw_opts:
+        out["options"] = {str(k): v for k, v in raw_opts.items() if str(k).strip() and v is not None}
+    return out if any(k in out for k in ("model", "effort", "isolation", "options")) else {}
 
 
 def _resolve_user_pinned_model(raw, models_list):
@@ -4047,6 +4460,20 @@ def normalize_gate_exemptions(raw):
     return out
 
 
+def _domain_tags_match(query_domain, candidate_tag):
+    """Match normalized domain tags by exact match, substring, or non-generic token overlap."""
+    q = str(query_domain or "").strip().lower()
+    c = str(candidate_tag or "").strip().lower()
+    if not q or not c or q == "general" or c == "general":
+        return False
+    if q == c or q in c or c in q:
+        return True
+    stop = {"all", "general", "code", "dev", "task", "check", "mode", "app"}
+    qt = {tok for tok in re.split(r"[-_/\s]+", q) if len(tok) >= 2 and tok not in stop}
+    ct = {tok for tok in re.split(r"[-_/\s]+", c) if len(tok) >= 2 and tok not in stop}
+    return bool(qt & ct)
+
+
 def _plan_and_lock_task_impl(
     goal,
     caller_model="",
@@ -4072,6 +4499,8 @@ def _plan_and_lock_task_impl(
     verified_facts=None,
     disproven_approaches=None,
     parent_thread_id="",
+    shared_decisions=None,
+    est_ctx_k=0,
     batch_id="",
     batch_index=0,
     state_dir=None,
@@ -4117,8 +4546,13 @@ def _plan_and_lock_task_impl(
                     slot_queue.append(mv)
     slot_effort = (
         (role_queue_obj.get("default_effort") if role_queue_obj else None)
-        or (role_cfg.get("default_effort") if role_cfg else None)
+        or ((role_cfg.get("initial_effort") or role_cfg.get("default_effort")) if role_cfg else None)
         or "medium"
+    )
+    slot_escalation_effort = (
+        (role_queue_obj.get("escalation_effort") if role_queue_obj else None)
+        or (role_cfg.get("escalation_effort") if role_cfg else None)
+        or "high"
     )
 
     top_orchestrators = [
@@ -4302,17 +4736,30 @@ def _plan_and_lock_task_impl(
 
             prof = m["personalization"]
             dom_l = str(domain or "").lower()
-            if dom_l:
-                if any(dom_l in d.lower() or d.lower() in dom_l for d in prof["preferred_domains"]):
+            if dom_l and dom_l != "general":
+                if any(_domain_tags_match(dom_l, d) for d in prof["preferred_domains"]):
                     sc += 28.0
-                if any(dom_l in d.lower() or d.lower() in dom_l for d in prof["avoid_domains"]):
+                if any(_domain_tags_match(dom_l, d) for d in prof["avoid_domains"]):
                     sc -= 40.0
+
+            # Context-window fit & optional role min_tier soft penalty (never hard-blocks future models).
+            est_k = int(est_ctx_k or 0)
+            if est_k > 0 and int(m.get("max_input_k") or 200) < est_k:
+                sc -= 45.0
+            if role_cfg and role_cfg.get("min_tier") is not None:
+                try:
+                    if int(m.get("capability_tier") or 2) < int(role_cfg["min_tier"]):
+                        sc -= 30.0
+                except (TypeError, ValueError):
+                    pass
 
             ch = channels_by_id.get(m["preferred_channel"])
             if ch:
                 if ch["effective_status"] == "throttled":
                     sc -= 35.0
                 sc -= float(ch["cost_multiplier"]) * 12.0
+            if m.get("subscription_tier") == "metered" and slot in ("SCANNER", "MAPPER", "BUILDER"):
+                sc -= 8.0
 
             t7 = m["telemetry_7d"]
             if t7["runs"] >= 1:
@@ -4437,17 +4884,27 @@ def _plan_and_lock_task_impl(
     prof = chosen["personalization"]
 
     allowed_effs = [e.lower() for e in chosen["allowed_efforts"]]
+    effort_escalated = False
+    effort_ladder_reason = ""
     if ud.get("effort"):  # user-chosen effort ignores per-model banned_efforts; only T3-legal values are enforced
         effort = nearest_legal_effort(ud["effort"], allowed_effs or ["medium"])
         user_override = user_override or {"bypassed": [], "warnings": []}
         user_override["effort"] = effort
-        if effort != ud["effort"]:
+        if ud["effort"] not in AUTO_EFFORTS and effort != ud["effort"]:
             user_override["warnings"].append(f"effort '{ud['effort']}' is not offered by '{chosen['key']}'; using '{effort}'.")
+        if effort in set(prof["banned_efforts"]):
+            user_override["warnings"].append(f"effort '{effort}' is banned by routing policy for '{chosen['key']}'; proceeding due to user_directive.")
     else:
-        want_eff = prof["default_effort_override"] or slot_effort or "medium"
+        want_eff = str(prof["default_effort_override"] or slot_effort or "medium").strip().lower()
         banned_effs = set(prof["banned_efforts"])
         legal_effs = [e for e in allowed_effs if e not in banned_effs] or allowed_effs or ["medium"]
         effort = nearest_legal_effort(want_eff, legal_effs)
+        if chain.get("escalate_effort") and mode == "edit" and effort not in AUTO_EFFORTS:
+            laddered = _escalate_effort_step(chain.get("prior_effort") or effort, slot_escalation_effort, legal_effs)
+            if laddered != effort:
+                effort = laddered
+                effort_escalated = True
+                effort_ladder_reason = str(chain.get("escalation_reason") or "correctness_failure")
 
     ch_id = chosen["preferred_channel"]
     ch_obj = channels_by_id.get(ch_id)
@@ -4481,7 +4938,15 @@ def _plan_and_lock_task_impl(
         mode == "read_only"
         and (artifact_out is True or (artifact_out is None and slot in ("DEEP_RCA", "MAPPER")))
     )
-    artifact_path = allocate_artifact_path(repo_path or ".", task_id) if want_artifact else ""
+    want_overflow_artifact = (
+        mode == "read_only"
+        and not want_artifact
+        and artifact_out is None
+        and slot in ("SCANNER", "VISUAL_DATA")
+    )
+    artifact_path = allocate_artifact_path(repo_path or ".", task_id) if (want_artifact or want_overflow_artifact) else ""
+    shared_decisions_list = [str(x).strip() for x in (shared_decisions or []) if str(x).strip()]
+    strict_turn_budgets = bool(pol_global.get("strict_turn_budgets", True))
 
     native_scouts = bool(pol_global.get("allow_native_readonly_scouts", True) and slot in ("BUILDER", "DEEP_RCA"))
     if mode == "read_only":
@@ -4548,6 +5013,10 @@ def _plan_and_lock_task_impl(
         brief_lines[0] = "[Role: T3 Delegated Subagent — Read-Only Analysis | Modify ZERO files. Single thread; do not spawn subagents. Do NOT load t3-dispatch or call T3 delegate_task.]"
     elif mode == "edit":
         brief_lines[0] = "[Role: T3 Delegated Subagent — Bounded Edit | Single thread. Do NOT load t3-dispatch or call T3 delegate_task; do not spawn subagents.]"
+    if shared_decisions_list:
+        brief_lines.append("\n## Shared Decisions (Immutable Across Parallel Workers)")
+        for sd in shared_decisions_list[:6]:
+            brief_lines.append(f"- {sd}")
     if acceptance_criteria:
         brief_lines.append("\n## Acceptance Criteria")
         for ac in acceptance_criteria:
@@ -4571,23 +5040,45 @@ def _plan_and_lock_task_impl(
             brief_lines.append("\n## Required Verification Commands (Run & Report Real Exit Codes)")
             for c in verify_cmds:
                 brief_lines.append(f"- `{c}`")
+            brief_lines.append("- Prefer fail-fast flags (e.g. `pytest -x`, `jest --bail`, `go test -failfast`) while iterating; run the full listed commands once before finishing.")
         turn_cap = EDIT_TURN_BUDGET_BY_ROLE.get(slot, 20)
         brief_lines.append("\n## Execution Discipline")
-        brief_lines.append(f"- Budget: `<= {turn_cap}` tool rounds. If 2 consecutive verification runs hit the same failure with no new evidence, stop as `Blocked` instead of looping.")
+        if strict_turn_budgets:
+            brief_lines.append(f"- Target budget: `<= {turn_cap}` tool rounds (advisory). If 2 consecutive verification runs hit the same failure with no new evidence, stop as `Blocked` instead of looping.")
+        else:
+            brief_lines.append("- If 2 consecutive verification runs hit the same failure with no new evidence, stop as `Blocked` instead of looping.")
         brief_lines.append("- Ambiguity stop: never guess missing cross-module contracts or ambiguous requirements; stop immediately as `Blocked` with exact `path:line` questions.")
     else:
         brief_lines.append("\n## Read-Only Discipline")
-        brief_lines.append("- Modify ZERO tracked/repo files (`git status --porcelain` must stay empty). Cap exploration at `<= 10` tool rounds; abort if 2 consecutive rounds add no new `path:line` or primary-source URL evidence.")
-        if artifact_path:
+        if strict_turn_budgets:
+            brief_lines.append("- Modify ZERO tracked/repo files (`git status --porcelain` must stay empty). Target budget: `<= 10` tool rounds (advisory); abort if 2 consecutive rounds add no new `path:line` or primary-source URL evidence.")
+        else:
+            brief_lines.append("- Modify ZERO tracked/repo files (`git status --porcelain` must stay empty). Abort if 2 consecutive rounds add no new `path:line` or primary-source URL evidence.")
+        if want_artifact and artifact_path:
             brief_lines.append(f"- Artifact handoff: write full findings with exact `path:line` or source URL evidence to `{artifact_path}` (inside `.git/`, keeps worktree clean), and return ONLY a concise `<= 10`-line executive summary in chat.")
+        elif want_overflow_artifact and artifact_path:
+            brief_lines.append(f"- Size-triggered spill: keep chat response `<= 15` lines (no raw log/code dumps). ONLY if full findings exceed ~15 lines, write details to `{artifact_path}` and return the concise summary + path.")
 
     if custom_rules:
         brief_lines.append(f"\n## Personalized Model Guardrails (`{chosen['key']}`)")
         for idx, rtxt in enumerate(custom_rules[:4], 1):
             brief_lines.append(f"{idx}. {rtxt}")
 
-    brief_lines.append("\n## Output Format\nReport concisely in 3 sections (`Completed / Unverified / Blocked`) with exact `path:line` (or source URLs) and real exit codes.")
+    brief_lines.append("\n## Output Format\nReport concisely (`<= 15` lines; no raw log/code dumps) in 3 sections (`Completed / Unverified / Blocked`) with exact `path:line` (or source URLs) and real exit codes.")
     assembled_brief = "\n".join(brief_lines)
+    # Tail recitation ONLY on cold restarts or long briefs (>2000 chars) to counter lost-in-the-middle without taxing short tasks.
+    if chain["attempt"] >= 2 or len(assembled_brief) > 2000:
+        recite = []
+        if allow_globs and mode == "edit":
+            recite.append(f"Scope allow: `{', '.join(allow_globs[:4])}`")
+        if frozen_globs:
+            recite.append(f"Do NOT edit frozen: `{', '.join(frozen_globs[:4])}`")
+        if verify_cmds:
+            recite.append(f"Verify: `{' && '.join(verify_cmds[:3])}`")
+        elif mode == "read_only":
+            recite.append("Read-only: modify ZERO files")
+        if recite:
+            assembled_brief += "\n\n## Non-negotiables (Re-read)\n" + "\n".join(f"- {r}" for r in recite[:3])
 
     if ud.get("isolation"):
         use_worktree = ud["isolation"] == "worktree"
@@ -4604,6 +5095,7 @@ def _plan_and_lock_task_impl(
         task_role=T3_TASK_ROLE_BY_MODE.get(mode, "general"),
         client_request_id=task_id,
         isolation="worktree" if use_worktree else "",
+        extra_options=ud.get("options"),
     )
 
     norm_exemptions = normalize_gate_exemptions(gate_exemptions)
@@ -4616,6 +5108,17 @@ def _plan_and_lock_task_impl(
     dirty_anchors = (
         _find_dirty_anchors(repo_baseline.get("pre_dirty"), anchors, allow_globs)
         if use_worktree else []
+    )
+    brief_bytes = len(assembled_brief.encode("utf-8"))
+    verify_missing = bool(
+        mode == "edit"
+        and not verify_cmds
+        and not norm_exemptions.get("allow_empty_diff")
+        and not _is_docs_only_scope(allow_globs, anchors)
+    )
+    suggested_verify = (
+        _suggest_verify_cmds(repo_baseline.get("repo_root") or raw_repo_arg or ".")
+        if verify_missing else []
     )
 
     ticket = {
@@ -4636,6 +5139,9 @@ def _plan_and_lock_task_impl(
         "capability_tier": int(chosen["capability_tier"]),
         "max_input_k": int(chosen.get("max_input_k") or 200),
         "effort": effort,
+        "effort_escalated": effort_escalated,
+        "brief_bytes": brief_bytes,
+        "verify_missing": verify_missing,
         "channel": ch_id,
         "allow_globs": allow_globs,
         "deny_globs": deny_globs,
@@ -4696,6 +5202,8 @@ def _plan_and_lock_task_impl(
             "subscription_tier": chosen["subscription_tier"],
             "instance_priority": chosen.get("instance_priority", DEFAULT_INSTANCE_PRIORITY),
             "reasoning_effort": effort,
+            **({"effort_escalated": True, "effort_ladder_reason": effort_ladder_reason} if effort_escalated else {}),
+            "brief_bytes": brief_bytes,
             "channel": ch_id,
             "channel_multiplier": ch_obj["cost_multiplier"] if ch_obj else 1.0,
             "win_rate_7d_pct": chosen["telemetry_7d"]["win_rate_pct"],
@@ -4726,8 +5234,17 @@ def _plan_and_lock_task_impl(
             + ". Commit/stash first or use shared isolation."
         )
 
-    # Anti-over-delegation soft advisory (non-blocking): T3 orchestrator delegating a localized 1-2 file
-    # non-parallel edit without user_directive often pays ~75K-125K cold-cache spawn tax + handoff friction.
+    if verify_missing:
+        res_out["verify_missing"] = True
+        res_out["verify_cmds_warning"] = (
+            "Advisory: no verify_cmds supplied for this code edit; Stage-1 cannot execute runtime checks "
+            "and will flag unverified_code_edit."
+        )
+        if suggested_verify:
+            res_out["suggested_verify_cmds"] = suggested_verify
+
+    # Anti-over-delegation soft advisory (non-blocking): T2/T3 orchestrators delegating a localized 1-2 file
+    # non-parallel edit without user_directive pay ~75K-125K cold-cache spawn tax + handoff friction.
     non_frozen_anchors = [a for a in anchors if a not in frozen_globs]
     has_localized_anchors = (
         1 <= len(non_frozen_anchors) <= 2
@@ -4741,16 +5258,30 @@ def _plan_and_lock_task_impl(
         and not ud
         and not retry_of
         and caller_entry is not None
-        and caller_entry["capability_tier"] >= 3
+        and caller_entry["capability_tier"] >= 2
         and slot in ("SCANNER", "BUILDER")
         and has_localized_anchors
         and has_localized_allows
     ):
         res_out["direct_edit_recommended"] = True
         res_out["delegation_advisory"] = (
-            "Advisory: localized 1-2 file non-parallel edit from a T3 orchestrator. "
+            f"Advisory: localized 1-2 file non-parallel edit from a T{caller_entry['capability_tier']} orchestrator. "
             "Spawning a child thread incurs ~75K-125K cold-cache overhead and sequential handoff risk; "
             "edit directly in-thread unless you need context isolation or a distinct model family."
+        )
+    elif (
+        mode == "read_only"
+        and not parallel
+        and not batch_id
+        and not ud
+        and not retry_of
+        and slot == "SCANNER"
+        and len(non_frozen_anchors) <= 2
+    ):
+        res_out["native_fast_path_recommended"] = True
+        res_out["delegation_advisory"] = (
+            "Advisory: lightweight read-only lookup (<=2 anchors). Consider in-thread lookup or a native "
+            "same-provider subagent (e.g. Agent/spawn_agent/invoke_subagent) to avoid MCP + cold-start overhead."
         )
     return res_out
 
@@ -4775,6 +5306,7 @@ def verify_locked_task(
     idle_s=None,
     context_noisy=False,
     parent_thread_id="",
+    usage=None,
     state_dir=None,
     runtime_dir=None,
     t3_settings_path=None,
@@ -4792,7 +5324,12 @@ def verify_locked_task(
         ticket = json.load(f)
 
     repo_path = str(repo_path or "").strip() or str(ticket.get("repo_root") or "").strip() or "."
-    warm_cache_ttl_s = int(load_role_policy(sdir).get("global", {}).get("warm_cache_ttl_s", DEFAULT_WARM_CACHE_TTL_S))
+    pol_glob_now = load_role_policy(sdir).get("global", {})
+    warm_cache_ttl_s = _resolve_warm_ttl(pol_glob_now, family=ticket.get("family") or "")
+    warm_ctx_cap_override_k = int(pol_glob_now.get("warm_ctx_cap_k", 0) or 0)
+    review_mode_cfg = str(pol_glob_now.get("review_mode", DEFAULT_ROLE_POLICY_GLOBAL["review_mode"]) or "risk_gated").strip().lower()
+    if review_mode_cfg not in VALID_REVIEW_MODES:
+        review_mode_cfg = "risk_gated"
 
     eff_child_tid = str(child_thread_id or "").strip() or str(ticket.get("child_thread_id") or "").strip()
     if eff_child_tid:
@@ -4846,10 +5383,21 @@ def verify_locked_task(
                 raise ValueError("each critic_verdicts entry requires a non-empty string 'reviewer'")
             if not isinstance(ver_raw, str) or ver_raw.strip().lower() not in ("approve", "reject"):
                 raise ValueError("each critic_verdicts entry requires 'verdict' to be 'approve' or 'reject'")
+            notes_txt = str(c.get("notes") or "")
+            rep_p = str(c.get("report_path") or "").strip()
+            if rep_p and os.path.isfile(rep_p):
+                try:
+                    with open(rep_p, "r", encoding="utf-8", errors="replace") as rf:
+                        file_notes = rf.read(16384).strip()
+                    if file_notes:
+                        notes_txt = (f"{notes_txt}\n{file_notes}".strip() if notes_txt else file_notes)
+                except OSError:
+                    pass
             norm_critics.append({
                 "reviewer": rev_raw.strip(),
                 "verdict": ver_raw.strip().lower(),
-                "notes": str(c.get("notes") or ""),
+                "notes": notes_txt,
+                "report_path": rep_p,
             })
         batch_id = f"{task_id}-{uuid.uuid4().hex[:10]}"
         rejects = [c for c in norm_critics if c["verdict"] == "reject"]
@@ -4878,10 +5426,21 @@ def verify_locked_task(
         }
         if rejects:
             evidence_lines = []
+            seen_ev = set()
             for c in rejects:
                 lens_lbl = reviewer_map.get(c["reviewer"], {}).get("lens", "")
                 tag = f"{c['reviewer']} / {lens_lbl}" if lens_lbl else c["reviewer"]
-                evidence_lines.append(f"[{tag}] {c['notes']}".rstrip())
+                deduped_body = []
+                for ln in str(c["notes"] or "").splitlines():
+                    norm_ln = ln.strip()
+                    if norm_ln and norm_ln.lower() in seen_ev:
+                        continue
+                    if norm_ln:
+                        seen_ev.add(norm_ln.lower())
+                    deduped_body.append(ln)
+                body_str = "\n".join(deduped_body).strip()
+                if body_str:
+                    evidence_lines.append(f"[{tag}] {body_str}".rstrip())
             combined_notes = "\n".join(evidence_lines)
             summary_notes = combined_notes
             report_path = ""
@@ -4902,8 +5461,11 @@ def verify_locked_task(
                 parent_thread_id=eff_parent_tid,
                 warm_cache_ttl_s=warm_cache_ttl_s,
                 same_root_cause_streak=streak,
+                cap_override_k=warm_ctx_cap_override_k,
                 now_dt=now_dt,
             )
+            if esc.get("cold_restart_reason"):
+                ticket["last_warm_rejected_reason"] = esc["cold_restart_reason"]
             if report_path:
                 esc["critic_report_path"] = report_path
             for plan_key in ("next_plan_args", "fallback_plan_args"):
@@ -4942,8 +5504,11 @@ def verify_locked_task(
                 parent_thread_id=eff_parent_tid,
                 warm_cache_ttl_s=warm_cache_ttl_s,
                 same_root_cause_streak=streak,
+                cap_override_k=warm_ctx_cap_override_k,
                 now_dt=now_dt,
             )
+            if esc.get("cold_restart_reason"):
+                ticket["last_warm_rejected_reason"] = esc["cold_restart_reason"]
             ticket["warm_followup_pending"] = (esc.get("action") == "warm_followup")
             out["escalation_plan"] = esc
         save_ticket(sdir, ticket)
@@ -5065,8 +5630,9 @@ def verify_locked_task(
     os.makedirs(bundle_dir, exist_ok=True)
     bundle_path = os.path.join(bundle_dir, f"review-{task_id}.md")
     fail_log_tmp = os.path.join(bundle_dir, f"fail-{task_id}.log")
-    for p in (bundle_path, fail_log_tmp):
-        if os.path.exists(p):
+    full_diff_out = "" if inline_bundle else allocate_full_diff_path(repo_path, task_id)
+    for p in (bundle_path, fail_log_tmp, full_diff_out):
+        if p and os.path.exists(p):
             os.unlink(p)
 
     created_dt = parse_iso_utc(ticket.get("created_at", ""))
@@ -5090,10 +5656,36 @@ def verify_locked_task(
         "--channel", ticket["channel"],
         "--effort", ticket["effort"],
         "--domain", ticket["domain"],
+        "--role", str(ticket.get("role") or ""),
+        "--review-mode", review_mode_cfg,
+        "--warm-rounds", str(int(ticket.get("warm_rounds") or 0)),
+        "--brief-bytes", str(int(ticket.get("brief_bytes") or 0)),
         "--turns", str(int(turns or 0)),
         "--ctx-k", str(int(ctx_k or 0)),
         "--http-429", str(int(http_429 or 0)),
     ]
+    if ticket.get("verify_missing"):
+        cmd.append("--verify-missing")
+    if isinstance(usage, dict):
+        for uk, flag in (
+            ("input_tokens", "--input-tokens"),
+            ("output_tokens", "--output-tokens"),
+            ("cached_tokens", "--cached-tokens"),
+            ("reasoning_tokens", "--reasoning-tokens"),
+        ):
+            if usage.get(uk) is not None and not isinstance(usage.get(uk), bool):
+                try:
+                    iv = max(0, int(usage[uk]))
+                    cmd.extend([flag, str(iv)])
+                except (TypeError, ValueError):
+                    pass
+        cost_raw = usage.get("cost_usd") if "cost_usd" in usage else usage.get("cost_usd_est")
+        if cost_raw is not None and not isinstance(cost_raw, bool):
+            try:
+                fv = max(0.0, float(cost_raw))
+                cmd.extend(["--cost-usd", f"{fv:.6f}".rstrip("0").rstrip(".") or "0"])
+            except (TypeError, ValueError):
+                pass
     if ignore_paths:
         ignore_file = os.path.join(bundle_dir, f"ignore-{task_id}.txt")
         atomic_write_text(ignore_file, "\n".join(ignore_paths) + "\n")
@@ -5120,6 +5712,10 @@ def verify_locked_task(
         if gate_regexes:
             cmd.extend(["--extra-ban-regex", "|".join(gate_regexes)])
         cmd.extend(["--emit-review-bundle", bundle_path, "--bundle-on-risk-only"])
+        if inline_bundle:
+            cmd.extend(["--max-bundle-bytes", str(INLINE_BUNDLE_MAX_BYTES)])
+        if full_diff_out:
+            cmd.extend(["--full-diff-out", full_diff_out])
 
     env_clean = dict(os.environ)
     env_clean.pop("BASH_ENV", None)
@@ -5135,20 +5731,38 @@ def verify_locked_task(
 
     passed = (proc.returncode == 0)
     needs_alt = ("NEEDS_ALT_REVIEW=true" in stdout_txt) and os.path.isfile(bundle_path)
+    suppressed_raw = next(
+        (x.split("review_suppressed=", 1)[1].split()[0] for x in stdout_txt.splitlines() if "review_suppressed=" in x),
+        "",
+    )
+    m_risk = re.search(r"(?:^|\s)risk=([^\s]+)", stdout_txt)
+    risk_raw_top = m_risk.group(1) if m_risk else ""
+    risks_top = {x.strip() for x in risk_raw_top.split(",") if x.strip() and x.strip().lower() != "none"}
+    high_risk_top = bool(risks_top & set(SEMANTIC_HIGH_RISK_TRIGGERS))
 
     stage1_map = {0: "PASS", 2: "FAIL_SCOPE", 3: "FAIL_SHORTCUT", 4: "FAIL_CMD", 5: "FAIL_EMPTY_DIFF"}
+    raw_summary = stdout_txt or stderr_txt
+    capped_summary = raw_summary if passed else _cap_failure_summary(raw_summary)
     resp = {
         "task_id": task_id,
         "passed": passed,
         "exit_code": proc.returncode,
         "stage1_status": stage1_map.get(proc.returncode, "ERROR"),
-        "summary": stdout_txt or stderr_txt,
+        "summary": capped_summary,
         "needs_alt_review": needs_alt,
+        "high_risk": high_risk_top,
+        "review_mode": review_mode_cfg,
         "daily_pulse_alert": daily_pulse_alert,
         "base_ref_used": base_used,
         "ignored_preexisting_files": len(ignore_paths),
         "worker_elapsed_s": worker_elapsed_s,
     }
+    if suppressed_raw:
+        resp["review_suppressed_reason"] = suppressed_raw
+    if not passed and resp["stage1_status"] == "FAIL_CMD":
+        m_cmd = re.search(r"=== FAILED COMMAND \[[^\]]+\] \([^)]*\): (.+?) ===", raw_summary)
+        if m_cmd:
+            resp["failed_cmd"] = m_cmd.group(1).strip()
 
     ticket["outcome"] = resp["stage1_status"]
     ticket["worker_elapsed_s"] = worker_elapsed_s
@@ -5180,8 +5794,11 @@ def verify_locked_task(
             parent_thread_id=eff_parent_tid,
             warm_cache_ttl_s=warm_cache_ttl_s,
             same_root_cause_streak=streak,
+            cap_override_k=warm_ctx_cap_override_k,
             now_dt=now_dt,
         )
+        if esc.get("cold_restart_reason"):
+            ticket["last_warm_rejected_reason"] = esc["cold_restart_reason"]
         ticket["warm_followup_pending"] = (esc.get("action") == "warm_followup")
         resp["escalation_plan"] = esc
     else:
@@ -5192,6 +5809,26 @@ def verify_locked_task(
         if art_exists:
             resp["artifact_path"] = art_p
             resp["artifact_bytes"] = os.path.getsize(art_p)
+        if ticket.get("mode") == "read_only" and str(ticket.get("role") or "").upper() in ("MAPPER", "DEEP_RCA") and eff_child_tid:
+            ro_ok, ro_reason, ro_cap = evaluate_warm_reuse(
+                ticket,
+                "FOLLOWUP_OPEN_QUESTIONS",
+                ctx_k=eff_ctx_k,
+                child_thread_id=eff_child_tid,
+                idle_s=idle_s,
+                max_input_k=ticket.get("max_input_k") or 200,
+                family=ticket.get("family") or "",
+                warm_cache_ttl_s=warm_cache_ttl_s,
+                context_noisy=context_noisy,
+                parent_thread_id=eff_parent_tid,
+                allow_readonly_followup=True,
+                cap_override_k=warm_ctx_cap_override_k,
+            )
+            ro_info = {"eligible": ro_ok, "reason": ro_reason, "healthy_ctx_cap_k": ro_cap, "cache_ttl_s": warm_cache_ttl_s}
+            if ro_ok:
+                ro_info["cache_expires_at"] = (now_dt + datetime.timedelta(seconds=warm_cache_ttl_s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                ro_info["child_thread_id"] = eff_child_tid
+            resp["readonly_warm_followup"] = ro_info
         if ticket.get("mode") == "read_only" and ticket.get("resume_edit"):
             resume = dict(ticket["resume_edit"])
             resume["retry_of"] = task_id
@@ -5244,16 +5881,23 @@ def verify_locked_task(
                     pass
 
         rev_map = reg["reviewers"]
-        base_rev_eff = str(rev_map.get("reviewer_effort") or "high")
         rev_queue_obj = next(
             (rq for rq in reg.get("reviewer_queues", []) if str(rq.get("author_family", "")).lower() == str(author_fam).lower()),
             None,
         )
-        risk_raw = next((x.split("risk=", 1)[1].split()[0] for x in stdout_txt.splitlines() if "risk=" in x), "")
-        risks = {x.strip() for x in risk_raw.split(",") if x.strip() and x.strip().lower() != "none"}
-        high_risk = bool(risks & {"sensitive_domain_path", "high_risk_primitive_in_diff"}) or len(risks) >= 2
+        risks = risks_top
+        # Semantic high-risk ONLY (pure volume signals like multi_file + high_churn stay standard risk).
+        high_risk = high_risk_top
+        raw_rev_eff = str(rev_map.get("reviewer_effort") or "").strip().lower()
+        if high_risk:
+            base_rev_eff = str(rev_map.get("reviewer_effort_high_risk") or raw_rev_eff or "high").strip().lower()
+        else:
+            base_rev_eff = str(
+                rev_map.get("reviewer_effort_standard")
+                or ("auto" if raw_rev_eff in AUTO_EFFORTS else "medium")
+            ).strip().lower()
         gp = reg.get("role_policy_global") or {}
-        max_critics = int(gp.get("max_critics", 3))
+        max_critics = int(gp.get("max_critics", DEFAULT_ROLE_POLICY_GLOBAL["max_critics"]))
         enforce_tier_floor = bool(gp.get("enforce_reviewer_tier_floor", True))
         allow_same_family_fallback = bool(gp.get("allow_same_family_fallback", True))
         workhorse_floor = min(int(author_tier), 2) if author_tier is not None else 2
@@ -5336,9 +5980,16 @@ def verify_locked_task(
             # Token economy: hand the reviewer a file path instead of echoing the diff through the
             # orchestrator twice (MCP result in + delegate_task arg out). Inline only for remote reviewers.
             published = "" if inline_bundle else publish_review_bundle(repo_path, task_id, bundle_md)
+            has_full_diff = bool(full_diff_out and os.path.isfile(full_diff_out))
             resp["review_bundle_path"] = published or bundle_path
             resp["review_bundle_bytes"] = len(bundle_md.encode("utf-8"))
-            review_task = bundle_md if not published else build_review_pointer_task(published)
+            if has_full_diff:
+                resp["full_diff_path"] = full_diff_out
+            review_task = bundle_md if not published else build_review_pointer_task(published, full_diff_path=(full_diff_out if has_full_diff else ""))
+            dedup_inline = bool((not published) and len(selected) > 1)
+            if dedup_inline:
+                resp["inline_review_bundle"] = bundle_md
+                resp["inline_bundle_deduplicated"] = True
 
             lenses = ["spec_and_edges", "concurrency_and_security", "architecture_and_contracts"]
             critics = []
@@ -5348,7 +5999,13 @@ def verify_locked_task(
                 eff = nearest_legal_effort(base_rev_eff, legal)
                 is_same_fam_fb = bool(critic_model.get("_same_family_fallback", False))
                 is_below_floor = bool(critic_model.get("_below_tier_floor", False))
-                pointer = f"{review_task}\n\nFocus your independent review lens on: `{lenses[idx]}`. Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence."
+                body_task = (
+                    f"[Attach `inline_review_bundle` from this dispatch_verify response above]\n\n"
+                    f"Focus your independent review lens on: `{lenses[idx]}`. Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence."
+                    if dedup_inline
+                    else f"{review_task}\n\nFocus your independent review lens on: `{lenses[idx]}`. Return strictly `APPROVE` or `REJECT` with exact `path:line` evidence."
+                )
+                pointer = body_task
                 if is_same_fam_fb:
                     pointer = (
                         "[Fresh-Context Independent Adversarial Review — Same-Family Fallback]\n"
@@ -5476,8 +6133,8 @@ def upsert_model_prompt(entry, state_dir=None, runtime_dir=None):
             existing_match.get("default_effort", "") if existing_match else ""
         )
         def_eff = str(raw_def_eff or "").strip().lower()
-        if def_eff and def_eff not in VALID_EFFORTS:
-            raise ValueError(f"Invalid default_effort '{def_eff}' (valid: {', '.join(VALID_EFFORTS)}, or empty).")
+        if def_eff and def_eff not in VALID_ROLE_EFFORTS:
+            raise ValueError(f"Invalid default_effort '{def_eff}' (valid: {', '.join(VALID_ROLE_EFFORTS)}, or empty).")
 
         banned_effs = []
         for x in (entry.get("banned_efforts", []) if isinstance(entry.get("banned_efforts", []), list) else []):
@@ -5937,9 +6594,22 @@ def _validate_staged_json_file(rel, path):
             glob_doc = doc["global"]
             if not isinstance(glob_doc, dict):
                 raise ValueError("'global' must be an object")
-            for bk in ("enforce_reviewer_tier_floor", "allow_same_family_fallback"):
+            for bk in ("enforce_reviewer_tier_floor", "allow_same_family_fallback", "strict_turn_budgets"):
                 if bk in glob_doc and not isinstance(glob_doc[bk], bool):
                     raise ValueError(f"global['{bk}'] must be a boolean")
+            if "review_mode" in glob_doc and str(glob_doc["review_mode"] or "").strip().lower() not in VALID_REVIEW_MODES:
+                raise ValueError(f"global['review_mode'] must be one of {', '.join(VALID_REVIEW_MODES)}")
+            if "warm_ctx_cap_k" in glob_doc:
+                wv = glob_doc["warm_ctx_cap_k"]
+                if isinstance(wv, bool) or not isinstance(wv, int) or not (wv == 0 or 32 <= wv <= 1000):
+                    raise ValueError("global['warm_ctx_cap_k'] must be 0 or an integer from 32 to 1000")
+            if "warm_cache_ttl_by_family" in glob_doc and glob_doc["warm_cache_ttl_by_family"] is not None:
+                fm = glob_doc["warm_cache_ttl_by_family"]
+                if not isinstance(fm, dict) or any(
+                    not str(fk or "").strip() or isinstance(fv, bool) or not isinstance(fv, int) or not 0 <= fv <= 3600
+                    for fk, fv in fm.items()
+                ):
+                    raise ValueError("global['warm_cache_ttl_by_family'] must map family names to integers 0..3600")
         models = doc.get("models") or {}
         if not isinstance(models, dict):
             raise ValueError("'models' must be an object")
@@ -5961,8 +6631,8 @@ def _validate_staged_json_file(rel, path):
             if not isinstance(res_map, dict):
                 raise ValueError("'role_efforts' must be an object")
             for sk, sv in res_map.items():
-                if not isinstance(sv, str) or sv.strip().lower() not in VALID_EFFORTS:
-                    raise ValueError(f"role_efforts['{sk}'] must be one of {', '.join(VALID_EFFORTS)}")
+                if not isinstance(sv, str) or sv.strip().lower() not in VALID_ROLE_EFFORTS:
+                    raise ValueError(f"role_efforts['{sk}'] must be one of {', '.join(VALID_ROLE_EFFORTS)}")
         if "reviewer_priorities" in doc and doc["reviewer_priorities"] is not None:
             revps = doc["reviewer_priorities"]
             if not isinstance(revps, dict):
@@ -6085,7 +6755,7 @@ def build_audit_snapshot(state_dir=None, runtime_dir=None, t3_settings_path=None
             "slot": slot,
             "primary": r.get("primary", ""),
             "fallback": r.get("fallback", ""),
-            "effort": r.get("default_effort", ""),
+            "effort": r.get("initial_effort") or r.get("default_effort", ""),
             "user_override": ov["reason"] if ov else None,
         })
 
@@ -6136,7 +6806,14 @@ def build_audit_snapshot(state_dir=None, runtime_dir=None, t3_settings_path=None
         "last_audit": last,
         "research_window_days": max(1, min(14, (now_dt - last_dt).days)) if last_dt else 14,
         "capabilities_age_h": cap_age,
-        "telemetry_7d": {"runs": tel["total_runs"], "quota_events": tel["total_quota_events"]},
+        "telemetry_7d": {
+            "runs": tel["total_runs"],
+            "quota_events": tel["total_quota_events"],
+            "by_effort": tel.get("by_effort", {}),
+            "by_role": tel.get("by_role", {}),
+            "by_reviewer": tel.get("by_reviewer", {}),
+            "orchestration_tax": tel.get("orchestration_tax", {}),
+        },
         "models": models,
         "roles": roles,
         "role_priorities": dict(role_pol.get("role_priorities") or {}),
@@ -6198,6 +6875,21 @@ def format_audit_snapshot(snap):
     out.extend("- " + " ".join(f"{k}={v}" for k, v in c.items()) for c in snap["channels"])
     out.append(f"\n## inbox ({len(snap['inbox'])} unprocessed)")
     out.extend(f"- {n['file']}: {n['title']}" for n in snap["inbox"])
+    otax = (snap.get("telemetry_7d") or {}).get("orchestration_tax") or {}
+    beff = (snap.get("telemetry_7d") or {}).get("by_effort") or {}
+    if otax.get("edit_runs") or beff:
+        out.append("\n## orchestration tax & effort (7d)")
+        if otax.get("edit_runs"):
+            cost_str = f" cost=${otax['cost_usd_total']}" if otax.get("cost_usd_total") is not None else ""
+            out.append(
+                f"- edit={otax['edit_runs']} pass={otax['edit_passes']} alt_review={otax.get('alt_review_rate_pct')}% "
+                f"high_risk={otax.get('high_risk_rate_pct')}% cmd0={otax.get('cmd0_edit_rate_pct')}% "
+                f"rev/pass={otax.get('reviews_per_edit_pass')} avg_verify={otax.get('avg_verify_duration_s')}s "
+                f"avg_worker={otax.get('avg_worker_elapsed_s')}s{cost_str}"
+            )
+        if beff:
+            parts = [f"{ek}:{ev['passes']}/{ev['runs']}({ev['win_rate_pct']}%)" for ek, ev in sorted(beff.items())]
+            out.append("- by_effort: " + ", ".join(parts))
     if snap["budget_overflows"]:
         out.append(f"\n!! budget overflow: {', '.join(snap['budget_overflows'])}")
     return "\n".join(out) + "\n"

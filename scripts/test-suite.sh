@@ -2071,13 +2071,13 @@ adv_ro = call("dispatch_plan", {
     "caller_model": T3, "goal": "Inspect a.ts", "mode": "read_only",
     "anchors": ["src/mod_a/a.ts:1"], "repo_path": repo,
 })
-assert "direct_edit_recommended" not in adv_ro, adv_ro
+assert "direct_edit_recommended" not in adv_ro and adv_ro.get("native_fast_path_recommended") is True, adv_ro
 
 adv_t2 = call("dispatch_plan", {
     "caller_model": "codex:gpt-6.1-sol", "goal": "Fix typo in a.ts", "mode": "edit",
     "anchors": ["src/mod_a/a.ts:1"], "allow_globs": ["src/mod_a/a.ts"], "repo_path": repo,
 })
-assert "direct_edit_recommended" not in adv_t2, adv_t2
+assert adv_t2.get("direct_edit_recommended") is True, adv_t2
 
 # 6. infer_role_slot: read-only screenshot/computer-use/GUI checks route to VISUAL_DATA without false-matching "guide"
 sys.path.insert(0, f"{h1}/.local/share/t3-dispatch/lib")
@@ -2487,7 +2487,7 @@ with tempfile.TemporaryDirectory() as tmp14:
     assert rq_by_slot["BUILDER"]["models"] == ["gpt-6.1-sol", "gpt-6.3-astra"]
     assert rq_by_slot["BUILDER"]["default_models"] == ["gpt-6.3-astra", "gpt-6.1-sol"]
     assert rq_by_slot["BUILDER"]["customized"] is True and rq_by_slot["BUILDER"]["priority_customized"] is True
-    assert rq_by_slot["BUILDER"]["default_effort"] == "low" and rq_by_slot["BUILDER"]["routing_default_effort"] == "high"
+    assert rq_by_slot["BUILDER"]["default_effort"] == "low" and rq_by_slot["BUILDER"]["routing_default_effort"] == "medium" and rq_by_slot["BUILDER"]["escalation_effort"] == "high"
     assert rq_by_slot["SCANNER"]["customized"] is False and rq_by_slot["SCANNER"]["priority_customized"] is False
 
     rev_fams = [q["author_family"] for q in cat14["reviewer_queues"]]
@@ -2547,13 +2547,13 @@ with tempfile.TemporaryDirectory() as tmp14:
 
     # Flip queue to [gpt-6.3-astra, gpt-6.1-sol] to test caller-tier failover & avoid_domains failover
     core.set_role_priority("BUILDER", models=["gpt-6.3-astra", "gpt-6.1-sol"], default_effort="default", state_dir=s14, runtime_dir=rdir)
-    # Failover (b): T2 caller cannot run T3 #1 -> fails over to T2 #2 gpt-6.1-sol; default_effort restored to 'high'
+    # Failover (b): T2 caller cannot run T3 #1 -> fails over to T2 #2 gpt-6.1-sol; default_effort restored to 'medium' (P0 initial_effort)
     p_tier_fo = core.plan_and_lock_task(
         caller_model="codex_alt:gpt-6.1-sol", goal="Implement handler",
         mode="edit", role="BUILDER", domain="backend-strict",
         state_dir=s14, runtime_dir=rdir, t3_settings_path=st14, now_dt=now14,
     )
-    assert p_tier_fo["selected"]["model"] == "gpt-6.1-sol" and p_tier_fo["selected"]["reasoning_effort"] == "high", p_tier_fo["selected"]
+    assert p_tier_fo["selected"]["model"] == "gpt-6.1-sol" and p_tier_fo["selected"]["reasoning_effort"] == "medium", p_tier_fo["selected"]
 
     # Failover (c): T3 caller on avoid_domains='legacy-php' -> #1 astra hits avoid_domains -> fails over to #2 gpt-6.1-sol
     p_avoid_fo = core.plan_and_lock_task(
@@ -2883,5 +2883,567 @@ PYEOF
 pass "Per-model provider priority override (Layer-2 precedence, zero Layer-1 leakage, critic/directive/failover/MCP) verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
+# ---------------------------------------------------------------------------
+# Suite 16: P0 Orchestration Tax Reduction, Effort Laddering, Usage Telemetry,
+#           Inline Bundle Dedup, Failure Summary Cap & Verify Guidance
+# ---------------------------------------------------------------------------
+banner "Suite 16: P0 review recalibration, effort laddering/auto, usage telemetry, inline dedup & verify guidance"
+python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
+import json, os, shutil, subprocess, sys, tempfile
+
+h1, repo_root = sys.argv[1], sys.argv[2]
+rdir = f"{h1}/.local/share/t3-dispatch"
+sys.path.insert(0, f"{rdir}/lib")
+import t3_dispatch_core as core
+
+with tempfile.TemporaryDirectory(prefix="t3d-s16-") as tmp16:
+    s16 = os.path.join(tmp16, "state")
+    st16 = os.path.join(tmp16, "settings.json")
+    repo16 = os.path.join(tmp16, "repo")
+    os.makedirs(s16, exist_ok=True)
+    os.makedirs(os.path.join(repo16, "src"), exist_ok=True)
+    os.makedirs(os.path.join(repo16, "tests"), exist_ok=True)
+    os.makedirs(os.path.join(repo16, "docs"), exist_ok=True)
+    for fn in ("routing", "channels", "quirks", "model-prompts"):
+        shutil.copyfile(f"{repo_root}/skills/t3-dispatch/templates/{fn}.example.toml", f"{s16}/{fn}.toml")
+    with open(st16, "w", encoding="utf-8") as f:
+        json.dump({
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": True},
+                "antigravity": {"driver": "antigravity", "enabled": True},
+                "claude": {"driver": "claude", "enabled": True},
+            }
+        }, f)
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [
+             {"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh"]}]},
+             {"id": "gpt-6.1-sol", "options": [{"id": "reasoningEffort", "values": ["medium", "high", "xhigh"]}]},
+         ]},
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [
+             {"id": "gemini-4-neon", "options": [{"id": "thought_level", "values": ["low", "medium", "high", "xhigh"]}]},
+             {"id": "gemini-4-carbon", "options": [{"id": "thought_level", "values": ["low", "medium", "high"]}]},
+         ]},
+        {"providerInstanceId": "claude", "driverKind": "claude", "canRunChildTask": True,
+         "models": [{"id": "claude-sonnet-4-5", "options": [{"id": "effort", "values": ["medium", "high"]}]}]},
+    ]}, state_dir=s16, t3_settings_path=st16)
+
+    subprocess.run(["git", "-C", repo16, "init", "-q"], check=True)
+    subprocess.run(["git", "-C", repo16, "config", "user.email", "t3@example.com"], check=True)
+    subprocess.run(["git", "-C", repo16, "config", "user.name", "T3"], check=True)
+    open(f"{repo16}/Cargo.toml", "w").write('[package]\nname = "demo"\n')
+    open(f"{repo16}/pyproject.toml", "w").write('[project]\nname = "demo"\n')
+    open(f"{repo16}/src/a.py", "w").write("x = 1\n")
+    open(f"{repo16}/tests/test_a.py", "w").write("assert True\n")
+    open(f"{repo16}/docs/guide.md", "w").write("# Guide\n")
+    subprocess.run(["git", "-C", repo16, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", repo16, "commit", "-q", "-m", "init"], check=True)
+    now16 = core.parse_iso_utc("2026-12-27T12:00:00Z")
+
+    # 1. Default policy: max_critics=1, review_mode="risk_gated"
+    pol16 = core.load_role_policy(state_dir=s16)["global"]
+    assert pol16["max_critics"] == 1 and pol16["review_mode"] == "risk_gated", pol16
+
+    # 2. P0 #1: Verified non-sensitive multi-file + high-churn edit suppresses routine alt-review!
+    p_vol = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Implement four helper modules with tests",
+        mode="edit", role="BUILDER", allow_globs=["src/**", "tests/**"],
+        verify_cmds=["python3 -c 'for i in range(10): print(\"ok\", i)'"],
+        repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert p_vol["selected"]["reasoning_effort"] == "medium", p_vol["selected"]
+    assert "verify_missing" not in p_vol, p_vol
+    for idx in range(4):
+        open(f"{repo16}/src/mod_{idx}.py", "w").write("\n".join(f"def f_{idx}_{j}(): return {j}" for j in range(50)) + "\n")
+    open(f"{repo16}/tests/test_a.py", "w").write("assert 1 == 1\nassert 2 == 2\n")
+    v_vol = core.verify_locked_task(
+        p_vol["task_id"], repo_path=repo16,
+        usage={"input_tokens": 12000, "output_tokens": 800, "cached_tokens": 9000, "cost_usd": 0.042},
+        state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert v_vol["passed"] is True and v_vol["high_risk"] is False and v_vol["needs_alt_review"] is False, v_vol
+    assert v_vol.get("review_suppressed_reason") == "verified_non_sensitive_volume_only", v_vol
+
+    # Reset repo for next scenarios
+    subprocess.run(["git", "-C", repo16, "reset", "--hard", "-q"], check=True)
+    subprocess.run(["git", "-C", repo16, "clean", "-fd", "-q"], check=True)
+
+    # 3. P0 #6: Missing verify_cmds on code edit emits warning + suggestions + triggers standard-risk (medium effort) review; docs-only does NOT
+    p_docs = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Update documentation",
+        mode="edit", role="BUILDER", allow_globs=["docs/**"],
+        repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert "verify_missing" not in p_docs, p_docs
+    open(f"{repo16}/docs/guide.md", "w").write("# Guide\nUpdated section.\n")
+    v_docs = core.verify_locked_task(
+        p_docs["task_id"], repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert v_docs["passed"] is True and v_docs["needs_alt_review"] is False, v_docs
+    subprocess.run(["git", "-C", repo16, "checkout", "--", "docs/guide.md"], check=True)
+
+    p_nover = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Patch parser helper",
+        mode="edit", role="BUILDER", allow_globs=["src/**"],
+        repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert p_nover.get("verify_missing") is True and "verify_cmds_warning" in p_nover, p_nover
+    assert p_nover.get("suggested_verify_cmds") == ["cargo test", "pytest -x"], p_nover
+    open(f"{repo16}/src/a.py", "w").write("x = 2\n")
+    v_nover = core.verify_locked_task(
+        p_nover["task_id"], repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert v_nover["passed"] is True and v_nover["high_risk"] is False and v_nover["needs_alt_review"] is True, v_nover
+    assert v_nover["alt_reviewer"]["reasoning_effort"] == "medium", v_nover["alt_reviewer"]
+    assert "Complete in ONE turn" not in v_nover["alt_review_delegate_task_args"]["task"], v_nover["alt_review_delegate_task_args"]["task"]
+
+    # review_mode="on_demand" skips non-high-risk standard review
+    core.set_global_role_policy({"review_mode": "on_demand"}, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16)
+    v_ondemand = core.verify_locked_task(
+        p_nover["task_id"], repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert v_ondemand["passed"] is True and v_ondemand["needs_alt_review"] is False and v_ondemand.get("review_suppressed_reason") == "on_demand_skip", v_ondemand
+    core.set_global_role_policy({"review_mode": "risk_gated"}, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16)
+    subprocess.run(["git", "-C", repo16, "checkout", "--", "src/a.py"], check=True)
+
+    # 4. P0 #3: Effort laddering (FAIL_SCOPE keeps medium; FAIL_CMD ladders medium -> high; auto omits options; banned user effort warns)
+    p_lad1 = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Implement bounded feature",
+        mode="edit", role="BUILDER", allow_globs=["src/a.py"],
+        verify_cmds=["python3 -c 'import sys; [print(f\"err line {i}\", file=sys.stderr) for i in range(40)]; sys.exit(1)'"],
+        repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert p_lad1["selected"]["reasoning_effort"] == "medium", p_lad1["selected"]
+    # Discipline fail (FAIL_SCOPE) -> retry must NOT escalate effort
+    open(f"{repo16}/src/out_of_scope.py", "w").write("bad = 1\n")
+    v_scope = core.verify_locked_task(
+        p_lad1["task_id"], repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert v_scope["stage1_status"] == "FAIL_SCOPE" and "effort_escalation_pending" not in v_scope["escalation_plan"], v_scope
+    p_after_scope = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Implement bounded feature",
+        mode="edit", role="BUILDER", allow_globs=["src/a.py"], retry_of=p_lad1["task_id"],
+        verify_cmds=["python3 -c 'import sys; [print(f\"err line {i}\", file=sys.stderr) for i in range(40)]; sys.exit(1)'"],
+        repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert p_after_scope["selected"]["reasoning_effort"] == "medium" and not p_after_scope["selected"].get("effort_escalated"), p_after_scope["selected"]
+    os.remove(f"{repo16}/src/out_of_scope.py")
+
+    # Correctness fail (FAIL_CMD with 40 lines of stderr) -> capped summary (<=12 lines, <=1200 chars), failed_cmd, AND effort ladder -> high!
+    open(f"{repo16}/src/a.py", "w").write("x = 3\n")
+    v_cmd = core.verify_locked_task(
+        p_lad1["task_id"], repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert v_cmd["stage1_status"] == "FAIL_CMD" and v_cmd.get("failed_cmd"), v_cmd
+    assert len(v_cmd["summary"].splitlines()) <= 12 and len(v_cmd["summary"]) <= 1200, v_cmd["summary"]
+    assert v_cmd["escalation_plan"].get("effort_escalation_pending") is True, v_cmd["escalation_plan"]
+    p_after_cmd = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Implement bounded feature",
+        mode="edit", role="BUILDER", allow_globs=["src/a.py"], retry_of=p_lad1["task_id"],
+        verify_cmds=["python3 -c 'print(\"ok\")'"],
+        repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert p_after_cmd["selected"]["reasoning_effort"] == "high" and p_after_cmd["selected"].get("effort_escalated") is True, p_after_cmd["selected"]
+
+    # Adaptive reasoning effort="auto" omits target.options
+    p_auto = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Adaptive thinking run",
+        mode="edit", role="BUILDER", user_directive={"effort": "auto"},
+        repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert p_auto["selected"]["reasoning_effort"] == "auto" and "options" not in p_auto["delegate_task_args"]["target"], p_auto["delegate_task_args"]
+
+    # User-chosen banned effort warns visibly while still honoring directive
+    p_ban_ud = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Check banned warning",
+        mode="edit", role="BUILDER", user_directive={"model": "antigravity:gemini-4-neon", "effort": "xhigh"},
+        repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert p_ban_ud["selected"]["reasoning_effort"] == "xhigh", p_ban_ud["selected"]
+    assert any("banned by routing policy" in w for w in (p_ban_ud.get("user_override") or {}).get("warnings", [])), p_ban_ud
+
+    # 5. P0 #5: Multi-critic inline_bundle deduplication + 1-line PASS cmd in bundle + high_risk gets high effort
+    core.set_global_role_policy({"max_critics": 2}, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16)
+    p_hr = core.plan_and_lock_task(
+        caller_model="codex:gpt-6.3-astra", goal="Harden auth token check",
+        mode="edit", role="BUILDER", allow_globs=["src/**"],
+        verify_cmds=["python3 -c 'print(\"NOISY_\" + \"PASS_TAIL\")'"],
+        repo_path=repo16, state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    open(f"{repo16}/src/auth_guard.py", "w").write("def verify_token(tok):\n    return len(tok) > 10\n")
+    v_hr = core.verify_locked_task(
+        p_hr["task_id"], repo_path=repo16, inline_bundle=True,
+        state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert v_hr["passed"] is True and v_hr["high_risk"] is True and v_hr["needs_alt_review"] is True, v_hr
+    assert v_hr["critic_mode"] == "multi" and len(v_hr["alt_review_critics"]) == 2, v_hr
+    assert v_hr.get("inline_bundle_deduplicated") is True and "inline_review_bundle" in v_hr, v_hr
+    assert "NOISY_PASS_TAIL" not in v_hr["inline_review_bundle"], v_hr["inline_review_bundle"]
+    assert all(len(c["delegate_task_args"]["task"]) < 500 for c in v_hr["alt_review_critics"]), v_hr["alt_review_critics"]
+    assert all(c["reviewer"]["reasoning_effort"] == "high" for c in v_hr["alt_review_critics"]), v_hr["alt_reviewers"]
+
+    # Truncated on-disk bundle saves full_diff_path and surfaces it in pointer task
+    open(f"{repo16}/src/auth_guard.py", "w").write("\n".join(f"def verify_token_{i}(tok): return len(tok) > {i}  # " + ("x" * 90) for i in range(700)) + "\n")
+    v_trunc = core.verify_locked_task(
+        p_hr["task_id"], repo_path=repo16, inline_bundle=False,
+        state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16,
+    )
+    assert v_trunc["passed"] is True and v_trunc.get("full_diff_path") and os.path.isfile(v_trunc["full_diff_path"]), v_trunc
+    assert v_trunc["full_diff_path"] in v_trunc["alt_review_delegate_task_args"]["task"], v_trunc["alt_review_delegate_task_args"]["task"]
+
+    # 6. P0 #4: Extended telemetry (by_effort, by_role, orchestration_tax, usage) & audit-snapshot
+    tel16 = core.summarize_telemetry(state_dir=s16, now_dt=now16)
+    assert "by_effort" in tel16 and "by_role" in tel16 and "orchestration_tax" in tel16, tel16
+    otax16 = tel16["orchestration_tax"]
+    assert otax16["usage_reported_runs"] == 1 and otax16["input_tokens_total"] == 12000 and otax16["cost_usd_total"] == 0.042, otax16
+    assert otax16["edit_runs"] >= 4 and otax16["cmd0_edit_count"] >= 1, otax16
+    snap16 = core.build_audit_snapshot(state_dir=s16, runtime_dir=rdir, t3_settings_path=st16, now_dt=now16)
+    snap16_txt = core.format_audit_snapshot(snap16)
+    assert "## orchestration tax & effort (7d)" in snap16_txt and "cost=$0.042" in snap16_txt, snap16_txt
+PYEOF
+pass "P0 review recalibration, effort laddering/auto, usage telemetry, inline dedup & verify guidance verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
+# ---------------------------------------------------------------------------
+# Suite 17: P1 Forward-Compat, Full-Stack Unhobbling, Context Governance,
+#           Provider-Aware Warm Reuse, Elastic Scoring, Batch Blocking & Custom Gate
+# ---------------------------------------------------------------------------
+banner "Suite 17: P1 forward-compat, Unhobbling, context governance, warm reuse, elastic scoring, batch blocking & custom gate"
+python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
+import json, os, shutil, stat, subprocess, sys, tempfile
+
+h1, repo_root = sys.argv[1], sys.argv[2]
+rdir = f"{h1}/.local/share/t3-dispatch"
+sys.path.insert(0, f"{rdir}/lib")
+import t3_dispatch_core as core
+
+with tempfile.TemporaryDirectory(prefix="t3d-s17-") as tmp17:
+    s17 = os.path.join(tmp17, "state")
+    st17 = os.path.join(tmp17, "settings.json")
+    repo17 = os.path.join(tmp17, "repo")
+    os.makedirs(os.path.join(s17, "telemetry"), exist_ok=True)
+    os.makedirs(os.path.join(repo17, "src/mod_a"), exist_ok=True)
+    os.makedirs(os.path.join(repo17, "src/mod_b"), exist_ok=True)
+    for fn in ("routing", "channels", "quirks", "model-prompts"):
+        shutil.copyfile(f"{repo_root}/skills/t3-dispatch/templates/{fn}.example.toml", f"{s17}/{fn}.toml")
+    with open(st17, "w", encoding="utf-8") as f:
+        json.dump({
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": True},
+                "antigravity": {"driver": "antigravity", "enabled": True},
+                "claude": {"driver": "claude", "enabled": True},
+            }
+        }, f)
+    core.save_capabilities_snapshot({"providers": [
+        {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+         "models": [
+             {"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh"]}]},
+             {"id": "gpt-6.1-sol", "options": [{"id": "reasoningEffort", "values": ["medium", "high", "xhigh"]}]},
+         ]},
+        {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+         "models": [
+             {"id": "gemini-4-neon", "options": [{"id": "thought_level", "values": ["low", "medium", "high", "xhigh"]}]},
+             {"id": "gemini-4-carbon", "options": [{"id": "thought_level", "values": ["low", "medium", "high"]}]},
+         ]},
+        {"providerInstanceId": "claude", "driverKind": "claude", "canRunChildTask": True,
+         "models": [{"id": "claude-sonnet-4-5", "options": [{"id": "effort", "values": ["medium", "high"]}]}]},
+    ]}, state_dir=s17, t3_settings_path=st17)
+
+    subprocess.run(["git", "-C", repo17, "init", "-q"], check=True)
+    subprocess.run(["git", "-C", repo17, "config", "user.email", "t3@example.com"], check=True)
+    subprocess.run(["git", "-C", repo17, "config", "user.name", "T3"], check=True)
+    open(f"{repo17}/src/mod_a/a.py", "w").write("a = 1\n")
+    open(f"{repo17}/src/mod_b/b.py", "w").write("b = 1\n")
+    subprocess.run(["git", "-C", repo17, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", repo17, "commit", "-q", "-m", "init"], check=True)
+    now17 = core.parse_iso_utc("2026-12-27T12:00:00Z")
+
+    # 1. P1 #7: user_directive.options pass-through, strict_turn_budgets toggle, warm_ctx_cap_k override
+    p_opt = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Forward-compat options test",
+        mode="edit", role="BUILDER", allow_globs=["src/mod_a/**"], verify_cmds=["python3 -c 'print(1)'"],
+        user_directive={"options": {"fastMode": True, "thinkingBudget": 16000}},
+        repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    opts = p_opt["delegate_task_args"]["target"]["options"]
+    assert opts.get("fastMode") is True and opts.get("thinkingBudget") == 16000, opts
+    assert "Target budget: `<= 20` tool rounds (advisory)" in p_opt["delegate_task_args"]["task"], p_opt["delegate_task_args"]["task"]
+
+    core.set_global_role_policy({"strict_turn_budgets": False, "warm_ctx_cap_k": 240}, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17)
+    p_noturn = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Unbounded turn test",
+        mode="edit", role="BUILDER", allow_globs=["src/mod_a/**"], verify_cmds=["python3 -c 'print(1)'"],
+        repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    assert "tool rounds" not in p_noturn["delegate_task_args"]["task"], p_noturn["delegate_task_args"]["task"]
+    ok_cap, rsn_cap, eff_cap = core.evaluate_warm_reuse(
+        {"attempt": 1, "warm_rounds": 0, "mode": "edit", "role": "BUILDER"},
+        "FAIL_CMD", ctx_k=180, child_thread_id="t-1", idle_s=30, max_input_k=512, family="google",
+        cap_override_k=240,
+    )
+    assert ok_cap is True and eff_cap == 240, (ok_cap, rsn_cap, eff_cap)  # un-shackles 120K default cap
+    ok_cap2, _, eff_cap2 = core.evaluate_warm_reuse(
+        {"attempt": 1, "warm_rounds": 0, "mode": "edit", "role": "BUILDER"},
+        "FAIL_CMD", ctx_k=180, child_thread_id="t-1", idle_s=30, max_input_k=200, family="openai",
+        cap_override_k=240,
+    )
+    assert ok_cap2 is True and eff_cap2 == 200, (ok_cap2, eff_cap2)  # still clamped to model max_input_k
+    core.set_global_role_policy({"strict_turn_budgets": True, "warm_ctx_cap_k": 0}, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17)
+
+    # 2. P1 #9: Read-only SCANNER size-triggered spill, cold-restart tail recitation, critic report_path + dedup
+    p_scan = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Scan repo for deprecated helpers",
+        mode="read_only", role="SCANNER", anchors=["src/mod_a/a.py", "src/mod_b/b.py", "README.md"],
+        repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    assert "Size-triggered spill" in p_scan["delegate_task_args"]["task"] and p_scan.get("artifact_path"), p_scan
+
+    p_retry_base = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Refactor mod_a cleanly",
+        mode="edit", role="BUILDER", allow_globs=["src/mod_a/**"], frozen_globs=["src/mod_b/**"],
+        verify_cmds=["python3 -c 'print(1)'"],
+        repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    p_retry2 = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Refactor mod_a cleanly",
+        mode="edit", role="BUILDER", allow_globs=["src/mod_a/**"], frozen_globs=["src/mod_b/**"],
+        verify_cmds=["python3 -c 'print(1)'"], retry_of=p_retry_base["task_id"],
+        repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    assert "## Non-negotiables (Re-read)" in p_retry2["delegate_task_args"]["task"], p_retry2["delegate_task_args"]["task"]
+
+    # Critic verdicts with server-side report_path reading + cross-critic deduplication
+    c_rep1 = os.path.join(tmp17, "critic1.md")
+    c_rep2 = os.path.join(tmp17, "critic2.md")
+    open(c_rep1, "w").write("src/mod_a/a.py:1 missing null guard\nsrc/mod_a/a.py:1 check return type\n")
+    open(c_rep2, "w").write("src/mod_a/a.py:1 missing null guard\nsrc/mod_a/a.py:2 handle negative input\n")
+    v_cr = core.verify_locked_task(
+        p_retry_base["task_id"], repo_path=repo17,
+        critic_verdicts=[
+            {"reviewer": "antigravity:gemini-4-neon", "verdict": "reject", "report_path": c_rep1},
+            {"reviewer": "claude:claude-sonnet-4-5", "verdict": "reject", "report_path": c_rep2},
+        ],
+        state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    assert v_cr["review_recorded"] is True and v_cr["verdict"] == "reject", v_cr
+    esc_goal = v_cr["escalation_plan"]["next_plan_args"]["goal"]
+    assert esc_goal.count("missing null guard") == 1, esc_goal
+    assert "handle negative input" in esc_goal and "check return type" in esc_goal, esc_goal
+
+    # 3. P1 #10: Provider-aware warm_cache_ttl_by_family, read-only warm continuation, metrics_unknown & last_warm_rejected_reason
+    core.set_global_role_policy(
+        {"warm_cache_ttl_by_family": {"openai": 600, "anthropic": 120}},
+        state_dir=s17, runtime_dir=rdir, t3_settings_path=st17,
+    )
+    p_oai = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Test OpenAI warm TTL",
+        mode="edit", role="BUILDER", allow_globs=["src/mod_a/**"], verify_cmds=["python3 -c 'import sys; sys.exit(1)'"],
+        user_directive={"model": "codex:gpt-6.3-astra"},
+        repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    open(f"{repo17}/src/mod_a/a.py", "w").write("a = 2\n")
+    v_oai = core.verify_locked_task(
+        p_oai["task_id"], repo_path=repo17, child_thread_id="th-oai", ctx_k=40, idle_s=450,
+        state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    assert v_oai["escalation_plan"]["action"] == "warm_followup", v_oai["escalation_plan"]
+
+    # Unknown metrics transparency when idle_s & ctx_k omitted (fresh ticket)
+    subprocess.run(["git", "-C", repo17, "checkout", "--", "src/mod_a/a.py"], check=True)
+    p_unk = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Test unknown metrics transparency",
+        mode="edit", role="BUILDER", allow_globs=["src/mod_a/**"], verify_cmds=["python3 -c 'import sys; sys.exit(1)'"],
+        user_directive={"model": "codex:gpt-6.3-astra"},
+        repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    open(f"{repo17}/src/mod_a/a.py", "w").write("a = 21\n")
+    v_unk = core.verify_locked_task(
+        p_unk["task_id"], repo_path=repo17, child_thread_id="th-oai-2",
+        state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    assert set(v_unk["escalation_plan"].get("metrics_unknown") or []) == {"idle_s", "ctx_k"}, v_unk["escalation_plan"]
+
+    # Anthropic shorter TTL (120s) rejects at idle_s=180 and records last_warm_rejected_reason on ticket
+    subprocess.run(["git", "-C", repo17, "checkout", "--", "src/mod_a/a.py"], check=True)
+    p_ant = core.plan_and_lock_task(
+        caller_model="codex:gpt-6.3-astra", goal="Test Anthropic warm TTL",
+        mode="edit", role="BUILDER", allow_globs=["src/mod_a/**"], verify_cmds=["python3 -c 'import sys; sys.exit(1)'"],
+        user_directive={"model": "claude:claude-sonnet-4-5"},
+        repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    open(f"{repo17}/src/mod_a/a.py", "w").write("a = 22\n")
+    v_ant = core.verify_locked_task(
+        p_ant["task_id"], repo_path=repo17, child_thread_id="th-ant", ctx_k=40, idle_s=180,
+        state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    assert v_ant["escalation_plan"]["action"] != "warm_followup" and v_ant["escalation_plan"].get("cold_restart_reason") == "prefix_cache_cold", v_ant["escalation_plan"]
+    t_ant = core.load_ticket(s17, p_ant["task_id"])
+    assert t_ant.get("last_warm_rejected_reason") == "prefix_cache_cold", t_ant
+    subprocess.run(["git", "-C", repo17, "checkout", "--", "src/mod_a/a.py"], check=True)
+
+    # Clean read-only MAPPER PASS exposes readonly_warm_followup
+    p_map = core.plan_and_lock_task(
+        caller_model="codex:gpt-6.3-astra", goal="Map auth module architecture",
+        mode="read_only", role="MAPPER", repo_path=repo17,
+        state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    v_map = core.verify_locked_task(
+        p_map["task_id"], repo_path=repo17, child_thread_id="th-map", ctx_k=30, idle_s=20,
+        state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    assert v_map["passed"] is True and (v_map.get("readonly_warm_followup") or {}).get("eligible") is True, v_map
+    assert v_map["readonly_warm_followup"]["reason"] == "readonly_clean_followup", v_map["readonly_warm_followup"]
+
+    # 4. P1 #11: Normalized domain matching, est_ctx_k window fit, compile.sh tier warning, by_reviewer telemetry
+    assert core._domain_tags_match("python-backend", "backend-tdd") is True
+    assert core._domain_tags_match("python-backend", "ios-swift") is False
+    p_bigctx = core.plan_and_lock_task(
+        caller_model="codex:gpt-6.3-astra", goal="Analyze huge 400k corpus",
+        mode="edit", role="BUILDER", est_ctx_k=400,
+        repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    assert p_bigctx["selected"]["model"] == "gemini-4-neon", p_bigctx["selected"]
+
+    # compile.sh warns (non-blocking exit 0) when a model omits explicit capability_tier
+    rt_warn_dir = os.path.join(tmp17, "compile-warn")
+    os.makedirs(rt_warn_dir, exist_ok=True)
+    for fn in ("routing", "channels", "quirks", "model-prompts"):
+        shutil.copyfile(f"{repo_root}/skills/t3-dispatch/templates/{fn}.example.toml", f"{rt_warn_dir}/{fn}.toml")
+    rtxt = open(f"{rt_warn_dir}/routing.toml", encoding="utf-8").read().replace("capability_tier = 2\n", "", 1)
+    open(f"{rt_warn_dir}/routing.toml", "w", encoding="utf-8").write(rtxt)
+    cw = subprocess.run(
+        ["bash", f"{repo_root}/scripts/compile.sh", "--state-dir", rt_warn_dir, "--check"],
+        capture_output=True, text=True,
+    )
+    assert cw.returncode == 0 and "[WARN]" in cw.stderr and "capability_tier" in cw.stderr, (cw.returncode, cw.stderr)
+
+    tel17 = core.summarize_telemetry(state_dir=s17, now_dt=now17)
+    assert "by_reviewer" in tel17 and "antigravity:gemini-4-neon" in tel17["by_reviewer"], tel17
+    assert tel17["by_reviewer"]["antigravity:gemini-4-neon"]["rejects"] >= 1, tel17["by_reviewer"]
+
+    # 5. P1 #12: Parallel batch conflict blocking + user_directive escape hatch + shared_decisions injection
+    _base_kw = {"caller_model": "codex:gpt-6.3-astra", "repo_path": repo17, "runtime_dir": rdir}
+    b_conf = core.plan_batch(
+        [
+            {**_base_kw, "goal": "Edit mod_a #1", "allow_globs": ["src/mod_a/**"]},
+            {**_base_kw, "goal": "Edit mod_a #2", "allow_globs": ["src/mod_a/a.py"]},
+            {**_base_kw, "goal": "Unscoped parallel edit"},
+        ],
+        state_dir=s17, t3_settings_path=st17, now_dt=now17,
+    )
+    assert b_conf["blocked"] == 3 and all(p.get("block_reason") == "PARALLEL_SCOPE_CONFLICT" for p in b_conf["plans"]), b_conf
+
+    b_ovr = core.plan_batch(
+        [
+            {**_base_kw, "goal": "Edit mod_a #1", "allow_globs": ["src/mod_a/**"], "user_directive": {"reason": "explicitly ordered serial merge"}},
+            {**_base_kw, "goal": "Edit mod_a #2", "allow_globs": ["src/mod_a/a.py"], "user_directive": {"reason": "explicitly ordered serial merge"}},
+        ],
+        state_dir=s17, t3_settings_path=st17, now_dt=now17,
+    )
+    assert b_ovr["blocked"] == 0, b_ovr
+
+    _sd_list = ["Freeze ErrorCode enum values", "All timestamps must be UTC ISO-8601"]
+    b_sd = core.plan_batch(
+        [
+            {**_base_kw, "goal": "Update mod_a", "allow_globs": ["src/mod_a/**"], "verify_cmds": ["python3 -c 'print(1)'"], "shared_decisions": _sd_list},
+            {**_base_kw, "goal": "Update mod_b", "allow_globs": ["src/mod_b/**"], "verify_cmds": ["python3 -c 'print(1)'"], "shared_decisions": _sd_list},
+        ],
+        state_dir=s17, t3_settings_path=st17, now_dt=now17,
+    )
+    assert b_sd["blocked"] == 0 and len(b_sd["plans"]) == 2, b_sd
+    for pl in b_sd["plans"]:
+        btxt = pl["delegate_task_args"]["task"]
+        assert "## Shared Decisions (Immutable Across Parallel Workers)" in btxt and "Freeze ErrorCode enum values" in btxt, btxt
+
+    # 6. P1 #13: Zero-tax repo-local .t3-dispatch/custom-gate.sh hook (pass, fail, --no-custom-gate)
+    hook_dir = os.path.join(repo17, ".t3-dispatch")
+    os.makedirs(hook_dir, exist_ok=True)
+    hook_file = os.path.join(hook_dir, "custom-gate.sh")
+    marker_file = os.path.join(tmp17, "hook_env.txt")
+    open(hook_file, "w").write(
+        "#!/usr/bin/env bash\n"
+        f'echo "TID=$T3_DISPATCH_TASK_ID TOUCHED=$T3_DISPATCH_TOUCHED_FILES" > "{marker_file}"\n'
+        "exit 0\n"
+    )
+    os.chmod(hook_file, os.stat(hook_file).st_mode | stat.S_IXUSR)
+    subprocess.run(["git", "-C", repo17, "add", ".t3-dispatch/custom-gate.sh"], check=True)
+    subprocess.run(["git", "-C", repo17, "commit", "-q", "-m", "add passing custom gate"], check=True)
+    p_cg = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Test custom gate hook",
+        mode="edit", role="BUILDER", allow_globs=["src/mod_a/**"], verify_cmds=["python3 -c 'print(1)'"],
+        repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    open(f"{repo17}/src/mod_a/a.py", "w").write("a = 42\n")
+    v_cg_ok = core.verify_locked_task(
+        p_cg["task_id"], repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    assert v_cg_ok["passed"] is True and os.path.isfile(marker_file), v_cg_ok
+    mtxt = open(marker_file).read()
+    assert f"TID={p_cg['task_id']}" in mtxt and "src/mod_a/a.py" in mtxt, mtxt
+    subprocess.run(["git", "-C", repo17, "checkout", "--", "src/mod_a/a.py"], check=True)
+
+    open(hook_file, "w").write("#!/usr/bin/env bash\necho 'INVARIANT VIOLATION: forbidden dependency' >&2\nexit 7\n")
+    os.chmod(hook_file, os.stat(hook_file).st_mode | stat.S_IXUSR)
+    subprocess.run(["git", "-C", repo17, "add", ".t3-dispatch/custom-gate.sh"], check=True)
+    subprocess.run(["git", "-C", repo17, "commit", "-q", "-m", "switch custom gate to fail"], check=True)
+    p_cg_fail = core.plan_and_lock_task(
+        caller_model="antigravity:gemini-4-carbon", goal="Test failing custom gate hook",
+        mode="edit", role="BUILDER", allow_globs=["src/mod_a/**"], verify_cmds=["python3 -c 'print(1)'"],
+        repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    open(f"{repo17}/src/mod_a/a.py", "w").write("a = 43\n")
+    v_cg_fail = core.verify_locked_task(
+        p_cg_fail["task_id"], repo_path=repo17, state_dir=s17, runtime_dir=rdir, t3_settings_path=st17, now_dt=now17,
+    )
+    assert v_cg_fail["passed"] is False and v_cg_fail["exit_code"] == 4 and v_cg_fail["stage1_status"] == "FAIL_CMD", v_cg_fail
+    assert v_cg_fail.get("failed_cmd") == ".t3-dispatch/custom-gate.sh" and v_cg_fail.get("fail_log_path"), v_cg_fail
+
+    # --no-custom-gate skips the failing hook cleanly
+    skip_proc = subprocess.run(
+        ["bash", f"{rdir}/scripts/verify-diff.sh", "--repo", repo17, "--base", "HEAD", "--state-dir", s17,
+         "--allow", "src/mod_a/**", "--no-custom-gate", "--no-ledger"],
+        capture_output=True, text=True,
+    )
+    assert skip_proc.returncode == 0, (skip_proc.returncode, skip_proc.stdout, skip_proc.stderr)
+
+    # 7. P1 #8: collect-diff.sh --weekly emits Full-Stack Unhobbling signals
+    s_unh = os.path.join(tmp17, "unhobble")
+    os.makedirs(os.path.join(s_unh, "telemetry"), exist_ok=True)
+    for fn in ("routing", "quirks", "model-prompts"):
+        shutil.copyfile(f"{repo_root}/skills/t3-dispatch/templates/{fn}.example.toml", f"{s_unh}/{fn}.toml")
+    open(f"{s_unh}/channels.toml", "w").write(
+        '[[channels]]\nid = "t3-subscriptions"\nprovider_family = "mixed"\nstatus = "healthy"\ncost_multiplier = 0.0\npriority = 1\n'
+    )
+    with open(os.path.join(s_unh, "telemetry", "outcomes.jsonl"), "w") as lf:
+        for i in range(8):
+            lf.write(json.dumps({
+                "ts": f"2026-12-27T10:0{i}:00Z", "model": "gpt-6.3-astra", "channel": "t3-subscriptions",
+                "effort": "high", "domain": "backend-tdd", "mode": "edit", "attempt": 1,
+                "task_id": f"t-unh-{i}", "root_task_id": f"t-unh-{i}", "stage1": "PASS",
+                "needs_alt_review": True, "high_risk": False, "cmd_count": 1,
+                "input_tokens": 5000, "output_tokens": 400, "cost_usd": 0.01,
+            }) + "\n")
+    with open(os.path.join(s_unh, "telemetry", "reviews.jsonl"), "w") as rf:
+        for i in range(6):
+            rf.write(json.dumps({
+                "ts": f"2026-12-27T10:1{i}:00Z", "task_id": f"t-unh-{i}", "model": "gpt-6.3-astra",
+                "reviewer": "antigravity:gemini-4-neon", "verdict": "approve",
+            }) + "\n")
+    cd_proc = subprocess.run(
+        ["bash", f"{repo_root}/scripts/collect-diff.sh", "--weekly",
+         "--state-dir", s_unh, "--now", "2026-12-27T12:00:00Z"],
+        capture_output=True, text=True,
+    )
+    assert cd_proc.returncode == 0, (cd_proc.returncode, cd_proc.stderr)
+    wk17 = cd_proc.stdout
+    assert "[SUBTRACT_REVIEW_TAX]" in wk17, wk17
+    assert "[SUBTRACT_EFFORT_OVERKILL]" in wk17, wk17
+    assert "[SUBTRACT_TURN_CAP]" in wk17, wk17
+    assert "**Orchestration Tax Summary:**" in wk17, wk17
+PYEOF
+pass "P1 forward-compat, Unhobbling, context governance, warm reuse, elastic scoring, batch blocking & custom gate verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
 echo ""
-echo "ALL $PASS_SUITES/15 COMPREHENSIVE V3.2 E2E SUITES PASSED."
+echo "ALL $PASS_SUITES/17 COMPREHENSIVE V3.2 E2E SUITES PASSED."

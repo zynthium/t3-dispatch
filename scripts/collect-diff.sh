@@ -669,6 +669,13 @@ mde_stats = defaultdict(lambda: {
     "shortcut_cats": defaultdict(int)
 })
 
+# P1 #8: Full-stack Unhobbling & weekly orchestration-tax counters
+me_stats = defaultdict(lambda: {"runs": 0, "passes": 0, "first_pass_runs": 0, "first_pass_passes": 0})
+weekly_tax = {
+    "edit_runs": 0, "edit_passes": 0, "edit_alt_rev": 0, "edit_high_risk": 0,
+    "edit_cmd0": 0, "usage_runs": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
+}
+
 # Per-model chain unit economics (root_task_id -> attempts/passed)
 model_chains = defaultdict(dict)
 model_overall_pass_rate = {}
@@ -722,8 +729,40 @@ for rec in records_in_window:
         else:
             mc["consec_shortcut_or_scope"] = 0
 
+    # Usage telemetry (optional, P0 #4)
+    _in_tok = rec.get("input_tokens")
+    _out_tok = rec.get("output_tokens")
+    _cost_usd = rec.get("cost_usd")
+    if _in_tok is not None or _out_tok is not None or _cost_usd is not None:
+        weekly_tax["usage_runs"] += 1
+        if isinstance(_in_tok, (int, float)):
+            weekly_tax["input_tokens"] += int(_in_tok)
+        if isinstance(_out_tok, (int, float)):
+            weekly_tax["output_tokens"] += int(_out_tok)
+        if isinstance(_cost_usd, (int, float)):
+            weekly_tax["cost_usd"] += float(_cost_usd)
+
     # Edit tasks populate the engineering win-rate matrix
     if rec.get("mode", "edit") == "edit":
+        weekly_tax["edit_runs"] += 1
+        if stage1 == "PASS":
+            weekly_tax["edit_passes"] += 1
+        if rec.get("needs_alt_review"):
+            weekly_tax["edit_alt_rev"] += 1
+        if rec.get("high_risk"):
+            weekly_tax["edit_high_risk"] += 1
+        if int(rec.get("cmd_count") or 0) == 0:
+            weekly_tax["edit_cmd0"] += 1
+
+        me = me_stats[(model, effort)]
+        me["runs"] += 1
+        if stage1 == "PASS":
+            me["passes"] += 1
+        if attempt == 1:
+            me["first_pass_runs"] += 1
+            if stage1 == "PASS":
+                me["first_pass_passes"] += 1
+
         st = mde_stats[(model, domain, effort)]
         st["runs"] += 1
         st["turns_sum"] += turns
@@ -954,9 +993,21 @@ else:
         out.append("\n**Stage-2 cross-family review verdicts (author model: approve / reject):** " + ", ".join(
             f"`{m}` {a}/{r}" for m, (a, r) in sorted(rev_counts.items())
         ))
+    if weekly_tax["edit_runs"] > 0:
+        er = weekly_tax["edit_runs"]
+        tax_bits = [
+            f"alt-review {round((weekly_tax['edit_alt_rev'] / er) * 100.0)}% ({weekly_tax['edit_alt_rev']}/{er})",
+            f"high-risk {round((weekly_tax['edit_high_risk'] / er) * 100.0)}% ({weekly_tax['edit_high_risk']}/{er})",
+            f"cmd0 {round((weekly_tax['edit_cmd0'] / er) * 100.0)}% ({weekly_tax['edit_cmd0']}/{er})",
+        ]
+        if weekly_tax["usage_runs"] > 0:
+            tax_bits.append(
+                f"usage({weekly_tax['usage_runs']} runs) in={weekly_tax['input_tokens']} out={weekly_tax['output_tokens']} cost=${weekly_tax['cost_usd']:.4f}"
+            )
+        out.append("\n**Orchestration Tax Summary:** " + " | ".join(tax_bits))
 
-    # Section 3: Quirk TTL Promotion/Expiration, Harness Subtraction & 120-Word Budget Check
-    out.append("\n## 3. Quirk Lifecycle (Trial -> Active -> Expire), Harness Subtraction & Guardrail Budget")
+    # Section 3: Quirk TTL Promotion/Expiration, Full-Stack Unhobbling & 120-Word Budget Check
+    out.append("\n## 3. Quirk Lifecycle (Trial -> Active -> Expire), Full-Stack Unhobbling & Guardrail Budget")
     model_fail_counts = defaultdict(int)
     model_run_counts = defaultdict(int)
     model_sc_scope_fails = defaultdict(int)
@@ -979,7 +1030,7 @@ else:
     else:
         out.append("- Zero quirks expired or expiring within horizon.")
 
-    subtract_cands = []
+    subtract_lines = []
     for q in quirks_list:
         if str(q.get("status") or "").lower() != "active" or str(q.get("lever") or "brief").lower() != "brief":
             continue
@@ -987,11 +1038,51 @@ else:
         mr = model_run_counts.get(qm, 0)
         mf = model_fail_counts.get(qm, 0)
         if mr >= 5 and ((mr - mf) / mr) >= 0.90 and model_sc_scope_fails.get(qm, 0) == 0:
-            subtract_cands.append((str(q.get("id") or "unnamed"), qm, mr, round(((mr - mf) / mr) * 100.0)))
-    if subtract_cands:
-        out.append("\n**Harness Subtraction Candidates (high-win models — trial-disable to shed dead prompt weight):**")
-        for qid, qm, mr, pct in subtract_cands:
-            out.append(f"- **[SUBTRACT_CANDIDATE]** `{qid}` on `{qm}` ({pct}% pass across {mr} runs, 0 scope/shortcut fails)")
+            pct = round(((mr - mf) / mr) * 100.0)
+            subtract_lines.append(
+                f"- **[SUBTRACT_CANDIDATE]** `{str(q.get('id') or 'unnamed')}` on `{qm}` ({pct}% pass across {mr} runs, 0 scope/shortcut fails)"
+            )
+
+    # Full-stack Unhobbling signals (P1 #8): review tax, effort overkill, turn caps
+    rev_approves_total = sum(a for a, _r in rev_counts.values())
+    rev_rejects_total = sum(r for _a, r in rev_counts.values())
+    rev_total = rev_approves_total + rev_rejects_total
+    if (
+        weekly_tax["edit_passes"] >= 5
+        and weekly_tax["edit_runs"] > 0
+        and (weekly_tax["edit_alt_rev"] / weekly_tax["edit_runs"]) >= 0.75
+        and rev_total >= 5
+        and (rev_approves_total / rev_total) >= 0.90
+    ):
+        alt_pct = round((weekly_tax["edit_alt_rev"] / weekly_tax["edit_runs"]) * 100.0)
+        app_pct = round((rev_approves_total / rev_total) * 100.0)
+        subtract_lines.append(
+            f"- **[SUBTRACT_REVIEW_TAX]** alt-review ran on {weekly_tax['edit_alt_rev']}/{weekly_tax['edit_runs']} ({alt_pct}%) edits "
+            f"with {rev_approves_total}/{rev_total} ({app_pct}%) Stage-2 approvals -> trial `review_mode=\"sampled\"` or raise risk thresholds"
+        )
+
+    for (me_model, me_eff), mest in sorted(me_stats.items()):
+        if me_eff in ("high", "xhigh") and mest["first_pass_runs"] >= 5:
+            fp_ratio = mest["first_pass_passes"] / mest["first_pass_runs"]
+            if fp_ratio >= 0.90:
+                subtract_lines.append(
+                    f"- **[SUBTRACT_EFFORT_OVERKILL]** `{me_model}` at `{me_eff}` hit {round(fp_ratio * 100.0)}% 1st-pass "
+                    f"({mest['first_pass_passes']}/{mest['first_pass_runs']}) -> trial stepping `initial_effort` down to `medium` or `auto`"
+                )
+
+    for tm_model, mr in sorted(model_run_counts.items()):
+        mf = model_fail_counts.get(tm_model, 0)
+        if mr >= 8 and ((mr - mf) / mr) >= 0.90 and model_sc_scope_fails.get(tm_model, 0) == 0:
+            pct = round(((mr - mf) / mr) * 100.0)
+            subtract_lines.append(
+                f"- **[SUBTRACT_TURN_CAP]** `{tm_model}` ({pct}% pass across {mr} runs, 0 scope/shortcut fails) "
+                f"-> trial `strict_turn_budgets=false` to shed advisory round caps"
+            )
+
+    if subtract_lines:
+        has_weekly_delta = True
+        out.append("\n**Full-Stack Unhobbling / Harness Subtraction Candidates (trial-relax to shed dead scaffolding):**")
+        out.extend(subtract_lines)
 
     if quirk_budget_alerts:
         for ba in quirk_budget_alerts:

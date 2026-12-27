@@ -125,6 +125,7 @@ else:
     quirks_list = cfgs["quirks"]
 
 errors = []
+warnings = []
 VALID_T3_PROVIDERS = {"antigravity", "codex", "claude", "opencode"}
 
 models_by_id = {}
@@ -137,6 +138,8 @@ for m in routing_data.get("models", []):
         continue
     if t3p not in VALID_T3_PROVIDERS:
         errors.append(f"Model '{mid}' has invalid t3_provider '{t3p}'.")
+    if m.get("capability_tier") is None:
+        warnings.append(f"Model '{mid}' omits explicit capability_tier (falling back to regex heuristic).")
     models_by_id[mid] = m
 
 REQUIRED_SLOTS = ("SCANNER", "MAPPER", "BUILDER", "DEEP_RCA")
@@ -144,14 +147,21 @@ roles_seen = set()
 for r in routing_data.get("roles", []):
     slot = str(r.get("slot") or "").strip()
     prim = str(r.get("primary") or "").strip()
-    eff = str(r.get("default_effort") or "").strip().lower()
+    effs_to_check = [
+        str(r.get(ek) or "").strip().lower()
+        for ek in ("default_effort", "initial_effort", "escalation_effort")
+        if str(r.get(ek) or "").strip()
+    ]
     roles_seen.add(slot)
     if prim not in models_by_id:
         errors.append(f"Role '{slot}' references undefined primary model '{prim}'.")
     else:
         banned = [str(x).lower() for x in models_by_id[prim].get("banned_efforts", [])]
-        if eff in banned:
-            errors.append(f"Role '{slot}' assigns banned effort '{eff}' to '{prim}'.")
+        for eff in effs_to_check:
+            if eff in ("auto", "omit"):
+                continue
+            if eff in banned:
+                errors.append(f"Role '{slot}' assigns banned effort '{eff}' to '{prim}'.")
 
 for req_s in REQUIRED_SLOTS:
     if req_s not in roles_seen:
@@ -160,7 +170,7 @@ for req_s in REQUIRED_SLOTS:
 rev_cfg = routing_data.get("reviewers", {})
 effective_allow_same_fam = ALLOW_SAME_FAM or bool(rev_cfg.get("allow_same_family", False))
 for k, v in sorted(rev_cfg.items()):
-    if k in ("reviewer_effort", "allow_same_family"):
+    if k in ("reviewer_effort", "reviewer_effort_standard", "reviewer_effort_high_risk", "allow_same_family"):
         continue
     rev_mid = str(v).strip()
     if rev_mid not in models_by_id:
@@ -183,6 +193,10 @@ for mid, m in sorted(models_by_id.items()):
             f"[BUDGET_OVERFLOW] '{mid}' exceeds <=4 rules or <=120 words "
             f"(edit={len(prof['edit_rules'])}r/{prof['edit_word_count']}w, review={len(prof['review_rules'])}r/{prof['review_word_count']}w)."
         )
+
+if warnings:
+    for w in warnings:
+        sys.stderr.write(f"  [WARN] {w}\n")
 
 if errors:
     sys.stderr.write("COMPILE FAILED — Static validation errors:\n")

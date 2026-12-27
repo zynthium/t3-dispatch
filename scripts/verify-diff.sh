@@ -25,21 +25,25 @@ NO_LEDGER=0
 BUNDLE_ON_RISK_ONLY=0
 NO_DAILY_PULSE=0
 FORCE_DAILY_PULSE=0
+NO_CUSTOM_GATE=0
 PULSE_INTERVAL_HOURS="${T3_DISPATCH_PULSE_INTERVAL_HOURS:-20}"
 
 STATE_DIR="${T3_DISPATCH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/t3-dispatch}"
 LEDGER_PATH="${T3_DISPATCH_LEDGER:-$STATE_DIR/telemetry/outcomes.jsonl}"
 BUNDLE_OUT=""
+FULL_DIFF_OUT=""
 FAIL_LOG_OUT=""
 MAX_BUNDLE_BYTES=72000
 CMD_TIMEOUT_SEC=300
 RISK_LOC_THRESHOLD=150
 RISK_FILES_THRESHOLD=4
+REVIEW_MODE="${T3_DISPATCH_REVIEW_MODE:-risk_gated}"
 
 MODEL_ID="${T3_DISPATCH_MODEL:-unknown}"
 CHANNEL_ID="${T3_DISPATCH_CHANNEL:-default}"
 EFFORT_TIER="${T3_DISPATCH_EFFORT:-unspecified}"
 DOMAIN_TAG="${T3_DISPATCH_DOMAIN:-general}"
+ROLE_SLOT="${T3_DISPATCH_ROLE:-}"
 TASK_ID="${T3_DISPATCH_TASK_ID:-}"
 ROOT_TASK_ID="${T3_DISPATCH_ROOT_TASK_ID:-}"
 ATTEMPT_NUM="${T3_DISPATCH_ATTEMPT:-1}"
@@ -47,6 +51,14 @@ WORKER_ELAPSED_S="${T3_DISPATCH_WORKER_ELAPSED:-0}"
 TURNS_COUNT="${T3_DISPATCH_TURNS:-0}"
 CTX_EST_K="${T3_DISPATCH_CTX_K:-0}"
 HTTP_429_COUNT="${T3_DISPATCH_HTTP_429:-0}"
+WARM_ROUNDS="${T3_DISPATCH_WARM_ROUNDS:-0}"
+BRIEF_BYTES="${T3_DISPATCH_BRIEF_BYTES:-0}"
+VERIFY_MISSING="false"
+INPUT_TOKENS=""
+OUTPUT_TOKENS=""
+CACHED_TOKENS=""
+REASONING_TOKENS=""
+COST_USD=""
 
 ALLOW_PATTERNS=()
 DENY_PATTERNS=()
@@ -139,16 +151,19 @@ while [[ $# -gt 0 ]]; do
     --cmd) VERIFY_CMDS+=("${2:?Missing command}"); shift 2 ;;
     --timeout) CMD_TIMEOUT_SEC="${2:?Missing seconds}"; shift 2 ;;
     --emit-review-bundle) BUNDLE_OUT="${2:?Missing bundle path}"; shift 2 ;;
+    --full-diff-out) FULL_DIFF_OUT="${2:?Missing full-diff path}"; shift 2 ;;
     --fail-log) FAIL_LOG_OUT="${2:?Missing fail-log path}"; shift 2 ;;
     --bundle-on-risk-only) BUNDLE_ON_RISK_ONLY=1; shift ;;
     --max-bundle-bytes) MAX_BUNDLE_BYTES="${2:?Missing byte cap}"; shift 2 ;;
     --risk-loc) RISK_LOC_THRESHOLD="${2:?Missing LoC threshold}"; shift 2 ;;
     --risk-files) RISK_FILES_THRESHOLD="${2:?Missing file count}"; shift 2 ;;
+    --review-mode) REVIEW_MODE="${2:?Missing review-mode}"; shift 2 ;;
     --state-dir) STATE_DIR="${2:?Missing state-dir}"; shift 2 ;;
     --model) MODEL_ID="${2:?Missing model}"; shift 2 ;;
     --channel) CHANNEL_ID="${2:?Missing channel}"; shift 2 ;;
     --effort) EFFORT_TIER="${2:?Missing effort}"; shift 2 ;;
     --domain) DOMAIN_TAG="${2:?Missing domain}"; shift 2 ;;
+    --role) ROLE_SLOT="${2:?Missing role}"; shift 2 ;;
     --task-id) TASK_ID="${2:?Missing task-id}"; shift 2 ;;
     --root-task-id) ROOT_TASK_ID="${2:?Missing root-task-id}"; shift 2 ;;
     --attempt) ATTEMPT_NUM="${2:?Missing attempt}"; shift 2 ;;
@@ -156,10 +171,19 @@ while [[ $# -gt 0 ]]; do
     --turns) TURNS_COUNT="${2:?Missing turns}"; shift 2 ;;
     --ctx-k) CTX_EST_K="${2:?Missing ctx-k}"; shift 2 ;;
     --http-429) HTTP_429_COUNT="${2:?Missing http-429}"; shift 2 ;;
+    --warm-rounds) WARM_ROUNDS="${2:?Missing warm-rounds}"; shift 2 ;;
+    --brief-bytes) BRIEF_BYTES="${2:?Missing brief-bytes}"; shift 2 ;;
+    --verify-missing) VERIFY_MISSING="true"; shift ;;
+    --input-tokens) INPUT_TOKENS="${2:?Missing input-tokens}"; shift 2 ;;
+    --output-tokens) OUTPUT_TOKENS="${2:?Missing output-tokens}"; shift 2 ;;
+    --cached-tokens) CACHED_TOKENS="${2:?Missing cached-tokens}"; shift 2 ;;
+    --reasoning-tokens) REASONING_TOKENS="${2:?Missing reasoning-tokens}"; shift 2 ;;
+    --cost-usd) COST_USD="${2:?Missing cost-usd}"; shift 2 ;;
     --ledger) LEDGER_PATH="${2:?Missing ledger path}"; CUSTOM_LEDGER_SET=1; shift 2 ;;
     --no-ledger) NO_LEDGER=1; shift ;;
     --no-daily-pulse) NO_DAILY_PULSE=1; shift ;;
     --force-daily-pulse) FORCE_DAILY_PULSE=1; shift ;;
+    --no-custom-gate) NO_CUSTOM_GATE=1; shift ;;
     --pulse-interval-hours) PULSE_INTERVAL_HOURS="${2:?Missing hours}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: Unknown argument: $1" >&2; usage >&2; exit 1 ;;
@@ -170,12 +194,27 @@ if [[ "$CUSTOM_LEDGER_SET" -eq 0 ]]; then
   LEDGER_PATH="${T3_DISPATCH_LEDGER:-$STATE_DIR/telemetry/outcomes.jsonl}"
 fi
 
-for num_val in "$MAX_BUNDLE_BYTES" "$CMD_TIMEOUT_SEC" "$RISK_LOC_THRESHOLD" "$RISK_FILES_THRESHOLD" "$TURNS_COUNT" "$CTX_EST_K" "$HTTP_429_COUNT" "$PULSE_INTERVAL_HOURS" "$ATTEMPT_NUM" "$WORKER_ELAPSED_S"; do
+for num_val in "$MAX_BUNDLE_BYTES" "$CMD_TIMEOUT_SEC" "$RISK_LOC_THRESHOLD" "$RISK_FILES_THRESHOLD" "$TURNS_COUNT" "$CTX_EST_K" "$HTTP_429_COUNT" "$PULSE_INTERVAL_HOURS" "$ATTEMPT_NUM" "$WORKER_ELAPSED_S" "$WARM_ROUNDS" "$BRIEF_BYTES"; do
   if ! [[ "$num_val" =~ ^[0-9]+$ ]]; then
     echo "ERROR: Numeric option expected non-negative integer, got '$num_val'" >&2
     exit 1
   fi
 done
+
+for opt_int in "$INPUT_TOKENS" "$OUTPUT_TOKENS" "$CACHED_TOKENS" "$REASONING_TOKENS"; do
+  if [[ -n "$opt_int" ]] && ! [[ "$opt_int" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: Optional token metric expected non-negative integer, got '$opt_int'" >&2
+    exit 1
+  fi
+done
+if [[ -n "$COST_USD" ]] && ! [[ "$COST_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  echo "ERROR: --cost-usd expected non-negative number, got '$COST_USD'" >&2
+  exit 1
+fi
+case "$REVIEW_MODE" in
+  risk_gated|sampled|on_demand) ;;
+  *) echo "ERROR: --review-mode must be risk_gated, sampled, or on_demand (got '$REVIEW_MODE')" >&2; exit 1 ;;
+esac
 
 if [[ -n "$TARGET_REPO" ]]; then
   if [[ ! -d "$TARGET_REPO" ]]; then
@@ -229,7 +268,9 @@ FILES_CHANGED=0
 LINES_ADDED=0
 LINES_DELETED=0
 NEEDS_ALT_REVIEW="false"
+HIGH_RISK="false"
 RISK_REASONS="none"
+REVIEW_SUPPRESSED_REASON=""
 CMD_EXEC_COUNT=0
 
 json_escape() {
@@ -306,8 +347,13 @@ write_ledger_and_exit() {
     ledger_dir="$(dirname "$LEDGER_PATH")"
     mkdir -p "$ledger_dir"
     local eff_root_id="${ROOT_TASK_ID:-$TASK_ID}"
+    local in_tok_json="${INPUT_TOKENS:-null}"
+    local out_tok_json="${OUTPUT_TOKENS:-null}"
+    local cache_tok_json="${CACHED_TOKENS:-null}"
+    local reas_tok_json="${REASONING_TOKENS:-null}"
+    local cost_json="${COST_USD:-null}"
     local json_line
-    json_line="$(printf '{"ts":"%s","task_id":"%s","root_task_id":"%s","attempt":%d,"repo":"%s","base_ref":"%s","base_sha":"%s","model":"%s","channel":"%s","effort":"%s","domain":"%s","mode":"%s","files_changed":%d,"lines_added":%d,"lines_deleted":%d,"turns":%d,"ctx_k":%d,"http_429":%d,"cmd_count":%d,"duration_s":%d,"worker_elapsed_s":%d,"stage1":"%s","exit_code":%d,"detail":"%s","needs_alt_review":%s,"risk_reasons":"%s"}' \
+    json_line="$(printf '{"ts":"%s","task_id":"%s","root_task_id":"%s","attempt":%d,"repo":"%s","base_ref":"%s","base_sha":"%s","model":"%s","channel":"%s","effort":"%s","domain":"%s","role":"%s","mode":"%s","files_changed":%d,"lines_added":%d,"lines_deleted":%d,"turns":%d,"ctx_k":%d,"http_429":%d,"cmd_count":%d,"duration_s":%d,"worker_elapsed_s":%d,"warm_rounds":%d,"brief_bytes":%d,"verify_missing":%s,"input_tokens":%s,"output_tokens":%s,"cached_tokens":%s,"reasoning_tokens":%s,"cost_usd_est":%s,"stage1":"%s","exit_code":%d,"detail":"%s","needs_alt_review":%s,"high_risk":%s,"review_mode":"%s","risk_reasons":"%s"}' \
       "$(json_escape "$TS_UTC")" \
       "$(json_escape "$TASK_ID")" \
       "$(json_escape "$eff_root_id")" \
@@ -319,6 +365,7 @@ write_ledger_and_exit() {
       "$(json_escape "$CHANNEL_ID")" \
       "$(json_escape "$EFFORT_TIER")" \
       "$(json_escape "$DOMAIN_TAG")" \
+      "$(json_escape "$ROLE_SLOT")" \
       "$mode_str" \
       "$FILES_CHANGED" \
       "$LINES_ADDED" \
@@ -329,16 +376,30 @@ write_ledger_and_exit() {
       "$CMD_EXEC_COUNT" \
       "$elapsed_s" \
       "$WORKER_ELAPSED_S" \
+      "$WARM_ROUNDS" \
+      "$BRIEF_BYTES" \
+      "$VERIFY_MISSING" \
+      "$in_tok_json" \
+      "$out_tok_json" \
+      "$cache_tok_json" \
+      "$reas_tok_json" \
+      "$cost_json" \
       "$(json_escape "$status")" \
       "$code" \
       "$(json_escape "$detail")" \
       "$NEEDS_ALT_REVIEW" \
+      "$HIGH_RISK" \
+      "$(json_escape "$REVIEW_MODE")" \
       "$(json_escape "$RISK_REASONS")")"
     printf '%s\n' "$json_line" >> "$LEDGER_PATH"
   fi
 
   if [[ "$code" -eq 0 ]]; then
-    echo "[VERIFY-DIFF: PASS] files=$FILES_CHANGED +$LINES_ADDED/-$LINES_DELETED cmds=$CMD_EXEC_COUNT NEEDS_ALT_REVIEW=$NEEDS_ALT_REVIEW risk=$RISK_REASONS"
+    local sup_part=""
+    if [[ -n "$REVIEW_SUPPRESSED_REASON" ]]; then
+      sup_part=" review_suppressed=$REVIEW_SUPPRESSED_REASON"
+    fi
+    echo "[VERIFY-DIFF: PASS] files=$FILES_CHANGED +$LINES_ADDED/-$LINES_DELETED cmds=$CMD_EXEC_COUNT NEEDS_ALT_REVIEW=$NEEDS_ALT_REVIEW high_risk=$HIGH_RISK risk=$RISK_REASONS${sup_part}"
   else
     echo "[VERIFY-DIFF: $status] (exit=$code) $detail" >&2
   fi
@@ -652,7 +713,7 @@ if [[ "${#VERIFY_CMDS[@]}" -gt 0 ]]; then
         } > "$FAIL_LOG_OUT"
       fi
       echo "=== FAILED COMMAND [$idx] (exit=$rc, ${c_dur}s): $vcmd ===" >&2
-      tail -n 35 "$cmd_log" >&2 || true
+      tail -n 12 "$cmd_log" >&2 || true
       if [[ "$rc" -eq 124 ]]; then
         write_ledger_and_exit 4 "FAIL_CMD" "cmd_${idx}_timeout_${CMD_TIMEOUT_SEC}s: $vcmd"
       else
@@ -660,24 +721,62 @@ if [[ "${#VERIFY_CMDS[@]}" -gt 0 ]]; then
       fi
     fi
 
-    {
-      printf -- '- `[PASS exit=0 %ds]` `%s`\n' "$c_dur" "$vcmd"
-      tail_snip="$(tail -n 6 "$cmd_log" | sed '/^[[:space:]]*$/d' | sed 's/^/    /')"
-      if [[ -n "$tail_snip" ]]; then
-        printf '%s\n' "$tail_snip"
-      fi
-    } >> "$CMD_SUMMARY_LOG"
+    printf -- '- `[PASS exit=0 %ds]` `%s`\n' "$c_dur" "$vcmd" >> "$CMD_SUMMARY_LOG"
   done
+fi
+
+# Optional zero-tax repo-local deterministic gate hook: runs ONLY when executable .t3-dispatch/custom-gate.sh exists.
+CUSTOM_GATE_HOOK="$REPO_ROOT/.t3-dispatch/custom-gate.sh"
+if [[ "$NO_CUSTOM_GATE" -eq 0 && -x "$CUSTOM_GATE_HOOK" ]]; then
+  cg_log="$TMP_WORK/custom_gate.log"
+  cg_start="$(date +%s)"
+  set +e
+  cg_touched_csv="$(tr '\n' ',' < "$ALL_TOUCHED" 2>/dev/null | sed 's/,$//' | head -c 8192 || true)"
+  T3_DISPATCH_BASE_REF="$BASE_REF" \
+  T3_DISPATCH_REPO_ROOT="$REPO_ROOT" \
+  T3_DISPATCH_TASK_ID="$TASK_ID" \
+  T3_DISPATCH_MODE="edit" \
+  T3_DISPATCH_TOUCHED_FILES="$cg_touched_csv" \
+  T3_DISPATCH_TOUCHED_FILES_FILE="$ALL_TOUCHED" \
+  run_with_timeout "$CMD_TIMEOUT_SEC" "$CUSTOM_GATE_HOOK" "$cg_log"
+  cg_rc=$?
+  set -e
+  cg_end="$(date +%s)"
+  cg_dur=$(( cg_end - cg_start ))
+  CMD_EXEC_COUNT=$(( CMD_EXEC_COUNT + 1 ))
+  if [[ "$cg_rc" -ne 0 ]]; then
+    if [[ -n "$FAIL_LOG_OUT" ]]; then
+      mkdir -p "$(dirname "$FAIL_LOG_OUT")"
+      {
+        echo "=== FAILED COMMAND [custom-gate] (exit=$cg_rc, ${cg_dur}s): .t3-dispatch/custom-gate.sh ==="
+        tail -n 200 "$cg_log" 2>/dev/null | head -c 32768 || true
+      } > "$FAIL_LOG_OUT"
+    fi
+    echo "=== FAILED COMMAND [custom-gate] (exit=$cg_rc, ${cg_dur}s): .t3-dispatch/custom-gate.sh ===" >&2
+    tail -n 12 "$cg_log" >&2 || true
+    if [[ "$cg_rc" -eq 124 ]]; then
+      write_ledger_and_exit 4 "FAIL_CMD" "custom_gate_timeout_${CMD_TIMEOUT_SEC}s: .t3-dispatch/custom-gate.sh"
+    else
+      write_ledger_and_exit 4 "FAIL_CMD" "custom_gate_exit_${cg_rc}: .t3-dispatch/custom-gate.sh"
+    fi
+  fi
+  printf -- '- `[PASS exit=0 %ds]` `.t3-dispatch/custom-gate.sh`\n' "$cg_dur" >> "$CMD_SUMMARY_LOG"
 fi
 
 RISK_LIST=()
 TOTAL_CHURN=$(( LINES_ADDED + LINES_DELETED ))
+VOLUME_ONLY_COUNT=0
+NON_VOLUME_COUNT=0
+SEMANTIC_HIGH_RISK=0
+UNVERIFIED_CODE=0
 
 if [[ "$TOTAL_CHURN" -ge "$RISK_LOC_THRESHOLD" ]]; then
   RISK_LIST+=("high_churn_${TOTAL_CHURN}_loc")
+  VOLUME_ONLY_COUNT=$(( VOLUME_ONLY_COUNT + 1 ))
 fi
 if [[ "$FILES_CHANGED" -ge "$RISK_FILES_THRESHOLD" ]]; then
   RISK_LIST+=("multi_file_${FILES_CHANGED}")
+  VOLUME_ONLY_COUNT=$(( VOLUME_ONLY_COUNT + 1 ))
 fi
 
 SENSITIVE_TOUCHED=0
@@ -700,18 +799,51 @@ done < "$ALL_TOUCHED"
 
 if [[ "$SENSITIVE_TOUCHED" -eq 1 ]]; then
   RISK_LIST+=("sensitive_domain_path")
+  SEMANTIC_HIGH_RISK=1
+  NON_VOLUME_COUNT=$(( NON_VOLUME_COUNT + 1 ))
 fi
 if [[ "$CODE_FILE_TOUCHED" -eq 1 && "$TEST_FILE_TOUCHED" -eq 0 && "$TOTAL_CHURN" -ge 25 ]]; then
   RISK_LIST+=("untested_code_churn")
+  NON_VOLUME_COUNT=$(( NON_VOLUME_COUNT + 1 ))
+fi
+if [[ "$CODE_FILE_TOUCHED" -eq 1 && "$CMD_EXEC_COUNT" -eq 0 ]]; then
+  RISK_LIST+=("unverified_code_edit")
+  UNVERIFIED_CODE=1
+  NON_VOLUME_COUNT=$(( NON_VOLUME_COUNT + 1 ))
 fi
 
 if grep -Eiq '^\+.*(\bunsafe\b|std::sync|tokio::spawn|pthread_|SELECT .* FOR UPDATE|ALTER TABLE|DROP COLUMN|jwt|bcrypt|argon2|eval\(|exec\()' "$SCAN_DIFF"; then
   RISK_LIST+=("high_risk_primitive_in_diff")
+  SEMANTIC_HIGH_RISK=1
+  NON_VOLUME_COUNT=$(( NON_VOLUME_COUNT + 1 ))
+fi
+
+if [[ "$SEMANTIC_HIGH_RISK" -eq 1 ]]; then
+  HIGH_RISK="true"
 fi
 
 if [[ "${#RISK_LIST[@]}" -gt 0 ]]; then
-  NEEDS_ALT_REVIEW="true"
   RISK_REASONS="$(IFS=,; echo "${RISK_LIST[*]}")"
+  if [[ "$HIGH_RISK" == "true" ]]; then
+    NEEDS_ALT_REVIEW="true"
+  elif [[ "$REVIEW_MODE" == "on_demand" ]]; then
+    NEEDS_ALT_REVIEW="false"
+    REVIEW_SUPPRESSED_REASON="on_demand_skip"
+  elif [[ "$NON_VOLUME_COUNT" -eq 0 && "$VOLUME_ONLY_COUNT" -gt 0 && "$CMD_EXEC_COUNT" -gt 0 ]]; then
+    # Recalibrated gate: verified non-sensitive volume-only edits do not pay routine alt-review tax.
+    NEEDS_ALT_REVIEW="false"
+    REVIEW_SUPPRESSED_REASON="verified_non_sensitive_volume_only"
+  elif [[ "$REVIEW_MODE" == "sampled" && "$UNVERIFIED_CODE" -eq 0 ]]; then
+    sample_hash="$(printf '%s' "$TASK_ID" | cksum | awk '{print $1}')"
+    if [[ $(( sample_hash % 4 )) -eq 0 ]]; then
+      NEEDS_ALT_REVIEW="true"
+    else
+      NEEDS_ALT_REVIEW="false"
+      REVIEW_SUPPRESSED_REASON="sampled_skip"
+    fi
+  else
+    NEEDS_ALT_REVIEW="true"
+  fi
 fi
 
 SHOULD_EMIT_BUNDLE=0
@@ -739,11 +871,17 @@ if [[ "$SHOULD_EMIT_BUNDLE" -eq 1 ]]; then
   DIFF_BYTES="$(wc -c < "$FULL_DIFF_TMP" | tr -d ' ')"
   TRUNCATED_NOTE=""
   if [[ "$DIFF_BYTES" -gt "$MAX_BUNDLE_BYTES" ]]; then
-    TRUNCATED_NOTE="> NOTE: Unified diff truncated at ${MAX_BUNDLE_BYTES} bytes (original ${DIFF_BYTES} bytes). Inspect remaining hunks selectively via path:line if needed."
+    if [[ -n "$FULL_DIFF_OUT" ]]; then
+      mkdir -p "$(dirname "$FULL_DIFF_OUT")"
+      cp "$FULL_DIFF_TMP" "$FULL_DIFF_OUT"
+      TRUNCATED_NOTE="> NOTE: Unified diff truncated at ${MAX_BUNDLE_BYTES} bytes (original ${DIFF_BYTES} bytes). Full untruncated diff saved at \`${FULL_DIFF_OUT}\`; inspect selectively via path:line if needed."
+    else
+      TRUNCATED_NOTE="> NOTE: Unified diff truncated at ${MAX_BUNDLE_BYTES} bytes (original ${DIFF_BYTES} bytes). Inspect remaining hunks selectively via path:line if needed."
+    fi
   fi
 
   {
-    printf '[Role: T3 Delegated Subagent — Cross-Family Read-Only Semantic Reviewer | Complete in ONE turn. Do NOT load t3-dispatch. Do NOT modify files or call delegate_task.]\n\n'
+    printf '[Role: T3 Delegated Subagent — Cross-Family Read-Only Semantic Reviewer | Aim for 1 turn; open cited repo files or the full diff path only when truncated or confirming a suspected defect. Do NOT load t3-dispatch. Do NOT modify files or call delegate_task.]\n\n'
     printf '## 1. Stage-1 Deterministic Gate Certificate (Already Verified — Do NOT Re-Check)\n'
     printf -- '- **Task / Base**: `%s` against `%s` (`%s`)\n' "$TASK_ID" "$BASE_REF" "$HEAD_SHA"
     printf -- '- **Author Metadata**: model=`%s` channel=`%s` effort=`%s` domain=`%s`\n' "$MODEL_ID" "$CHANNEL_ID" "$EFFORT_TIER" "$DOMAIN_TAG"
