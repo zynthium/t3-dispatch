@@ -7372,10 +7372,11 @@ def stage_proposal(topic="routing", reuse=False, with_json=False, state_dir=None
 
 
 def _run_compile(rdir, sdir, check_only, allow_same_family=False):
+    # Config updates only validate state invariants; SKILL.md is a static thin trigger
+    # rendered at install/upgrade time, so apply-proposal never rewrites runtime SKILL.md.
+    _ = check_only  # retained for staged vs. post-write call-site distinction
     script = os.path.join(rdir, "scripts", "compile.sh")
-    cmd = ["bash", script, "--state-dir", sdir]
-    if check_only:
-        cmd.append("--check")
+    cmd = ["bash", script, "--state-dir", sdir, "--check"]
     if allow_same_family:
         cmd.append("--allow-same-family")
     env = dict(os.environ)

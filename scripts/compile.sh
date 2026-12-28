@@ -207,7 +207,8 @@ if errors:
 with open(tmpl_path, "r", encoding="utf-8") as f:
     rendered = f.read()
 
-rendered = rendered.replace("{{COMPILED_AT}}", NOW.strftime("%Y-%m-%d %H:%MZ"))
+# Keep SKILL.md byte-stable across config edits/audits to preserve Prompt Cache prefixes;
+# volatile fields (like timestamps) are intentionally NOT substituted.
 rendered = rendered.replace("{{VERIFY_SCRIPT_PATH}}", f"{RUNTIME_SKILL_DIR}/scripts/verify-diff.sh")
 
 leftover = re.findall(r"\{\{[A-Z0-9_]+\}\}", rendered)
@@ -221,6 +222,15 @@ est_tokens = byte_len // 4
 if CHECK_ONLY:
     print(f"[COMPILE-CHECK: PASS] models={len(models_by_id)} prompts={len(prompts_list)} thin_skill={byte_len}B (~{est_tokens} tokens)")
     sys.exit(0)
+
+if os.path.isfile(OUT_PATH):
+    try:
+        with open(OUT_PATH, "r", encoding="utf-8") as f:
+            if f.read() == rendered:
+                print(f"[COMPILE: OK] Thin trigger unchanged {OUT_PATH} ({byte_len} bytes, ~{est_tokens} tokens)")
+                sys.exit(0)
+    except OSError:
+        pass
 
 core.atomic_write_text(OUT_PATH, rendered)
 print(f"[COMPILE: OK] Wrote thin trigger {OUT_PATH} ({byte_len} bytes, ~{est_tokens} tokens)")

@@ -1426,6 +1426,10 @@ assert os.path.isdir(staged), "staged dir must survive a rollback"
 core._run_compile = real_compile
 
 # 5. Approved apply with explicit lift -> APPLIED, backup written, proposal summary appended, staging cleaned.
+# Also verify apply-proposal never rewrites runtime SKILL.md (preserves inode/mtime for Prompt Cache stability),
+# and direct compile.sh skips rewriting when SKILL.md bytes are unchanged.
+skill_path = os.path.join(h1, ".local/share/t3-dispatch/SKILL.md")
+skill_stat_before = os.stat(skill_path)
 prop = os.path.join(s8, "proposals", "2026-12-20-weekly-proposal.md")
 open(prop, "w").write("# weekly proposal\n")
 rc, out = run("apply-proposal", staged, "--lift-override", "BUILDER", "--proposal", prop)
@@ -1434,6 +1438,18 @@ assert 'fallback = "claude-sonnet-4-5"' in read("routing.toml")
 assert any(n.startswith("routing.toml.bak.") for n in os.listdir(os.path.join(s8, "backups")))
 assert "## Applied" in open(prop).read() and "lifted: roles:BUILDER" in open(prop).read()
 assert not os.path.exists(staged)
+skill_stat_after = os.stat(skill_path)
+assert (skill_stat_after.st_ino, skill_stat_after.st_mtime_ns) == (
+    skill_stat_before.st_ino,
+    skill_stat_before.st_mtime_ns,
+), "apply-proposal must not rewrite unchanged runtime SKILL.md"
+rc_cmp, out_cmp = run("compile", "--state-dir", s8)
+assert rc_cmp == 0 and "Thin trigger unchanged" in out_cmp, out_cmp
+skill_stat_after_cmp = os.stat(skill_path)
+assert (skill_stat_after_cmp.st_ino, skill_stat_after_cmp.st_mtime_ns) == (
+    skill_stat_before.st_ino,
+    skill_stat_before.st_mtime_ns,
+), "compile.sh must skip rewriting SKILL.md when rendered content is unchanged"
 PYEOF
 pass "audit-snapshot (compact, override-aware), stage, USER-OVERRIDE guard, compile gate & auto-rollback verified"
 PASS_SUITES=$((PASS_SUITES + 1))
