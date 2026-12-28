@@ -36,3 +36,4 @@ t3_capabilities.json
 
 # Local-only private notes & audit reports
 docs/local/
+.serena/

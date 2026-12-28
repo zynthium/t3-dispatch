@@ -70,6 +70,8 @@ TOOLS_MANIFEST = [
                 "tasks": {"type": "array", "description": "Batch fan-out (max 20).", "items": {"type": "object"}},
                 "shared_decisions": {"type": "array", "items": {"type": "string"}},
                 "est_ctx_k": {"type": "integer"},
+                "complexity": {"type": "string", "enum": ["auto", "trivial", "standard", "hard"]},
+                "profile": {"type": "string", "enum": ["critical", "balanced", "economy"]},
                 "cross_family": {"type": "boolean"},
                 "supersedes": {"type": "string"},
                 "repo_path": {"type": "string"},
@@ -445,6 +447,8 @@ def _plan_kwargs(args):
         parent_thread_id=str(args.get("parent_thread_id") or ""),
         shared_decisions=args.get("shared_decisions") or [],
         est_ctx_k=int(args.get("est_ctx_k") or 0),
+        complexity=str(args.get("complexity") or "auto"),
+        profile=str(args.get("profile") or ""),
         cross_family=bool(args.get("cross_family", False)),
         user_directive=args.get("user_directive") or None,
     )

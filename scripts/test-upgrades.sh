@@ -1181,3 +1181,201 @@ finally:
 PYEOF
 
 echo "  [PASS] Suite 13: All P0 + P1 + P2 upgrades verified!"
+
+# --- Suite 14: Scout explosion guard, light-task routing (complexity) & repo profiles ---
+echo "[Suite 14] Verifying scout explosion guard, complexity routing, and .t3-dispatch/profile.toml..."
+S14_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/t3d-s14.XXXXXX")"
+python3 - "$REPO_ROOT/lib" "$S14_ROOT" "$REPO_ROOT" <<'PYEOF'
+import json, os, shutil, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import t3_dispatch_core as core
+
+s14_root, rdir = sys.argv[2], sys.argv[3]
+sdir = os.path.join(s14_root, "state")
+t3s = os.path.join(s14_root, "settings.json")
+repo = os.path.join(s14_root, "repo")
+os.makedirs(sdir, exist_ok=True)
+os.makedirs(repo, exist_ok=True)
+subprocess.run(["git", "init", "-q", repo], check=True)
+subprocess.run(["git", "-C", repo, "config", "user.email", "t@t"], check=True)
+subprocess.run(["git", "-C", repo, "config", "user.name", "t"], check=True)
+with open(os.path.join(repo, "app.py"), "w", encoding="utf-8") as f:
+    f.write("def hello():\n    return 1\n")
+subprocess.run(["git", "-C", repo, "add", "."], check=True)
+subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "init"], check=True)
+
+with open(t3s, "w", encoding="utf-8") as f:
+    json.dump({
+        "providers": {
+            "antigravity": {"driver": "antigravity", "enabled": True},
+            "codex": {"driver": "codex", "enabled": True},
+        }
+    }, f)
+core.save_capabilities_snapshot({"providers": [
+    {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+     "models": [
+         {"id": "gemini-helium", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high"]}]},
+         {"id": "gemini-4-neon", "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high"]}]},
+         {"id": "gemini-4-carbon", "options": [{"id": "reasoningEffort", "values": ["medium", "high"]}]},
+     ]},
+    {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+     "models": [
+         {"id": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "values": ["medium", "high"]}]},
+         {"id": "gpt-6.1-sol", "options": [{"id": "reasoningEffort", "values": ["medium", "high"]}]},
+     ]},
+]}, state_dir=sdir, t3_settings_path=t3s)
+
+core.set_global_role_policy({"allow_native_readonly_scouts": True, "review_mode": "risk_gated"}, state_dir=sdir, runtime_dir=rdir)
+core.set_role_priority("BUILDER", models=["gemini-4-neon", "gpt-6.1-sol"], state_dir=sdir, runtime_dir=rdir)
+core.set_role_priority("SCANNER", models=["gemini-helium"], state_dir=sdir, runtime_dir=rdir)
+
+# 1. OpenAI tiered pricing threshold recorded (272K)
+assert core.TIERED_PRICING_THRESHOLD_K.get("openai") == 272
+
+# 2. Nested scouts MUST be suppressed on batch fan-out, cross_family read_only, and diff/axis review goals
+batch_res = core.plan_batch([
+    {"caller_model": "codex:gpt-6.3-astra", "goal": "Spec axis. Read-only review git diff HEAD~1...HEAD", "mode": "read_only", "role": "DEEP_RCA", "cross_family": True, "repo_path": repo},
+    {"caller_model": "codex:gpt-6.3-astra", "goal": "Standards axis. Read-only review git diff HEAD~1...HEAD", "mode": "read_only", "role": "DEEP_RCA", "cross_family": True, "repo_path": repo},
+], state_dir=sdir, t3_settings_path=t3s)
+for p in batch_res["plans"]:
+    b = p["delegate_task_args"]["task"]
+    assert "do not spawn subagents" in b and "at most 3 native read-only" not in b, b
+
+single_rev = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Read-only review git diff HEAD~1...HEAD for bugs",
+    mode="read_only", role="DEEP_RCA", repo_path=repo, state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert "at most 3 native read-only" not in single_rev["delegate_task_args"]["task"]
+
+single_cf = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Investigate flaky deadlock",
+    mode="read_only", role="DEEP_RCA", cross_family=True, repo_path=repo, state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert "at most 3 native read-only" not in single_cf["delegate_task_args"]["task"]
+
+# Single non-cross-family DEEP_RCA race diagnosis still keeps scouts when enabled
+single_rca = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Diagnose race condition in scheduler",
+    mode="read_only", role="DEEP_RCA", repo_path=repo, state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert "at most 3 native read-only" in single_rca["delegate_task_args"]["task"]
+
+# 3. complexity="trivial" bypasses global BUILDER=neon lock -> SCANNER (gemini-helium), with review_hint, and escalates on retry
+triv = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Add a helper function returning doubled input",
+    mode="edit", role="AUTO", complexity="trivial",
+    anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+    state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert triv["role_slot"] == "SCANNER" and triv["selected"]["model"] == "gemini-helium", triv
+assert triv.get("review_hint"), triv
+triv_t = core.load_ticket(sdir, triv["task_id"])
+assert triv_t["auto_light_routed"] is True
+triv_t["outcome"] = "FAIL_CMD"
+core.save_ticket(sdir, triv_t)
+replan = core._replan_args(triv_t)
+assert "role" not in replan, replan
+retry_triv = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Add a helper function returning doubled input",
+    mode="edit", role="AUTO", complexity="trivial",
+    anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+    retry_of=triv["task_id"], state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert retry_triv["role_slot"] == "BUILDER", retry_triv
+
+# 4. Repo-level .t3-dispatch/profile.toml: economy / balanced / critical
+prof_dir = os.path.join(repo, ".t3-dispatch")
+os.makedirs(prof_dir, exist_ok=True)
+prof_file = os.path.join(prof_dir, "profile.toml")
+
+# economy
+with open(prof_file, "w", encoding="utf-8") as f:
+    f.write('profile = "economy"\n')
+econ = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Add simple CSV export helper",
+    mode="edit", role="AUTO",
+    anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+    state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert econ["project_profile"] == "economy" and econ["role_slot"] == "SCANNER" and econ["selected"]["model"] == "gemini-helium", econ
+assert core.load_ticket(sdir, econ["task_id"])["effective_review_mode"] == "on_demand"
+assert "at most 3 native read-only" not in econ["delegate_task_args"]["task"]
+
+econ_hard = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Fix rare bug in loop",
+    mode="edit", role="AUTO", complexity="hard",
+    anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+    state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert econ_hard["role_slot"] == "BUILDER" and econ_hard["selected"]["model"] == "gemini-4-neon", econ_hard
+
+# economy read_only review downgrades away from DEEP_RCA (avoids flagship Carbon)
+econ_rev = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Read-only review git diff HEAD~1...HEAD",
+    mode="read_only", role="AUTO", cross_family=True, repo_path=repo,
+    state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert econ_rev["role_slot"] in ("MAPPER", "SCANNER") and econ_rev["selected"]["model"] != "gemini-4-carbon", econ_rev
+
+# balanced: localized non-sensitive edit -> SCANNER, sensitive edit -> BUILDER
+with open(prof_file, "w", encoding="utf-8") as f:
+    f.write('profile = "balanced"\n')
+bal_light = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Add formatting helper",
+    mode="edit", role="AUTO",
+    anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+    state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert bal_light["role_slot"] == "SCANNER", bal_light
+bal_sens = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Update auth token validation",
+    mode="edit", role="AUTO",
+    anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+    state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert bal_sens["role_slot"] == "BUILDER" and bal_sens["selected"]["model"] == "gemini-4-neon", bal_sens
+
+# critical: stays on BUILDER, honors explicit max_critics override
+with open(prof_file, "w", encoding="utf-8") as f:
+    f.write('profile = "critical"\nmax_critics = 2\n')
+crit = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Add helper function",
+    mode="edit", role="AUTO",
+    anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+    state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert crit["role_slot"] == "BUILDER" and crit["selected"]["model"] == "gemini-4-neon", crit
+crit_t = core.load_ticket(sdir, crit["task_id"])
+assert crit_t["effective_review_mode"] == "risk_gated" and crit_t["effective_max_critics"] == 2, crit_t
+
+# 5. Quota reroute preserves profile and complexity
+os.remove(prof_file)
+q_plan = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Add small utility",
+    mode="edit", role="AUTO", complexity="trivial", profile="balanced",
+    anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+    state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+q_ver = core.verify_locked_task(
+    q_plan["task_id"], repo_path=repo, quota_exhausted=True, reset_in="1h",
+    state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert q_ver["quota_snoozed"] is True
+rr_t = core.load_ticket(sdir, q_ver["rerouted_plan"]["task_id"])
+assert rr_t["complexity"] == "trivial" and rr_t["profile"] == "balanced", rr_t
+
+shutil.rmtree(s14_root, ignore_errors=True)
+PYEOF
+echo "  [PASS] Suite 14: Scout guard, complexity routing, and repo profiles verified!"

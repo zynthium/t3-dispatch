@@ -5,11 +5,11 @@ description: Use in top-level T3 threads BEFORE multi-module/PDF mapping, >=3-fi
 
 # T3 Dispatch Thin Trigger
 
-Routing, gates, Quota Snooze & Stage-1 run in **`t3-dispatch-mcp`**. **Do NOT read `~/.config/t3-dispatch/*`.**
-**Precedence**: user ask > scope+verify > config > defaults. Explicit asks (model/effort/worktree/options) go in `user_directive`. Preserve `delegate_task_args` `target`/`isolation`/`task`; user native-subagent asks win.
+Routing, gates & snooze run in **`t3-dispatch-mcp`**. **Do NOT read `~/.config/t3-dispatch/*`.**
+**Precedence**: user ask > scope+verify > config > defaults. Explicit asks go in `user_directive`. Preserve `delegate_task_args` `target`/`isolation`/`task`; user native-subagent asks win.
 
 1. **Triage (Native First)**: keep Q&A, planning, 1–2 file edits (`<=3` rounds), and same-provider lookups/native fork subagents (`Agent`/`spawn_agent`/`invoke_subagent`) native. Use `t3-dispatch` for cross-provider/cross-family routing, worktrees, quota safety, or diff gates: `SCANNER` (cross-provider bulk), `MAPPER`, `BUILDER` (`>=3`-file/TDD/parallel `tasks`), `DEEP_RCA` (hard/flaky/race/perf/sec/pre-code audits or >3-round stall), `VISUAL_DATA`, cross-family reviews.
-2. **`dispatch_plan`** (`caller_model`, `goal`, `mode`, `role`, `domain`, `anchors`, `allow_globs`, `frozen_globs`, `acceptance_criteria`, `non_goals`, `verify_cmds`, `repo_path`, `cross_family?`, `parent_thread_id?`); batch `tasks:[…]`. Fix `scope_conflicts`/`worktree_warning` first.
+2. **`dispatch_plan`** (`caller_model`, `goal`, `mode`, `role`, `domain`, `anchors`, `allow_globs`, `frozen_globs`, `acceptance_criteria`, `non_goals`, `verify_cmds`, `repo_path`, `complexity?`, `profile?`, `cross_family?`, `parent_thread_id?`); batch `tasks:[…]`. Fix `scope_conflicts`/`worktree_warning` first.
    - `orchestrator_capabilities`: `<=1`/thread; never re-plan. Pass `sync_capabilities` only on `capabilities_stale` or rejected model (`supersedes`).
    - `delegation_blocked`: edit in-thread or suggest `recommended_orchestrators`. `direct_edit_recommended`/`native_fast_path_recommended`: stay native unless isolating noise/crossing families. No external CLIs.
 3. **Verify, review, escalate**:

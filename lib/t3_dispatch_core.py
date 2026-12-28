@@ -780,6 +780,8 @@ VALID_EFFORTS = ("low", "medium", "high", "xhigh")
 AUTO_EFFORTS = ("auto", "omit")
 VALID_ROLE_EFFORTS = VALID_EFFORTS + AUTO_EFFORTS
 VALID_REVIEW_MODES = ("risk_gated", "sampled", "on_demand")
+VALID_PROJECT_PROFILES = ("critical", "balanced", "economy")
+VALID_COMPLEXITIES = ("auto", "trivial", "standard", "hard")
 REVIEWER_META_KEYS = ("reviewer_effort", "reviewer_effort_standard", "reviewer_effort_high_risk", "allow_same_family")
 SEMANTIC_HIGH_RISK_TRIGGERS = ("sensitive_domain_path", "high_risk_primitive_in_diff")
 CORRECTNESS_FAILURE_CLASSES = ("FAIL_CMD", "REVIEW_REJECT")
@@ -3396,6 +3398,80 @@ def _evaluate_channels(channels_list, ch_telemetry, now_dt):
 # ---------------------------------------------------------------------------
 # 7. Dispatch Planner (Subscription-Aware + Snooze-Rerouting Ticket Locker)
 # ---------------------------------------------------------------------------
+_HARD_OR_SENSITIVE_TASK_RE = re.compile(
+    r"(?:^|[/_.\-\s])(auth|crypto|token|secret|perm|rbac|acl|migrat[a-z]*|schema|sql|lock|mutex|atomic|"
+    r"concurrent|concurrency|async|race|deadlock|state[_-]?machine|payment|billing|security|unsafe|"
+    r"architecture|refactor)(?:[0-9]*[/_.\-\s]|$)|"
+    r"(并发|竞态|死锁|迁移|架构|重构|风控|权限|安全|事务|加密|账务|支付)",
+    re.I,
+)
+_REVIEW_GOAL_RE = re.compile(
+    r"\b(?:spec|standards)\s+axis\b|\bgit\s+diff\b|\bpr\s+review\b|\bcode\s+review\b|审查|复核",
+    re.I,
+)
+
+
+def load_repo_profile(repo_path):
+    """Load optional zero-tax <repo>/.t3-dispatch/profile.toml without spawning git."""
+    start = os.path.abspath(str(repo_path or "."))
+    if os.path.isfile(start):
+        start = os.path.dirname(start)
+    cur = start
+    profile_path = ""
+    for _ in range(12):
+        cand = os.path.join(cur, ".t3-dispatch", "profile.toml")
+        if os.path.isfile(cand):
+            profile_path = cand
+            break
+        if os.path.exists(os.path.join(cur, ".git")):
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    if not profile_path:
+        return {}
+    try:
+        raw = load_toml_file(profile_path)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out = {"_path": profile_path}
+    prof = str(raw.get("profile") or "").strip().lower()
+    if prof in VALID_PROJECT_PROFILES:
+        out["profile"] = prof
+    rm = str(raw.get("review_mode") or "").strip().lower()
+    if rm in VALID_REVIEW_MODES:
+        out["review_mode"] = rm
+    mc = raw.get("max_critics")
+    if isinstance(mc, int) and not isinstance(mc, bool) and 1 <= mc <= 3:
+        out["max_critics"] = mc
+    sc = raw.get("allow_native_readonly_scouts")
+    if isinstance(sc, bool):
+        out["allow_native_readonly_scouts"] = sc
+    return out
+
+
+def is_trivial_edit_task(goal, domain="", anchors=None, allow_globs=None, frozen_globs=None, parallel=False):
+    """Return True when a non-parallel edit is localized and free of sensitive/hard risk signals."""
+    if parallel or (frozen_globs or []):
+        return False
+    txt = f"{goal} {domain}"
+    if _HARD_OR_SENSITIVE_TASK_RE.search(txt):
+        return False
+    for p in list(anchors or []) + list(allow_globs or []):
+        if _HARD_OR_SENSITIVE_TASK_RE.search(str(p)):
+            return False
+    non_frozen_anchors = [str(a).strip() for a in (anchors or []) if str(a).strip()]
+    allows = [str(g).strip() for g in (allow_globs or []) if str(g).strip()]
+    if len(non_frozen_anchors) > 2:
+        return False
+    if allows and (len(allows) > 2 or any("**" in g for g in allows)):
+        return False
+    return bool(non_frozen_anchors or allows)
+
+
 def infer_role_slot(goal, mode="edit", domain="", anchors=None):
     txt = f"{goal} {domain}".lower()
     is_visual_cu = (
@@ -3464,12 +3540,12 @@ DEFAULT_WARM_CACHE_TTL_S = 300
 WARM_CTX_HARD_CAP_K = 120
 WARM_CTX_WINDOW_RATIO = 0.5
 MAX_WARM_ROUNDS = 2
-TIERED_PRICING_THRESHOLD_K = {"anthropic": 200, "google": 200}
+TIERED_PRICING_THRESHOLD_K = {"anthropic": 200, "google": 200, "openai": 272}
 MAX_ATTEMPT_HISTORY = 8
 REPLAN_KEYS = (
     "goal", "caller_model", "mode", "domain", "anchors", "allow_globs", "deny_globs",
     "frozen_globs", "acceptance_criteria", "non_goals", "verify_cmds", "parallel", "user_directive",
-    "parent_thread_id", "cross_family", "est_ctx_k", "shared_decisions",
+    "parent_thread_id", "cross_family", "est_ctx_k", "shared_decisions", "complexity", "profile",
 )
 EDIT_TURN_BUDGET_BY_ROLE = {"SCANNER": 8, "BUILDER": 20, "VISUAL_DATA": 15, "MAPPER": 12, "DEEP_RCA": 12}
 
@@ -3793,7 +3869,8 @@ def _replan_args(ticket, **overrides):
         args["goal"] = base_goal
     if ticket.get("gate_exemptions"):
         args["gate_exemptions"] = ticket["gate_exemptions"]
-    args["role"] = ticket.get("role")
+    if not ticket.get("auto_light_routed"):
+        args["role"] = ticket.get("role")
     if ticket.get("repo_root"):
         args["repo_path"] = ticket["repo_root"]
     args["retry_of"] = ticket["task_id"]
@@ -4551,6 +4628,8 @@ def _plan_and_lock_task_impl(
     shared_decisions=None,
     est_ctx_k=0,
     cross_family=False,
+    complexity="auto",
+    profile="",
     batch_id="",
     batch_index=0,
     state_dir=None,
@@ -4576,7 +4655,56 @@ def _plan_and_lock_task_impl(
     )
     pol_global = reg.get("role_policy_global") or DEFAULT_ROLE_POLICY_GLOBAL
 
-    slot = infer_role_slot(goal, mode=mode, domain=domain, anchors=anchors) if (not role or role == "AUTO") else role.upper()
+    repo_profile_cfg = load_repo_profile((baseline or {}).get("repo_root") or repo_path or ".")
+    raw_profile = str(profile or "").strip().lower()
+    if raw_profile and raw_profile not in VALID_PROJECT_PROFILES:
+        raise ValueError(f"Invalid profile '{profile}'. Valid: {', '.join(VALID_PROJECT_PROFILES)}")
+    eff_profile = raw_profile or str(repo_profile_cfg.get("profile") or "")
+    eff_complexity = str(complexity or "auto").strip().lower() or "auto"
+    if eff_complexity not in VALID_COMPLEXITIES:
+        raise ValueError(f"Invalid complexity '{complexity}'. Valid: {', '.join(VALID_COMPLEXITIES)}")
+
+    role_explicit = bool(role and str(role).upper() != "AUTO")
+    slot = infer_role_slot(goal, mode=mode, domain=domain, anchors=anchors) if not role_explicit else role.upper()
+    auto_light_routed = False
+    has_hard_signal = bool(
+        _HARD_OR_SENSITIVE_TASK_RE.search(f"{goal} {domain}")
+        or any(_HARD_OR_SENSITIVE_TASK_RE.search(str(p)) for p in list(anchors or []) + list(allow_globs or []))
+    )
+    if not role_explicit and mode == "edit" and chain["attempt"] == 1:
+        if eff_complexity == "trivial":
+            slot = "SCANNER"
+            auto_light_routed = True
+        elif eff_complexity == "hard":
+            slot = "BUILDER"
+        elif eff_complexity == "auto":
+            if eff_profile == "economy" and not has_hard_signal:
+                slot = "SCANNER"
+                auto_light_routed = True
+            elif eff_profile == "balanced" and is_trivial_edit_task(
+                goal, domain=domain, anchors=anchors, allow_globs=allow_globs,
+                frozen_globs=frozen_globs, parallel=parallel,
+            ):
+                slot = "SCANNER"
+                auto_light_routed = True
+    elif not role_explicit and mode == "read_only" and eff_profile == "economy" and slot == "DEEP_RCA" and not has_hard_signal:
+        slot = "MAPPER" if _REVIEW_GOAL_RE.search(goal) else "SCANNER"
+
+    # Effective review policy & scout allowance layered: profile.toml > profile preset > global policy.
+    eff_review_mode = str(
+        repo_profile_cfg.get("review_mode")
+        or ("on_demand" if eff_profile == "economy" else ("risk_gated" if eff_profile == "critical" else ""))
+    ).strip().lower()
+    if eff_review_mode and eff_review_mode not in VALID_REVIEW_MODES:
+        eff_review_mode = "risk_gated"
+    eff_max_critics = repo_profile_cfg.get("max_critics")
+    if "allow_native_readonly_scouts" in repo_profile_cfg:
+        allow_scouts_cfg = bool(repo_profile_cfg["allow_native_readonly_scouts"])
+    elif eff_profile == "economy":
+        allow_scouts_cfg = False
+    else:
+        allow_scouts_cfg = bool(pol_global.get("allow_native_readonly_scouts", True))
+
     role_cfg = next((r for r in reg["roles"] if str(r.get("slot", "")).upper() == slot), None)
     if role_cfg is None and reg["roles"]:
         role_cfg = reg["roles"][0]
@@ -4828,6 +4956,13 @@ def _plan_and_lock_task_impl(
                 sc -= float(ch["cost_multiplier"]) * 12.0
             if m.get("subscription_tier") == "metered" and slot in ("SCANNER", "MAPPER", "BUILDER"):
                 sc -= 8.0
+            if eff_profile == "economy" and mode == "edit" and chain["attempt"] == 1 and eff_complexity != "hard":
+                # Economy profile favors low-cost T1/T2 workers over flagship T3 on first-attempt edits.
+                tier_i = int(m.get("capability_tier") or 2)
+                if tier_i >= 3:
+                    sc -= 25.0
+                elif tier_i == 1 and not has_hard_signal:
+                    sc += 12.0
 
             t7 = m["telemetry_7d"]
             if t7["runs"] >= 1:
@@ -4882,15 +5017,17 @@ def _plan_and_lock_task_impl(
                 return False
 
         def _layer1_instance_key(m):
+            econ_relaxed = (eff_profile == "economy" and mode == "edit" and chain["attempt"] == 1 and eff_complexity != "hard")
+            use_strict_slot = bool(slot_priority_strict and not econ_relaxed)
             return (
                 -_pref_match(m),
                 0 if _channel_health_rank(m) > 0 else 1,
                 1 if _exceeds_window(m) else 0,
                 avoid_counts.get(m["key"], 0),
                 1 if _is_conserved_minimal(m) else 0,
-                1 if _below_min_tier(m) else 0,
-                (1 if _is_domain_avoided(m) else 0) if slot_priority_strict else 0,
-                _slot_rank(m) if slot_priority_strict else 0,
+                0 if econ_relaxed else (1 if _below_min_tier(m) else 0),
+                (1 if _is_domain_avoided(m) else 0) if use_strict_slot else 0,
+                _slot_rank(m) if use_strict_slot else 0,
                 -_score_model_pure(m),
                 (m.get("quota_snooze_info") or {}).get("reset_at", "9999") if all_snoozed_warning else "",
                 m["model_id"],
@@ -5037,7 +5174,14 @@ def _plan_and_lock_task_impl(
     shared_decisions_list = [str(x).strip() for x in (shared_decisions or []) if str(x).strip()]
     strict_turn_budgets = bool(pol_global.get("strict_turn_budgets", False))
 
-    native_scouts = bool(pol_global.get("allow_native_readonly_scouts", True) and slot in ("BUILDER", "DEEP_RCA"))
+    is_batch_or_parallel = bool(batch_id or parallel)
+    is_review_goal = bool(mode == "read_only" and slot == "DEEP_RCA" and _REVIEW_GOAL_RE.search(goal))
+    native_scouts = bool(
+        allow_scouts_cfg
+        and slot in ("BUILDER", "DEEP_RCA")
+        and not is_batch_or_parallel
+        and not (mode == "read_only" and (cross_family or is_review_goal))
+    )
     if mode == "read_only":
         header = "[Role: T3 Delegated Subagent — Read-Only Analysis | Modify ZERO files. Do NOT load t3-dispatch or call T3 delegate_task.]"
         custom_rules = prof["review_rules"] or prof["edit_rules"]
@@ -5232,6 +5376,11 @@ def _plan_and_lock_task_impl(
         "domain": domain,
         "cross_family": bool(cross_family),
         "est_ctx_k": int(est_ctx_k or 0),
+        "complexity": eff_complexity,
+        "profile": eff_profile,
+        "auto_light_routed": auto_light_routed,
+        **({"effective_review_mode": eff_review_mode} if eff_review_mode else {}),
+        **({"effective_max_critics": int(eff_max_critics)} if eff_max_critics is not None else {}),
         "shared_decisions": shared_decisions_list,
         "anchors": anchors,
         "parallel": bool(parallel),
@@ -5317,6 +5466,9 @@ def _plan_and_lock_task_impl(
             "all_snoozed_warning": all_snoozed_warning,
         },
         **({"user_override": user_override} if user_override else {}),
+        **({"project_profile": eff_profile} if eff_profile else {}),
+        **({"complexity": eff_complexity} if eff_complexity != "auto" else {}),
+        **({"review_hint": "Lightweight worker selected; verify the diff directly (or run dispatch_verify) before proceeding."} if auto_light_routed else {}),
         **({"artifact_path": artifact_path} if artifact_path else {}),
         **({"batch_id": batch_id} if batch_id else {}),
         **({"anti_drift_handoff": True, "handoff_items": 5} if anti_drift_handoff else {}),
@@ -5430,7 +5582,11 @@ def verify_locked_task(
     pol_glob_now = load_role_policy(sdir).get("global", {})
     warm_cache_ttl_s = _resolve_warm_ttl(pol_glob_now, family=ticket.get("family") or "")
     warm_ctx_cap_override_k = int(pol_glob_now.get("warm_ctx_cap_k", 0) or 0)
-    review_mode_cfg = str(pol_glob_now.get("review_mode", DEFAULT_ROLE_POLICY_GLOBAL["review_mode"]) or "risk_gated").strip().lower()
+    review_mode_cfg = str(
+        ticket.get("effective_review_mode")
+        or pol_glob_now.get("review_mode", DEFAULT_ROLE_POLICY_GLOBAL["review_mode"])
+        or "risk_gated"
+    ).strip().lower()
     if review_mode_cfg not in VALID_REVIEW_MODES:
         review_mode_cfg = "risk_gated"
 
@@ -5688,6 +5844,8 @@ def verify_locked_task(
             parallel=bool(ticket.get("parallel", False)),
             cross_family=bool(ticket.get("cross_family", False)),
             est_ctx_k=int(ticket.get("est_ctx_k") or 0),
+            complexity=str(ticket.get("complexity") or "auto"),
+            profile=str(ticket.get("profile") or ""),
             shared_decisions=ticket.get("shared_decisions") or [],
             parent_thread_id=ticket.get("parent_thread_id") or "",
             baseline={
@@ -6027,7 +6185,11 @@ def verify_locked_task(
                 or ("auto" if raw_rev_eff in AUTO_EFFORTS else "medium")
             ).strip().lower()
         gp = reg.get("role_policy_global") or {}
-        max_critics = int(gp.get("max_critics", DEFAULT_ROLE_POLICY_GLOBAL["max_critics"]))
+        max_critics = int(
+            ticket.get("effective_max_critics")
+            if ticket.get("effective_max_critics") is not None
+            else gp.get("max_critics", DEFAULT_ROLE_POLICY_GLOBAL["max_critics"])
+        )
         enforce_tier_floor = bool(gp.get("enforce_reviewer_tier_floor", True))
         allow_same_family_fallback = bool(gp.get("allow_same_family_fallback", True))
         workhorse_floor = min(int(author_tier), 2) if author_tier is not None else 2
