@@ -1248,6 +1248,14 @@ single_rev = core.plan_and_lock_task(
 )
 assert "at most 3 native read-only" not in single_rev["delegate_task_args"]["task"]
 
+for paraphrase in ("Review this patch for regressions", "Inspect the changes before merge", "审阅提交并给出风险"):
+    para_rev = core.plan_and_lock_task(
+        caller_model="codex:gpt-6.3-astra",
+        goal=paraphrase,
+        mode="read_only", role="DEEP_RCA", repo_path=repo, state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+    )
+    assert "at most 3 native read-only" not in para_rev["delegate_task_args"]["task"], paraphrase
+
 single_cf = core.plan_and_lock_task(
     caller_model="codex:gpt-6.3-astra",
     goal="Investigate flaky deadlock",
@@ -1287,6 +1295,36 @@ retry_triv = core.plan_and_lock_task(
     retry_of=triv["task_id"], state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
 )
 assert retry_triv["role_slot"] == "BUILDER", retry_triv
+
+# 3b. Explicit complexity="trivial" MUST NOT bypass hard/sensitive task safety guard
+for sens_goal, sens_dom, sens_path in (
+    ("Fix authentication token validation", "python", "app.py"),
+    ("Rotate user credentials and permissions", "python", "app.py"),
+    ("Update database helper", "python", "app.py"),
+    ("修复鉴权凭证校验", "python", "app.py"),
+    ("Small tweak", "authorization", "app.py"),
+    ("Small tweak", "python", "src/security/check.py"),
+):
+    guarded = core.plan_and_lock_task(
+        caller_model="codex:gpt-6.3-astra",
+        goal=sens_goal, domain=sens_dom,
+        mode="edit", role="AUTO", complexity="trivial",
+        anchors=[sens_path], allow_globs=[sens_path], repo_path=repo,
+        state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+    )
+    assert guarded["role_slot"] == "BUILDER" and guarded.get("complexity_warning"), (sens_goal, guarded)
+    assert core.load_ticket(sdir, guarded["task_id"])["auto_light_routed"] is False
+
+# Ordinary async utility & author string should NOT falsely trigger hard-task guard
+for benign_goal in ("Format author name in async UI helper", "Rename display label"):
+    benign = core.plan_and_lock_task(
+        caller_model="codex:gpt-6.3-astra",
+        goal=benign_goal,
+        mode="edit", role="AUTO", complexity="trivial",
+        anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+        state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+    )
+    assert benign["role_slot"] == "SCANNER" and not benign.get("complexity_warning"), (benign_goal, benign)
 
 # 4. Repo-level .t3-dispatch/profile.toml: economy / balanced / critical
 prof_dir = os.path.join(repo, ".t3-dispatch")
@@ -1359,7 +1397,7 @@ assert crit["role_slot"] == "BUILDER" and crit["selected"]["model"] == "gemini-4
 crit_t = core.load_ticket(sdir, crit["task_id"])
 assert crit_t["effective_review_mode"] == "risk_gated" and crit_t["effective_max_critics"] == 2, crit_t
 
-# 5. Quota reroute preserves profile and complexity
+# 5. Quota reroute preserves profile, complexity, AND auto_light_routed + retry escalation
 os.remove(prof_file)
 q_plan = core.plan_and_lock_task(
     caller_model="codex:gpt-6.3-astra",
@@ -1375,6 +1413,61 @@ q_ver = core.verify_locked_task(
 assert q_ver["quota_snoozed"] is True
 rr_t = core.load_ticket(sdir, q_ver["rerouted_plan"]["task_id"])
 assert rr_t["complexity"] == "trivial" and rr_t["profile"] == "balanced", rr_t
+assert rr_t["role"] == "SCANNER" and rr_t["auto_light_routed"] is True, rr_t
+rr_t["outcome"] = "FAIL_CMD"
+core.save_ticket(sdir, rr_t)
+rr_replan = core._replan_args(rr_t)
+assert "role" not in rr_replan, rr_replan
+rr_retry = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal=rr_replan["goal"], mode=rr_replan["mode"], role="AUTO",
+    complexity=rr_replan["complexity"], profile=rr_replan["profile"],
+    anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+    retry_of=rr_t["task_id"], state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert rr_retry["role_slot"] == "BUILDER", rr_retry
+
+# 6. Profile isolation (nested git repo & non-git subdir), warning diagnostics, and global review_mode preservation
+with open(prof_file, "w", encoding="utf-8") as f:
+    f.write('profile = "economy"\n')
+nested_git = os.path.join(repo, "nested_repo")
+os.makedirs(os.path.join(nested_git, ".git"), exist_ok=True)
+assert core.load_repo_profile(nested_git) == {}
+deep_sub = os.path.join(repo, *([f"d{i}" for i in range(15)]))
+os.makedirs(deep_sub, exist_ok=True)
+assert core.load_repo_profile(deep_sub).get("profile") == "economy"
+nongit_parent = os.path.join(s14_root, "nongit_parent")
+nongit_child = os.path.join(nongit_parent, "child")
+os.makedirs(os.path.join(nongit_parent, ".t3-dispatch"), exist_ok=True)
+os.makedirs(nongit_child, exist_ok=True)
+with open(os.path.join(nongit_parent, ".t3-dispatch", "profile.toml"), "w", encoding="utf-8") as f:
+    f.write('profile = "economy"\n')
+assert core.load_repo_profile(nongit_parent).get("profile") == "economy"
+assert core.load_repo_profile(nongit_child) == {}
+
+# Malformed/invalid keys surface profile_warnings without crashing
+with open(prof_file, "w", encoding="utf-8") as f:
+    f.write('profile = "invalid_tier"\nmax_critics = 99\n')
+warn_plan = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Add helper", mode="edit", role="AUTO",
+    anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+    state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert len(warn_plan.get("profile_warnings") or []) == 2, warn_plan
+
+# Global review_mode is respected on balanced/profile-less projects (no ticket override)
+with open(prof_file, "w", encoding="utf-8") as f:
+    f.write('profile = "balanced"\n')
+core.set_global_role_policy({"review_mode": "on_demand"}, state_dir=sdir, runtime_dir=rdir)
+bal_rm = core.plan_and_lock_task(
+    caller_model="codex:gpt-6.3-astra",
+    goal="Update formatting", mode="edit", role="AUTO",
+    anchors=["app.py"], allow_globs=["app.py"], repo_path=repo,
+    state_dir=sdir, runtime_dir=rdir, t3_settings_path=t3s,
+)
+assert "effective_review_mode" not in core.load_ticket(sdir, bal_rm["task_id"])
+os.remove(prof_file)
 
 shutil.rmtree(s14_root, ignore_errors=True)
 PYEOF

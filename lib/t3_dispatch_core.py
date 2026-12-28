@@ -3399,31 +3399,37 @@ def _evaluate_channels(channels_list, ch_telemetry, now_dt):
 # 7. Dispatch Planner (Subscription-Aware + Snooze-Rerouting Ticket Locker)
 # ---------------------------------------------------------------------------
 _HARD_OR_SENSITIVE_TASK_RE = re.compile(
-    r"(?:^|[/_.\-\s])(auth|crypto|token|secret|perm|rbac|acl|migrat[a-z]*|schema|sql|lock|mutex|atomic|"
-    r"concurrent|concurrency|async|race|deadlock|state[_-]?machine|payment|billing|security|unsafe|"
-    r"architecture|refactor)(?:[0-9]*[/_.\-\s]|$)|"
-    r"(并发|竞态|死锁|迁移|架构|重构|风控|权限|安全|事务|加密|账务|支付)",
+    r"(?:^|[/_.\-\s])(auth(?:n|z|entic[a-z]*|oriz[a-z]*)?|credential[a-z]*|crypto[a-z]*|"
+    r"encrypt[a-z]*|decrypt[a-z]*|token[a-z]*|secret[a-z]*|perm(?:s|ission[a-z]*)?|rbac|acl|"
+    r"migrat[a-z]*|schema|database|sql|lock|mutex|atomic|concurren[a-z]*|race|deadlock|"
+    r"state[_-]?machine|payment[a-z]*|billing|security|unsafe|architecture|refactor[a-z]*)"
+    r"(?:[0-9]*[/_.\-\s]|$)|"
+    r"(并发|竞态|死锁|迁移|架构|重构|风控|权限|鉴权|认证|安全|事务|加密|凭证|密钥|密码|数据库|账务|支付)",
     re.I,
 )
 _REVIEW_GOAL_RE = re.compile(
-    r"\b(?:spec|standards)\s+axis\b|\bgit\s+diff\b|\bpr\s+review\b|\bcode\s+review\b|审查|复核",
+    r"\b(?:spec|standards)\s+axis\b|\bgit\s+diff\b|\b(?:pr|code|diff|patch|commit)\s+review\b|"
+    r"\breview\s+(?:this|the|my|our|recent|latest)?\s*(?:diff|patch|pr|pull\s+request|commit|changes?)\b|"
+    r"\binspect\s+(?:the\s+)?(?:diff|patch|changes?)\b|"
+    r"审查|复核|审阅|代码评审",
     re.I,
 )
 
 
 def load_repo_profile(repo_path):
     """Load optional zero-tax <repo>/.t3-dispatch/profile.toml without spawning git."""
-    start = os.path.abspath(str(repo_path or "."))
+    start = os.path.realpath(str(repo_path or "."))
     if os.path.isfile(start):
         start = os.path.dirname(start)
     cur = start
     profile_path = ""
-    for _ in range(12):
+    for _ in range(64):
+        has_git = os.path.exists(os.path.join(cur, ".git"))
         cand = os.path.join(cur, ".t3-dispatch", "profile.toml")
-        if os.path.isfile(cand):
+        if os.path.isfile(cand) and (has_git or cur == start):
             profile_path = cand
             break
-        if os.path.exists(os.path.join(cur, ".git")):
+        if has_git:
             break
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -3431,25 +3437,40 @@ def load_repo_profile(repo_path):
         cur = parent
     if not profile_path:
         return {}
+    warnings = []
     try:
         raw = load_toml_file(profile_path)
-    except Exception:
-        return {}
+    except Exception as exc:
+        return {"_path": profile_path, "_warnings": [f"Failed to parse {profile_path}: {exc}"]}
     if not isinstance(raw, dict):
-        return {}
+        return {"_path": profile_path, "_warnings": [f"Invalid TOML table in {profile_path}"]}
     out = {"_path": profile_path}
-    prof = str(raw.get("profile") or "").strip().lower()
-    if prof in VALID_PROJECT_PROFILES:
-        out["profile"] = prof
-    rm = str(raw.get("review_mode") or "").strip().lower()
-    if rm in VALID_REVIEW_MODES:
-        out["review_mode"] = rm
-    mc = raw.get("max_critics")
-    if isinstance(mc, int) and not isinstance(mc, bool) and 1 <= mc <= 3:
-        out["max_critics"] = mc
-    sc = raw.get("allow_native_readonly_scouts")
-    if isinstance(sc, bool):
-        out["allow_native_readonly_scouts"] = sc
+    if "profile" in raw:
+        prof = str(raw.get("profile") or "").strip().lower()
+        if prof in VALID_PROJECT_PROFILES:
+            out["profile"] = prof
+        elif prof:
+            warnings.append(f"Ignoring invalid profile '{raw.get('profile')}' in {profile_path}")
+    if "review_mode" in raw:
+        rm = str(raw.get("review_mode") or "").strip().lower()
+        if rm in VALID_REVIEW_MODES:
+            out["review_mode"] = rm
+        elif rm:
+            warnings.append(f"Ignoring invalid review_mode '{raw.get('review_mode')}' in {profile_path}")
+    if "max_critics" in raw:
+        mc = raw.get("max_critics")
+        if isinstance(mc, int) and not isinstance(mc, bool) and 1 <= mc <= 3:
+            out["max_critics"] = mc
+        else:
+            warnings.append(f"Ignoring invalid max_critics '{mc}' in {profile_path} (expected 1..3)")
+    if "allow_native_readonly_scouts" in raw:
+        sc = raw.get("allow_native_readonly_scouts")
+        if isinstance(sc, bool):
+            out["allow_native_readonly_scouts"] = sc
+        else:
+            warnings.append(f"Ignoring non-boolean allow_native_readonly_scouts '{sc}' in {profile_path}")
+    if warnings:
+        out["_warnings"] = warnings
     return out
 
 
@@ -4667,14 +4688,18 @@ def _plan_and_lock_task_impl(
     role_explicit = bool(role and str(role).upper() != "AUTO")
     slot = infer_role_slot(goal, mode=mode, domain=domain, anchors=anchors) if not role_explicit else role.upper()
     auto_light_routed = False
+    trivial_overridden_by_risk = False
     has_hard_signal = bool(
         _HARD_OR_SENSITIVE_TASK_RE.search(f"{goal} {domain}")
         or any(_HARD_OR_SENSITIVE_TASK_RE.search(str(p)) for p in list(anchors or []) + list(allow_globs or []))
     )
     if not role_explicit and mode == "edit" and chain["attempt"] == 1:
         if eff_complexity == "trivial":
-            slot = "SCANNER"
-            auto_light_routed = True
+            if has_hard_signal:
+                trivial_overridden_by_risk = True
+            else:
+                slot = "SCANNER"
+                auto_light_routed = True
         elif eff_complexity == "hard":
             slot = "BUILDER"
         elif eff_complexity == "auto":
@@ -5467,7 +5492,9 @@ def _plan_and_lock_task_impl(
         },
         **({"user_override": user_override} if user_override else {}),
         **({"project_profile": eff_profile} if eff_profile else {}),
+        **({"profile_warnings": repo_profile_cfg["_warnings"]} if repo_profile_cfg.get("_warnings") else {}),
         **({"complexity": eff_complexity} if eff_complexity != "auto" else {}),
+        **({"complexity_warning": "complexity='trivial' overridden: task matches hard/sensitive risk signals; kept on BUILDER."} if trivial_overridden_by_risk else {}),
         **({"review_hint": "Lightweight worker selected; verify the diff directly (or run dispatch_verify) before proceeding."} if auto_light_routed else {}),
         **({"artifact_path": artifact_path} if artifact_path else {}),
         **({"batch_id": batch_id} if batch_id else {}),
@@ -5830,7 +5857,7 @@ def verify_locked_task(
             goal=ticket["goal"],
             caller_model=ticket.get("caller_model") or "",
             mode=ticket["mode"],
-            role=ticket["role"],
+            role="AUTO" if ticket.get("auto_light_routed") else ticket["role"],
             domain=ticket["domain"],
             user_directive={k: v for k, v in ud_prev.items() if k != "model"} or None,
             anchors=ticket.get("anchors") or [],
