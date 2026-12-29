@@ -20,11 +20,11 @@ If `~/.local/bin/t3-dispatch` already exists, do [Update](#update) instead.
    git clone https://github.com/zynthium/t3-dispatch ~/.local/src/t3-dispatch
    ```
 3. **Choose orchestrators, then install** — ask which T3 providers act as **top-level orchestrators**
-   (`agents` = Codex/OpenCode, `gemini` = Gemini/Antigravity, `claude`; default `all`).
-   Providers left out stay worker-only and get no skill injected.
+   (`codex`, `opencode`, `agents` = Codex+OpenCode, `gemini` = Gemini/Antigravity, `claude`; default `all`).
+   Providers left out stay worker-only with zero skill or global rule block injected (pass `--no-inject-rules` to skip global `GEMINI.md`/`AGENTS.md`/`CLAUDE.md` rule blocks).
    ```bash
-   ~/.local/src/t3-dispatch/scripts/install.sh                                   # all
-   ~/.local/src/t3-dispatch/scripts/install.sh --orchestrator-providers gemini,agents  # subset
+   ~/.local/src/t3-dispatch/scripts/install.sh                                      # all
+   ~/.local/src/t3-dispatch/scripts/install.sh --orchestrator-providers gemini,codex  # subset
    ```
 4. **Register the MCP server** — `t3_mcp_server_update` with `name: "t3-dispatch"`,
    `server: { "command": "<absolute path of ~/.local/bin/t3-dispatch-mcp>" }` (expand `$HOME`).
