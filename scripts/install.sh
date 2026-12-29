@@ -468,14 +468,30 @@ prefix = "[dry-run] " if dry_run else "==> "
 print(f"{prefix}Global routing rules (GEMINI.md/AGENTS.md/CLAUDE.md): injected={res['injected']} removed={res['removed']}")
 PYEOF
 
+BIN_DIR_NORM="${BIN_DIR%/}"
+BIN_IN_PATH=0
+case ":${PATH:-}:" in
+  *":$BIN_DIR_NORM:"*|*":$BIN_DIR_NORM/:"*) BIN_IN_PATH=1 ;;
+esac
+CLI_CMD="t3-dispatch"
+[[ "$BIN_IN_PATH" -eq 1 ]] || CLI_CMD="$BIN_DIR/t3-dispatch"
+
 echo ""
+if [[ "$BIN_IN_PATH" -eq 0 ]]; then
+  PATH_HINT="$BIN_DIR_NORM"
+  [[ "$BIN_DIR_NORM" == "$HOME/.local/bin" ]] && PATH_HINT='$HOME/.local/bin'
+  echo "Note: $BIN_DIR_NORM is not in your PATH."
+  echo "  To use bare 't3-dispatch' commands, add this to ~/.zshrc or ~/.bashrc:"
+  echo "    export PATH=\"$PATH_HINT:\$PATH\""
+  echo ""
+fi
 echo "Done! Next steps:"
 echo "  1. Register t3-dispatch-mcp for ALL T3 agents (once per machine):"
 echo "       T3 Code -> Settings -> Tools -> + Add server -> Name: t3-dispatch, Command: $BIN_DIR/t3-dispatch-mcp"
 echo "     Or ask any T3 agent: \"call t3_mcp_server_update name=t3-dispatch command=$BIN_DIR/t3-dispatch-mcp\"."
 echo "     Do NOT hand-edit settings.json: T3 writes mcpServers itself with its own transport schema."
 echo "  2. Launch the visual model-prompt & win-rate UI anytime:"
-echo "       $BIN_DIR/t3-dispatch ui"
+echo "       $CLI_CMD ui"
 echo "  3. Run health & MCP handshake check:"
-echo "       $BIN_DIR/t3-dispatch doctor"
-echo "  4. Later: '$BIN_DIR/t3-dispatch update' to upgrade, '$BIN_DIR/t3-dispatch uninstall' to remove."
+echo "       $CLI_CMD doctor"
+echo "  4. Later: '$CLI_CMD update' to upgrade, '$CLI_CMD uninstall' to remove."

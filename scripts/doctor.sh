@@ -68,6 +68,20 @@ for exec_rel in bin/t3-dispatch bin/t3-dispatch-mcp scripts/compile.sh scripts/v
   fi
 done
 
+BIN_DIR_NORM="${BIN_DIR%/}"
+if [[ -x "$BIN_DIR_NORM/t3-dispatch" ]]; then
+  case ":${PATH:-}:" in
+    *":$BIN_DIR_NORM:"*|*":$BIN_DIR_NORM/:"*)
+      ok "Bare CLI ready in PATH: $BIN_DIR_NORM/t3-dispatch"
+      ;;
+    *)
+      PATH_HINT="$BIN_DIR_NORM"
+      [[ "$BIN_DIR_NORM" == "$HOME/.local/bin" ]] && PATH_HINT='$HOME/.local/bin'
+      echo "[INFO] $BIN_DIR_NORM is not in PATH — add 'export PATH=\"$PATH_HINT:\$PATH\"' to ~/.zshrc or ~/.bashrc to use bare 't3-dispatch' commands"
+      ;;
+  esac
+fi
+
 # 2. Live MCP stdio JSON-RPC 2.0 Handshake & 3-Tool Manifest Verification!
 MCP_BIN="$RUNTIME_DIR/bin/t3-dispatch-mcp"
 if [[ -x "$MCP_BIN" ]]; then
