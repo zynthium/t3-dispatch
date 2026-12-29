@@ -106,6 +106,34 @@ Bootstrap t3-dispatch routing for my local models.
 
 ---
 
+## Local Web Console (`t3-dispatch ui`)
+
+No need to memorize CLI flags or hand-edit TOML files—almost every routing, quota, and prompt adjustment can be done visually in your browser with **instant effect (no restart)**:
+
+```bash
+t3-dispatch ui                       # Launch in foreground and auto-open http://127.0.0.1:7331
+t3-dispatch ui start                 # Run silently in the background (daemon mode)
+t3-dispatch ui status                # Show running status, PID & URL (supports --json)
+t3-dispatch ui stop                  # Stop the background console
+# Optional flags: --port <port> (default 7331) | --no-open
+```
+
+Built with zero external dependencies (vanilla ES modules, light/dark theme, strictly bound to `127.0.0.1` with CSRF protection) across three tabs:
+
+![t3-dispatch Web Console — Model Routing & Cross-Family Reviewers](./docs/assets/ui-routing.png)
+*Model Routing tab: drag-and-drop role slot priorities, per-slot effort tiers, live 7-day win-rates, and cross-family reviewer queues.*
+
+![t3-dispatch Web Console — Providers, Subscription Tiers & 5h Quota Snooze](./docs/assets/ui-providers.png)
+*Providers & Quotas tab: drag-and-drop instance priority, subscription headroom tiers (`premium` / `standard` / `minimal` / `metered`), and one-click 5h quota snooze.*
+
+| Tab | What You Can Do Visually |
+| :--- | :--- |
+| **Model Routing** | Drag-and-drop model priority queues for each role slot (`SCANNER` / `MAPPER` / `BUILDER` / `DEEP_RCA` / `VISUAL_DATA`) and cross-family reviewers; pick per-slot reasoning effort (`auto` / `low` / `medium` / `high` / `xhigh`); expand **Guardrail Settings** (review mode, reviewer tier floor, strict turn budgets, warm-reuse cache TTL); click any model to edit custom prompts, quirks, or per-model provider overrides |
+| **Providers & Quotas** | Drag-and-drop provider instance priority order; click **Quota Snooze** with `1h` / `5h` / `24h` / `7d` presets to park rate-limited accounts or models; switch subscription tiers (`premium \| standard \| minimal \| metered`); edit channel cost multipliers and status |
+| **Monitoring & Advanced** | Inspect the **Dispatch Ticket Ledger** and 7-day win-rates; toggle orchestrator/worker (`O/W`) permissions in the **Model Catalog** (auto-syncs provider symlinks & global rules); manage prompts, quirks, and `inbox/` notes; trigger **Daily Pulse** or **Weekly Win-Rate Report** in one click |
+
+---
+
 ## Key Features
 
 ### Capability Role Slots
@@ -140,14 +168,13 @@ Unlike black-box model routers, **t3-dispatch** treats your hands-on intuition a
 - **Quota Snooze Without Win-Rate Pollution**: Park rate-limited instances or models for `5h` or until `reset_at` with automatic rerouting, scheduled recovery, zero penalty to 7-day quality win-rates, and subscription headroom tiers (`premium | standard | minimal | metered`).
 - **Deterministic Diff Gate & Cross-Family Review**: Enforces file `--allow` / `--deny` globs, protects lint/CI/typecheck configs, blocks `.skip()` / `@ts-ignore` / `# noqa` / test-env backdoors / assertion drops, and escalates higher-risk diffs to an independent model family critic.
 - **Single Catalog Sync per Thread**: Capabilities snapshots track a `settings.json` fingerprint (7-day ceiling). Under ACP drivers (e.g., Antigravity) `dispatch_plan` refreshes automatically via `acp-mcp-call`; elsewhere stale snapshots remain advisory and never force a re-plan.
-- **Local Web Console (`127.0.0.1:7331`)**: Vanilla ES-module UI (light/dark theme) to toggle orchestrator/worker roles, set subscription tiers, adjust role priorities and effort overrides, manage model prompts & `quirks.toml`, park rate-limited quotas, and log `inbox/` notes.
 
 ---
 
 ## Everyday Workflows
 
 - **Daily coding**: Chat normally in T3 Code—model selection, subagent delegation, diff verification, and quota rerouting happen automatically.
-- **Quick adjustments**: Run `t3-dispatch ui` (`127.0.0.1:7331`) or ask in chat (`dispatch_customize`) to toggle roles, change tiers, snooze a model, or tweak prompts.
+- **Visual tuning (recommended)**: Run `t3-dispatch ui` (or `t3-dispatch ui start` in the background) to drag-and-drop priorities, snooze rate-limited quotas, adjust channels/tiers, or edit prompts in the browser—or just ask in chat (`dispatch_customize`).
 - **New model launches or routing overhauls**: Open a fresh T3 chat and say `"Evaluate the newly released <model> and suggest routing updates"`. It combines 7-day local telemetry with external benchmarks, highlights conflicts with `# [USER-OVERRIDE]` blocks, and applies changes atomically with backup & auto-rollback only after confirmation.
 - **Optional weekly HITL audit**: Schedule `~/.local/share/t3-dispatch/schedules/weekly-hitl-audit.md` via T3 Code's `schedule_task` (e.g. `0 10 * * 1`). Silent when healthy; proposes staged diffs when win-rates dip, rules expire, or better models land.
 
@@ -156,6 +183,8 @@ Unlike black-box model routers, **t3-dispatch** treats your hands-on intuition a
 ## CLI & MCP Reference
 
 ### Common CLI Commands
+
+> Prefer the terminal or scripting? Every adjustment from `t3-dispatch ui` is also available via CLI:
 
 ```bash
 # Console & inspection
