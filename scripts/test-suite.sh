@@ -9,7 +9,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Hermetic: never let dispatch_plan self-sync against the live T3 session this suite may run inside.
 export T3_DISPATCH_NO_SELF_SYNC=1
-unset XDG_CONFIG_HOME CODEX_HOME CLAUDE_CONFIG_DIR
+unset XDG_CONFIG_HOME XDG_DATA_HOME CODEX_HOME CLAUDE_CONFIG_DIR T3_DISPATCH_HOME T3_DISPATCH_STATE_DIR T3_DISPATCH_BIN_DIR T3_SETTINGS_PATH
 
 PASS_SUITES=0
 banner() { echo ""; echo "==> [T3-DISPATCH V3.2 TEST SUITE] $*"; }
@@ -1565,7 +1565,7 @@ git -C "$REPO10" config user.name "T3"
 echo "export const a = 1;" > "$REPO10/src/a.ts"
 git -C "$REPO10" add . && git -C "$REPO10" commit -q -m init
 
-python3 - "$H1" "$S10" "$TMP_ROOT/settings10.json" "$REPO10" "$TMP_ROOT" <<'PYEOF'
+HOME="$H1" python3 - "$H1" "$S10" "$TMP_ROOT/settings10.json" "$REPO10" "$TMP_ROOT" <<'PYEOF'
 import json, os, subprocess, sys
 
 h1, s10, settings10, repo, tmp = sys.argv[1:6]
@@ -1916,7 +1916,7 @@ echo "export const a = 1;" > "$REPO12/src/mod_a/a.ts"
 echo "export const b = 1;" > "$REPO12/src/mod_b/b.ts"
 git -C "$REPO12" add . && git -C "$REPO12" commit -q -m init
 
-python3 - "$H1" "$S12" "$REPO12" <<'PYEOF'
+HOME="$H1" python3 - "$H1" "$S12" "$REPO12" <<'PYEOF'
 import json, os, subprocess, sys
 
 h1, s12, repo = sys.argv[1:4]
@@ -2212,7 +2212,7 @@ PASS_SUITES=$((PASS_SUITES + 1))
 # Suite 13: Two-Layer Independent Routing & Explicit Provider Priority (Core, MCP, CLI, Staged JSON)
 # ---------------------------------------------------------------------------
 banner "Suite 13: Two-layer independent routing & explicit provider priority (plan, preferred, user_directive, Stage-2 critics, failover, CLI/MCP)"
-python3 - "$H1" "$REPO12" <<'PYEOF'
+HOME="$H1" python3 - "$H1" "$REPO12" <<'PYEOF'
 import json, os, shutil, subprocess, sys, tempfile
 
 h1, repo = sys.argv[1], sys.argv[2]
@@ -2450,7 +2450,7 @@ PASS_SUITES=$((PASS_SUITES + 1))
 # Suite 14: Ordered Role-Slot & Reviewer Priority Queues, Batch Instance Reorder, Audit Snapshot & MCP
 # ---------------------------------------------------------------------------
 banner "Suite 14: Strict role-slot & reviewer priority queues, failover, batch instance reorder, audit snapshot & MCP"
-python3 - "$H1" "$REPO12" <<'PYEOF'
+HOME="$H1" python3 - "$H1" "$REPO12" <<'PYEOF'
 import json, os, shutil, subprocess, sys, tempfile
 
 h1, repo = sys.argv[1], sys.argv[2]
@@ -2730,7 +2730,7 @@ PASS_SUITES=$((PASS_SUITES + 1))
 # Suite 15: Per-Model Provider Priority Override (Layer-2 Isolation, Failover, Critic, Directive, Audit & MCP)
 # ---------------------------------------------------------------------------
 banner "Suite 15: Per-model provider priority override (Layer-2 precedence, zero Layer-1 leakage, critic/directive/failover/MCP)"
-python3 - "$H1" "$REPO12" "$REPO_ROOT" <<'PYEOF'
+HOME="$H1" python3 - "$H1" "$REPO12" "$REPO_ROOT" <<'PYEOF'
 import ast, json, os, pathlib, shutil, subprocess, sys, tempfile
 
 h1, repo, repo_root = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -2942,7 +2942,7 @@ PASS_SUITES=$((PASS_SUITES + 1))
 #           Inline Bundle Dedup, Failure Summary Cap & Verify Guidance
 # ---------------------------------------------------------------------------
 banner "Suite 16: P0 review recalibration, effort laddering/auto, usage telemetry, inline dedup & verify guidance"
-python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
+HOME="$H1" python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
 import json, os, shutil, subprocess, sys, tempfile
 
 h1, repo_root = sys.argv[1], sys.argv[2]
@@ -3164,7 +3164,7 @@ PASS_SUITES=$((PASS_SUITES + 1))
 #           Provider-Aware Warm Reuse, Elastic Scoring, Batch Blocking & Custom Gate
 # ---------------------------------------------------------------------------
 banner "Suite 17: P1 forward-compat, Unhobbling, context governance, warm reuse, elastic scoring, batch blocking & custom gate"
-python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
+HOME="$H1" python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
 import json, os, shutil, stat, subprocess, sys, tempfile
 
 h1, repo_root = sys.argv[1], sys.argv[2]
@@ -3515,7 +3515,7 @@ PASS_SUITES=$((PASS_SUITES + 1))
 #           auto vs omit, cross_family, Spaces in Repo Path, Telemetry Denominators)
 # ---------------------------------------------------------------------------
 banner "Suite 18: Audit hardening (D1-D6, cross_family, spaces-in-path, TTL, risk recalibration, telemetry)"
-python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
+HOME="$H1" python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
 import json, os, shutil, stat, subprocess, sys, tempfile
 
 h1, repo_root = sys.argv[1], sys.argv[2]
@@ -3762,7 +3762,7 @@ PASS_SUITES=$((PASS_SUITES + 1))
 #           reachable GC, :batch filter, Model/Mode/Pre-Post rollup, audit-snapshot drift & sync-capabilities)
 # ---------------------------------------------------------------------------
 banner "Suite 19: t3-dispatch-audit P0/P1 hardening (expiry parity, GC, batch filter, drift & sync-capabilities)"
-python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
+HOME="$H1" python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
 import json, os, shutil, subprocess, sys, tempfile
 
 h1, repo_root = sys.argv[1], sys.argv[2]

@@ -4,7 +4,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-unset XDG_CONFIG_HOME CODEX_HOME CLAUDE_CONFIG_DIR
+unset XDG_CONFIG_HOME XDG_DATA_HOME CODEX_HOME CLAUDE_CONFIG_DIR T3_DISPATCH_HOME T3_DISPATCH_STATE_DIR T3_DISPATCH_BIN_DIR T3_SETTINGS_PATH
 
 echo "==> [1/2] Running baseline 12-suite test-suite.sh..."
 bash "$SCRIPT_DIR/test-suite.sh"
@@ -12,7 +12,7 @@ bash "$SCRIPT_DIR/test-suite.sh"
 echo ""
 echo "==> [2/2] Running Suite 13: P0 + P1 + P2 Upgrade Verification..."
 TMP_UP="$(mktemp -d "${TMPDIR:-/tmp}/t3-dispatch-suite13.XXXXXX")"
-trap 'rm -rf "$TMP_UP"' EXIT
+trap 'rm -rf "$TMP_UP" "${S14_ROOT:-}"' EXIT
 
 H13="$TMP_UP/home"
 mkdir -p "$H13/.t3/userdata" "$TMP_UP/repo"
@@ -47,7 +47,10 @@ echo "$doc_warn" | grep -q "Role slot(s) \[BUILDER\] have no active local T3 ins
   echo "FAIL: doctor missed unbacked BUILDER slot warning: $doc_warn" >&2; exit 1;
 }
 
-python3 - "$REPO_ROOT/lib" "$H13" "$TMP_UP/repo" <<'PYEOF'
+HOME="$H13" T3_DISPATCH_HOME="$H13/.local/share/t3-dispatch" \
+  T3_DISPATCH_STATE_DIR="$H13/.config/t3-dispatch" \
+  T3_DISPATCH_BIN_DIR="$H13/.local/bin" \
+  python3 - "$REPO_ROOT/lib" "$H13" "$TMP_UP/repo" <<'PYEOF'
 import concurrent.futures, json, os, sys, time
 sys.path.insert(0, sys.argv[1])
 import t3_dispatch_core as core
@@ -1185,7 +1188,11 @@ echo "  [PASS] Suite 13: All P0 + P1 + P2 upgrades verified!"
 # --- Suite 14: Scout explosion guard, light-task routing (complexity) & repo profiles ---
 echo "[Suite 14] Verifying scout explosion guard, complexity routing, and .t3-dispatch/profile.toml..."
 S14_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/t3d-s14.XXXXXX")"
-python3 - "$REPO_ROOT/lib" "$S14_ROOT" "$REPO_ROOT" <<'PYEOF'
+mkdir -p "$S14_ROOT/home"
+HOME="$S14_ROOT/home" T3_DISPATCH_HOME="$S14_ROOT/runtime" \
+  T3_DISPATCH_STATE_DIR="$S14_ROOT/state" \
+  T3_DISPATCH_BIN_DIR="$S14_ROOT/bin" \
+  python3 - "$REPO_ROOT/lib" "$S14_ROOT" "$REPO_ROOT" <<'PYEOF'
 import json, os, shutil, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 import t3_dispatch_core as core
