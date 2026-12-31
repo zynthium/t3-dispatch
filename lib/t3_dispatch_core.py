@@ -1103,7 +1103,7 @@ def build_global_rule_block(provider=""):
         "worktree isolation, quota safety, or Stage-1 diff gates:\n"
         "- **Delegate via `t3-dispatch`**: (1) `SCANNER`: cross-provider bulk web/doc/repo scans or >=3-file mechanical edits; "
         "(2) `MAPPER`: unfamiliar multi-module/architecture/PDF/spec mapping; "
-        "(3) `BUILDER`: >=3-file or cross-layer builds/refactors, TDD loops, or >=2 parallel tasks (`tasks:[...]`); "
+        "(3) `BUILDER`: >=3-file or cross-layer builds/refactors, TDD loops, or >=2 parallel tasks (`tasks:[...]`); pass `profile=\"critical\"` for finance/shared-lib/low-fault-tolerance repos (skips T1 -> T2+ high effort); "
         "(4) `DEEP_RCA`: hard/flaky/race/perf bugs, security/arch/pre-code audits (`cross_family=true`), or >3-round stall; "
         "(5) `VISUAL_DATA`: UI/screenshot/GUI checks or CSV/plot scripts; "
         "(6) **Cross-Family Reviews**: PR/branch/diff reviews.\n"
@@ -3469,6 +3469,12 @@ def load_repo_profile(repo_path):
             out["allow_native_readonly_scouts"] = sc
         else:
             warnings.append(f"Ignoring non-boolean allow_native_readonly_scouts '{sc}' in {profile_path}")
+    if "builder_effort" in raw:
+        be = str(raw.get("builder_effort") or "").strip().lower()
+        if be in VALID_ROLE_EFFORTS:
+            out["builder_effort"] = be
+        elif be:
+            warnings.append(f"Ignoring invalid builder_effort '{raw.get('builder_effort')}' in {profile_path}")
     if warnings:
         out["_warnings"] = warnings
     return out
@@ -4757,6 +4763,15 @@ def _plan_and_lock_task_impl(
         or (role_cfg.get("escalation_effort") if role_cfg else None)
         or "high"
     )
+    critical_builder = (eff_profile == "critical" and slot == "BUILDER" and mode == "edit")
+    eff_min_tier = None
+    if role_cfg and role_cfg.get("min_tier") is not None:
+        try:
+            eff_min_tier = int(role_cfg["min_tier"])
+        except (TypeError, ValueError):
+            eff_min_tier = None
+    if critical_builder:
+        eff_min_tier = max(eff_min_tier or 0, 2)
 
     top_orchestrators = [
         m["key"]
@@ -4967,12 +4982,9 @@ def _plan_and_lock_task_impl(
             est_k = int(est_ctx_k or 0)
             if est_k > 0 and int(m.get("max_input_k") or 200) < est_k:
                 sc -= 45.0
-            if role_cfg and role_cfg.get("min_tier") is not None:
-                try:
-                    if int(m.get("capability_tier") or 2) < int(role_cfg["min_tier"]):
-                        sc -= 30.0
-                except (TypeError, ValueError):
-                    pass
+            if eff_min_tier is not None:
+                if int(m.get("capability_tier") or 2) < eff_min_tier:
+                    sc -= 30.0
 
             ch = channels_by_id.get(m["preferred_channel"])
             if ch:
@@ -5034,12 +5046,9 @@ def _plan_and_lock_task_impl(
             return est_k > 0 and int(m.get("max_input_k") or 200) < est_k
 
         def _below_min_tier(m):
-            if not role_cfg or role_cfg.get("min_tier") is None:
+            if eff_min_tier is None:
                 return False
-            try:
-                return int(m.get("capability_tier") or 2) < int(role_cfg["min_tier"])
-            except (TypeError, ValueError):
-                return False
+            return int(m.get("capability_tier") or 2) < eff_min_tier
 
         def _layer1_instance_key(m):
             econ_relaxed = (eff_profile == "economy" and mode == "edit" and chain["attempt"] == 1 and eff_complexity != "hard")
@@ -5145,9 +5154,43 @@ def _plan_and_lock_task_impl(
             user_override["warnings"].append(f"effort '{effort}' is banned by routing policy for '{chosen['key']}'; proceeding due to user_directive.")
     else:
         want_eff = str(prof["default_effort_override"] or slot_effort or "medium").strip().lower()
+        if slot == "BUILDER" and mode == "edit" and repo_profile_cfg.get("builder_effort"):
+            want_eff = str(repo_profile_cfg["builder_effort"]).strip().lower()
         banned_effs = set(prof["banned_efforts"])
         legal_effs = [e for e in allowed_effs if e not in banned_effs] or allowed_effs or ["medium"]
         effort = nearest_legal_effort(want_eff, legal_effs)
+        # Critical profile or T1-primary domain-avoidance (e.g. finance/quant/shared-lib) starts T2+ BUILDER at high effort.
+        primary_mid = slot_queue[0] if slot_queue else (role_cfg.get("primary") if role_cfg else "")
+        dom_l_eff = str(domain or "").lower()
+        t1_primary_domain_avoided = False
+        if (
+            slot == "BUILDER"
+            and mode == "edit"
+            and eff_profile != "economy"
+            and chain["attempt"] == 1
+            and primary_mid
+            and chosen["model_id"] != primary_mid
+            and dom_l_eff
+        ):
+            for pm_entry in reg["models"]:
+                if pm_entry["model_id"] == primary_mid and int(pm_entry.get("capability_tier") or 2) < 2:
+                    p_avoid = (pm_entry.get("personalization") or {}).get("avoid_domains") or []
+                    if any(dom_l_eff in d.lower() or d.lower() in dom_l_eff for d in p_avoid if d):
+                        t1_primary_domain_avoided = True
+                        break
+        if (
+            (critical_builder or t1_primary_domain_avoided)
+            and not repo_profile_cfg.get("builder_effort")
+            and effort not in AUTO_EFFORTS
+        ):
+            crit_target = str(slot_escalation_effort or "high").strip().lower()
+            crit_clamped = nearest_legal_effort(crit_target, legal_effs)
+            def _eff_rank(e):
+                return EFFORT_ORDER.index(e) if e in EFFORT_ORDER else EFFORT_ORDER.index("medium")
+            if _eff_rank(crit_clamped) > _eff_rank(effort):
+                effort = crit_clamped
+                effort_escalated = True
+                effort_ladder_reason = "critical_profile" if critical_builder else "critical_domain_avoid"
         if chain.get("escalate_effort") and mode == "edit" and effort not in AUTO_EFFORTS:
             prior_eff = str(chain.get("prior_effort") or "").strip().lower()
             base_eff = prior_eff if (prior_eff and prior_eff not in AUTO_EFFORTS) else effort

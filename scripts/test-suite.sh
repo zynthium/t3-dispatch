@@ -3909,5 +3909,122 @@ PYEOF
 pass "t3-dispatch-audit P0/P1 hardening (expiry parity, GC, batch filter, rollup, drift & sync-capabilities) verified"
 PASS_SUITES=$((PASS_SUITES + 1))
 
+# ---------------------------------------------------------------------------
+# Suite 20: Critical Project Profile & Domain-Avoidance T2+ High-Effort BUILDER Routing
+# ---------------------------------------------------------------------------
+banner "Suite 20: Critical project profile & T1-domain-avoidance T2+ high-effort BUILDER routing"
+HOME="$H1" python3 - "$H1" "$REPO_ROOT" <<'PYEOF'
+import json, os, shutil, subprocess, sys, tempfile
+
+h1, repo_root = sys.argv[1], sys.argv[2]
+sys.path.insert(0, f"{repo_root}/lib")
+import t3_dispatch_core as core
+
+tmp20 = tempfile.mkdtemp(prefix="t3d-s20-")
+s20 = os.path.join(tmp20, "state")
+st20 = os.path.join(tmp20, "settings.json")
+repo20 = os.path.join(tmp20, "repo")
+os.makedirs(s20, exist_ok=True)
+os.makedirs(repo20, exist_ok=True)
+subprocess.run(["git", "init", "-q"], cwd=repo20, check=True)
+subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=repo20, check=True)
+subprocess.run(["git", "config", "user.name", "t"], cwd=repo20, check=True)
+open(os.path.join(repo20, "app.py"), "w").write("x = 1\n")
+subprocess.run(["git", "add", "app.py"], cwd=repo20, check=True)
+subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo20, check=True)
+
+for fn in ("routing", "channels", "quirks", "model-prompts"):
+    shutil.copyfile(f"{repo_root}/skills/t3-dispatch/templates/{fn}.example.toml", f"{s20}/{fn}.toml")
+
+# Configure BUILDER to start on T1 gemini-helium@high, fallback to T2 gemini-4-neon@medium
+rt = open(os.path.join(s20, "routing.toml"), "r", encoding="utf-8").read()
+b_idx = rt.index('slot = "BUILDER"')
+b_end = rt.index('[[roles]]', b_idx)
+b_blk = rt[b_idx:b_end]
+b_blk = b_blk.replace('primary = "gemini-4-neon"', 'primary = "gemini-helium"')
+b_blk = b_blk.replace('min_tier = 2', 'min_tier = 1')
+b_blk = b_blk.replace('fallback = "gpt-6.1-sol"', 'fallback = "gemini-4-neon"')
+rt = rt[:b_idx] + b_blk + rt[b_end:]
+open(os.path.join(s20, "routing.toml"), "w", encoding="utf-8").write(rt)
+
+with open(os.path.join(s20, "model-prompts.toml"), "a", encoding="utf-8") as pf:
+    pf.write(
+        '\n[[prompts]]\nid = "helium-starter"\ntarget = "*:gemini-helium"\nstatus = "active"\n'
+        'created_at = "2026-12-30"\nttl_days = 90\ndefault_effort = "high"\n'
+        'avoid_domains = ["quant", "finance", "shared-lib"]\n'
+        '\n[[prompts]]\nid = "neon-med"\ntarget = "*:gemini-4-neon"\nstatus = "active"\n'
+        'created_at = "2026-12-30"\nttl_days = 90\ndefault_effort = "medium"\n'
+    )
+
+open(st20, "w").write(json.dumps({"providers": {
+    "antigravity": {"enabled": True},
+    "codex": {"enabled": True},
+}}))
+core.set_role_priority("BUILDER", models=["gemini-helium", "gemini-4-neon"], state_dir=s20, runtime_dir=repo_root)
+
+common_kw = dict(
+    caller_model="antigravity:gemini-4-neon",
+    goal="Implement bounded feature and unit tests",
+    mode="edit",
+    role="BUILDER",
+    allow_globs=["app.py", "b.py", "c.py"],
+    verify_cmds=["pytest"],
+    repo_path=repo20,
+    state_dir=s20,
+    runtime_dir=repo_root,
+    t3_settings_path=st20,
+)
+
+# 1. Normal balanced project -> gemini-helium @ high
+p_norm = core.plan_and_lock_task(domain="python-backend", profile="balanced", **common_kw)
+assert p_norm["selected"]["model"] == "gemini-helium", p_norm["selected"]
+assert p_norm["selected"]["reasoning_effort"] == "high", p_norm["selected"]
+
+# 2. Explicit profile="critical" -> skips T1 helium, starts on gemini-4-neon @ high
+p_crit = core.plan_and_lock_task(domain="python-backend", profile="critical", **common_kw)
+assert p_crit["selected"]["model"] == "gemini-4-neon", p_crit["selected"]
+assert p_crit["selected"]["reasoning_effort"] == "high", p_crit["selected"]
+assert p_crit["selected"].get("effort_ladder_reason") == "critical_profile", p_crit["selected"]
+
+# 3. High-stakes domain hitting helium avoid_domains (without profile="critical") -> gemini-4-neon @ high
+p_dom = core.plan_and_lock_task(domain="rust-quant", **common_kw)
+assert p_dom["selected"]["model"] == "gemini-4-neon", p_dom["selected"]
+assert p_dom["selected"]["reasoning_effort"] == "high", p_dom["selected"]
+assert p_dom["selected"].get("effort_ladder_reason") == "critical_domain_avoid", p_dom["selected"]
+
+p_lib = core.plan_and_lock_task(domain="core-shared-lib", **common_kw)
+assert p_lib["selected"]["model"] == "gemini-4-neon", p_lib["selected"]
+assert p_lib["selected"]["reasoning_effort"] == "high", p_lib["selected"]
+
+# 4. Repo-level .t3-dispatch/profile.toml with profile = "critical" -> gemini-4-neon @ high without explicit profile arg
+prof_dir = os.path.join(repo20, ".t3-dispatch")
+os.makedirs(prof_dir, exist_ok=True)
+open(os.path.join(prof_dir, "profile.toml"), "w").write('profile = "critical"\n')
+p_repo = core.plan_and_lock_task(domain="python-backend", **common_kw)
+assert p_repo["selected"]["model"] == "gemini-4-neon", p_repo["selected"]
+assert p_repo["selected"]["reasoning_effort"] == "high", p_repo["selected"]
+assert p_repo.get("project_profile") == "critical", p_repo
+
+# 5. Repo-level explicit builder_effort overrides the auto high lift
+open(os.path.join(prof_dir, "profile.toml"), "w").write('profile = "critical"\nbuilder_effort = "medium"\n')
+p_be = core.plan_and_lock_task(domain="python-backend", **common_kw)
+assert p_be["selected"]["model"] == "gemini-4-neon", p_be["selected"]
+assert p_be["selected"]["reasoning_effort"] == "medium", p_be["selected"]
+
+# 6. Normal domain failover (helium quota-snoozed in python-backend) -> gemini-4-neon @ medium (not forced to high)
+os.remove(os.path.join(prof_dir, "profile.toml"))
+v_quota20 = core.verify_locked_task(
+    p_norm["task_id"], quota_exhausted=True, reset_in="2h", snooze_scope="model",
+    repo_path=repo20, state_dir=s20, runtime_dir=repo_root, t3_settings_path=st20,
+)
+assert v_quota20["stage1_status"] == "UNAVAILABLE_QUOTA", v_quota20
+rr20 = v_quota20["rerouted_plan"]["selected"]
+assert rr20["model"] == "gemini-4-neon", rr20
+assert rr20["reasoning_effort"] == "medium", rr20
+assert not rr20.get("effort_escalated"), rr20
+PYEOF
+pass "Critical project profile & T1-domain-avoidance T2+ high-effort BUILDER routing verified"
+PASS_SUITES=$((PASS_SUITES + 1))
+
 echo ""
-echo "ALL $PASS_SUITES/19 COMPREHENSIVE V3.2 E2E SUITES PASSED."
+echo "ALL $PASS_SUITES/20 COMPREHENSIVE V3.2 E2E SUITES PASSED."

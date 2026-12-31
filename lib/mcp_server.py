@@ -71,7 +71,11 @@ TOOLS_MANIFEST = [
                 "shared_decisions": {"type": "array", "items": {"type": "string"}},
                 "est_ctx_k": {"type": "integer"},
                 "complexity": {"type": "string", "enum": ["auto", "trivial", "standard", "hard"]},
-                "profile": {"type": "string", "enum": ["critical", "balanced", "economy"]},
+                "profile": {
+                    "type": "string",
+                    "enum": ["critical", "balanced", "economy"],
+                    "description": "critical (finance/shared-lib: T2+ high BUILDER), balanced, economy.",
+                },
                 "cross_family": {"type": "boolean"},
                 "supersedes": {"type": "string"},
                 "repo_path": {"type": "string"},
